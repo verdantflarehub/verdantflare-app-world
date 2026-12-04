@@ -58,6 +58,10 @@ const modelQuery = ref<string>('')
 const modelCategory = ref<string>('all')
 const openMenuId = ref<string | null>(null)
 const detailJob = ref<Job | null>(null)
+const showCleanupModal = ref<boolean>(false)
+const cleanStale = ref<boolean>(true)
+const cleanFailed = ref<boolean>(false)
+const pendingDelete = ref<Job | null>(null)
 const expandedModel = ref<Record<string, boolean>>({})
 
 const jobs = ref<Job[]>([])
@@ -262,6 +266,64 @@ function openDetail(job: Job) {
   detailJob.value = job
 }
 
+const canCleanup = computed(() => (counts.value.stale || 0) > 0 || (counts.value.failed || 0) > 0)
+const cleanupSelectedCount = computed(() =>
+  (cleanStale.value ? (counts.value.stale || 0) : 0) + (cleanFailed.value ? (counts.value.failed || 0) : 0),
+)
+
+function openCleanupModal() {
+  const s = counts.value.stale || 0
+  const f = counts.value.failed || 0
+  cleanStale.value = s > 0
+  cleanFailed.value = s === 0 && f > 0
+  showCleanupModal.value = true
+}
+
+async function confirmCleanup() {
+  if (busy.value || (!cleanStale.value && !cleanFailed.value)) return
+  const current = generation
+  busy.value = true
+  errorMessage.value = ''
+  try {
+    await request('job/cleanup', {
+      project_id: selectedProject.value,
+      clean_stale: cleanStale.value,
+      clean_failed: cleanFailed.value,
+      clean_cancelled: false,
+    })
+    showCleanupModal.value = false
+    if (current === generation) await refresh()
+  } catch (err) {
+    if (current === generation) errorMessage.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    if (current === generation) busy.value = false
+  }
+}
+
+function askDelete(job: Job) {
+  closeMenus()
+  pendingDelete.value = job
+}
+
+async function confirmDelete() {
+  const job = pendingDelete.value
+  if (!job || busy.value) return
+  const current = generation
+  busy.value = true
+  errorMessage.value = ''
+  try {
+    await request('job/delete', { job_id: job.job_id })
+    pendingDelete.value = null
+    if (detailJob.value?.job_id === job.job_id) detailJob.value = null
+    if (current === generation) await refresh()
+  } catch (err) {
+    pendingDelete.value = null
+    if (current === generation) errorMessage.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    if (current === generation) busy.value = false
+  }
+}
+
 function toggleMenu(jobId: string) {
   openMenuId.value = openMenuId.value === jobId ? null : jobId
 }
@@ -275,8 +337,8 @@ async function copyText(text: string) {
   }
 }
 
-async function request<T>(path: string, body: Record<string, string>): Promise<T> {
-  const response = await appSDK.app.request({ method: 'POST', path: '/api/v1/world/' + path, body })
+async function request<T>(path: string, body: Record<string, unknown>): Promise<T> {
+  const response = await appSDK.app.request({ method: 'POST', path: '/api/v1/world/' + path, body: body as Record<string, string> })
   if (response.status !== 200) throw new Error(`请求失败（HTTP ${response.status}）`)
   return response.data as unknown as T
 }
@@ -396,6 +458,15 @@ watch([selectedProject, selectedStatus, selectedRoute, searchQuery], () => {
             <button type="button" :class="{ active: viewMode === 'gallery' }" @click="viewMode = 'gallery'">画廊模式</button>
             <button type="button" :class="{ active: viewMode === 'table' }" @click="viewMode = 'table'">工单表格</button>
           </div>
+          <button
+            type="button"
+            class="vmp-cleanup-btn"
+            :class="{ amber: (counts.stale || 0) > 0 }"
+            :disabled="!canCleanup"
+            @click="openCleanupModal"
+          >
+            清理
+          </button>
         </div>
       </div>
 
@@ -512,6 +583,9 @@ watch([selectedProject, selectedStatus, selectedRoute, searchQuery], () => {
                   </button>
                   <button type="button" class="vmp-menu-item" role="menuitem" @click="copyText(job.job_id)">
                     复制任务编号
+                  </button>
+                  <button type="button" class="vmp-menu-item danger" role="menuitem" @click="askDelete(job)">
+                    删除任务
                   </button>
                 </div>
               </div>
@@ -771,6 +845,80 @@ watch([selectedProject, selectedStatus, selectedRoute, searchQuery], () => {
               @click="act(detailJob, 'viewer')"
             >
               在片场查看器打开
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 清理任务弹窗（对齐 Video MCP / Image MCP） -->
+    <div v-if="showCleanupModal" class="vmp-modal-backdrop" role="dialog" aria-modal="true" @click.self="showCleanupModal = false">
+      <div class="vmp-modal vmp-modal-sm">
+        <div class="vmp-modal-head">
+          <div class="vmp-modal-title-wrap">
+            <h2>清理任务</h2>
+          </div>
+          <button type="button" class="vmp-refresh-pill" @click="showCleanupModal = false">关闭</button>
+        </div>
+
+        <p class="vmp-cleanup-desc">请选择需要批量统一清理的 3D 重建任务类别：</p>
+        <div class="vmp-cleanup-options">
+          <label class="vmp-cleanup-card" :class="{ 'checked-amber': cleanStale }">
+            <input v-model="cleanStale" type="checkbox" />
+            <div class="vmp-cleanup-body">
+              <div class="vmp-cleanup-top">
+                <span class="vmp-cleanup-title">超时 / 卡死任务 <span class="vmp-default-pill">默认勾选</span></span>
+                <span class="vmp-count-badge amber">{{ counts.stale || 0 }} 项</span>
+              </div>
+              <div class="vmp-cleanup-sub">清理排队或运行超过 30 分钟仍未收敛的超时、断连或僵尸重建任务记录。</div>
+            </div>
+          </label>
+
+          <label class="vmp-cleanup-card" :class="{ 'checked-danger': cleanFailed }">
+            <input v-model="cleanFailed" type="checkbox" />
+            <div class="vmp-cleanup-body">
+              <div class="vmp-cleanup-top">
+                <span class="vmp-cleanup-title">已失败任务</span>
+                <span class="vmp-count-badge danger">{{ counts.failed || 0 }} 项</span>
+              </div>
+              <div class="vmp-cleanup-sub">一并批量清理移除当前列表中所有状态为「失败」的重建任务记录。</div>
+            </div>
+          </label>
+        </div>
+
+        <div class="vmp-modal-foot">
+          <span class="vmp-cleanup-hint">共 {{ cleanupSelectedCount }} 项待清理</span>
+          <div class="vmp-modal-actions">
+            <button type="button" class="vmp-refresh-pill" @click="showCleanupModal = false">取消</button>
+            <button
+              type="button"
+              class="btn primary"
+              :disabled="busy || cleanupSelectedCount === 0"
+              @click="confirmCleanup"
+            >
+              {{ busy ? '清理中…' : '确认清理' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 单任务删除确认弹窗 -->
+    <div v-if="pendingDelete" class="vmp-modal-backdrop" role="dialog" aria-modal="true" @click.self="pendingDelete = null">
+      <div class="vmp-modal vmp-modal-sm">
+        <div class="vmp-modal-head">
+          <div class="vmp-modal-title-wrap">
+            <h2>删除任务</h2>
+          </div>
+          <button type="button" class="vmp-refresh-pill" @click="pendingDelete = null">关闭</button>
+        </div>
+        <p class="vmp-cleanup-desc">确认删除任务「{{ displayTitle(pendingDelete) }}」（{{ shortId(pendingDelete.job_id) }}）吗？此操作不可恢复。</p>
+        <div class="vmp-modal-foot">
+          <span />
+          <div class="vmp-modal-actions">
+            <button type="button" class="vmp-refresh-pill" @click="pendingDelete = null">取消</button>
+            <button type="button" class="vmp-refresh-pill danger" :disabled="busy" @click="confirmDelete">
+              {{ busy ? '删除中…' : '确认删除' }}
             </button>
           </div>
         </div>
@@ -1353,6 +1501,43 @@ watch([selectedProject, selectedStatus, selectedRoute, searchQuery], () => {
 }
 .vmp-modal-actions { display: flex; gap: 8px; }
 .vmp-refresh-pill.danger { color: var(--danger, #dc2626); border-color: rgba(220, 38, 38, 0.35); }
+.vmp-cleanup-btn {
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 8px;
+  border: 1px solid var(--line, #dce3df);
+  background: var(--panel, #ffffff);
+  color: var(--ink, #17231e);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.vmp-cleanup-btn:hover:not(:disabled) { background: var(--subtle, #edf2ef); }
+.vmp-cleanup-btn.amber { border-color: rgba(217, 119, 6, 0.5); color: #b45309; background: rgba(254, 243, 199, 0.55); }
+.vmp-modal-sm { width: min(520px, 100%); }
+.vmp-cleanup-desc { font-size: 13px; color: var(--muted, #5c6b64); margin-bottom: 14px; line-height: 1.5; }
+.vmp-cleanup-options { display: flex; flex-direction: column; gap: 10px; }
+.vmp-cleanup-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line, #dce3df);
+  background: var(--subtle, #f7faf8);
+  cursor: pointer;
+}
+.vmp-cleanup-card.checked-amber { border-color: rgba(217, 119, 6, 0.55); background: rgba(254, 243, 199, 0.35); }
+.vmp-cleanup-card.checked-danger { border-color: rgba(220, 38, 38, 0.45); background: rgba(254, 226, 226, 0.3); }
+.vmp-cleanup-card input { margin-top: 3px; }
+.vmp-cleanup-body { flex: 1; display: flex; flex-direction: column; gap: 4px; }
+.vmp-cleanup-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.vmp-cleanup-title { font-size: 13px; font-weight: 600; color: var(--ink, #17231e); display: inline-flex; align-items: center; gap: 6px; }
+.vmp-default-pill { font-size: 10.5px; padding: 1px 6px; border-radius: 999px; background: rgba(217, 119, 6, 0.14); color: #b45309; font-weight: 500; }
+.vmp-count-badge { font-size: 11.5px; font-weight: 600; padding: 2px 8px; border-radius: 999px; }
+.vmp-count-badge.amber { background: rgba(217, 119, 6, 0.14); color: #b45309; }
+.vmp-count-badge.danger { background: rgba(220, 38, 38, 0.12); color: #c83232; }
+.vmp-cleanup-sub { font-size: 11.5px; color: var(--muted, #6b7a73); line-height: 1.45; }
+.vmp-cleanup-hint { font-size: 12px; color: var(--muted, #6b7a73); }
 
 @media (max-width: 720px) {
   .vmp-page { padding: 14px 16px 36px; }

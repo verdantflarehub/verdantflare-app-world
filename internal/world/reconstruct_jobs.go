@@ -84,7 +84,8 @@ func (s *Service) reconstructList(ctx context.Context, p Principal, r reconstruc
 	}
 	defer rows.Close()
 
-	counts := map[string]int{"queued": 0, "running": 0, "succeeded": 0, "failed": 0, "cancelled": 0}
+	counts := map[string]int{"queued": 0, "running": 0, "succeeded": 0, "failed": 0, "cancelled": 0, "stale": 0}
+	staleCutoff := time.Now().Add(-30 * time.Minute)
 	projSet := map[string]bool{}
 	projects := []string{}
 	items := []reconstructListItem{}
@@ -166,6 +167,9 @@ func (s *Service) reconstructList(ctx context.Context, p Principal, r reconstruc
 			bucket = "cancelled"
 		}
 		counts[bucket]++
+		if (bucket == "queued" || bucket == "running") && it.UpdatedAt.Before(staleCutoff) {
+			counts["stale"]++
+		}
 		if wantStatus != "" && bucket != wantStatus && it.State != wantStatus {
 			continue
 		}
@@ -186,6 +190,55 @@ func (s *Service) reconstructList(ctx context.Context, p Principal, r reconstruc
 		"counts":   counts,
 		"projects": projects,
 	}, nil
+}
+
+type reconstructCleanupRequest struct {
+	Project        string `json:"project_id"`
+	CleanStale     bool   `json:"clean_stale"`
+	CleanFailed    bool   `json:"clean_failed"`
+	CleanCancelled bool   `json:"clean_cancelled"`
+}
+
+func (s *Service) reconstructCleanup(ctx context.Context, p Principal, r reconstructCleanupRequest) (any, error) {
+	if !r.CleanStale && !r.CleanFailed && !r.CleanCancelled {
+		return map[string]any{"deleted": 0}, nil
+	}
+	conds := []string{}
+	if r.CleanStale {
+		conds = append(conds, `(state IN ('queued','acquiring','running','validating','cancelling') AND updated_at < now() - interval '30 minutes')`)
+	}
+	if r.CleanFailed {
+		conds = append(conds, `state = 'failed'`)
+	}
+	if r.CleanCancelled {
+		conds = append(conds, `state = 'cancelled'`)
+	}
+	query := `DELETE FROM studio.world_reconstruct_jobs WHERE organization_id=$1 AND (` + strings.Join(conds, " OR ") + `)`
+	args := []any{p.OrganizationID}
+	proj := strings.TrimSpace(r.Project)
+	if proj != "" && proj != "all" {
+		query += ` AND project_id=$2`
+		args = append(args, proj)
+	}
+	tag, err := s.db.Exec(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"deleted": tag.RowsAffected()}, nil
+}
+
+func (s *Service) reconstructDelete(ctx context.Context, p Principal, id string) (any, error) {
+	if !ValidID(id) {
+		return nil, ErrInvalid
+	}
+	tag, err := s.db.Exec(ctx, `DELETE FROM studio.world_reconstruct_jobs WHERE organization_id=$1 AND job_id=$2`, p.OrganizationID, id)
+	if err != nil {
+		return nil, err
+	}
+	if tag.RowsAffected() == 0 {
+		return nil, ErrNotFound
+	}
+	return map[string]any{"deleted": 1, "job_id": id}, nil
 }
 
 func visibleProjectError(err error) error {

@@ -84,6 +84,20 @@ func (s *Service) HTTPHandler(serviceToken string, _ ...string) (http.Handler, e
 				return
 			}
 			result, err = s.reconstructList(r.Context(), p, request)
+		case "/internal/v1/world/job/cleanup":
+			var request reconstructCleanupRequest
+			if !decode(&request) {
+				return
+			}
+			result, err = s.reconstructCleanup(r.Context(), p, request)
+		case "/internal/v1/world/job/delete":
+			var request struct {
+				JobID string `json:"job_id"`
+			}
+			if !decode(&request) {
+				return
+			}
+			result, err = s.reconstructDelete(r.Context(), p, request.JobID)
 		case "/internal/v1/world/job/status", "/internal/v1/world/job/cancel", "/internal/v1/world/job/result":
 			var request struct {
 				JobID string `json:"job_id"`
