@@ -89,6 +89,7 @@ def encode_ply_to_spz_v2(
 
     spz_path.parent.mkdir(parents=True, exist_ok=True)
     spz_path.write_bytes(compressed)
+    preview_data_url = render_gaussians_preview_data_url(xyz, colors_u8, alphas_u8)
     return {
         "input_ply_bytes": ply_size,
         "orig_gaussians": n_orig,
@@ -96,4 +97,53 @@ def encode_ply_to_spz_v2(
         "output_spz_bytes": len(compressed),
         "compression_ratio": round(ply_size / max(1, len(compressed)), 2),
         "sha256": hashlib.sha256(compressed).hexdigest(),
+        "output_preview": preview_data_url,
     }
+
+
+def render_gaussians_preview_data_url(
+    xyz: np.ndarray,
+    colors_u8: np.ndarray,
+    alphas_u8: np.ndarray,
+    size: tuple[int, int] = (560, 350),
+) -> str:
+    """Render a real 2D perspective splat preview JPEG data URL from 3DGS points."""
+    try:
+        import base64
+        import io
+        from PIL import Image
+    except Exception:
+        return ""
+    if len(xyz) == 0:
+        return ""
+    w, h = size
+    mask = alphas_u8 >= 24
+    pts = xyz[mask] if np.any(mask) else xyz
+    cols = colors_u8[mask] if np.any(mask) else colors_u8
+    if len(pts) > 120_000:
+        step = max(1, len(pts) // 120_000)
+        pts = pts[::step]
+        cols = cols[::step]
+    center = np.median(pts, axis=0)
+    rel = pts - center
+    radius = float(np.percentile(np.linalg.norm(rel, axis=-1), 90)) or 1.0
+    cam_z = max(radius * 2.4, 1.0)
+    z = cam_z - rel[:, 2]
+    valid = z > 0.1
+    if not np.any(valid):
+        return ""
+    rel, cols, z = rel[valid], cols[valid], z[valid]
+    f = float(min(w, h)) * 1.15
+    u = np.round(rel[:, 0] * f / z + w * 0.5).astype(np.int32)
+    v = np.round(-rel[:, 1] * f / z + h * 0.5).astype(np.int32)
+    in_bounds = (u >= 0) & (u < w) & (v >= 0) & (v < h)
+    u, v, cols, z = u[in_bounds], v[in_bounds], cols[in_bounds], z[in_bounds]
+    if len(u) == 0:
+        return ""
+    order = np.argsort(-z)
+    u, v, cols = u[order], v[order], cols[order]
+    canvas = np.full((h, w, 3), (20, 28, 32), dtype=np.uint8)
+    canvas[v, u] = cols
+    buf = io.BytesIO()
+    Image.fromarray(canvas, mode="RGB").save(buf, format="JPEG", quality=80, optimize=True)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")

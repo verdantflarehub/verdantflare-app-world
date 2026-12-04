@@ -186,6 +186,7 @@ def _worldmirror_worker_proc(req_dict: dict[str, Any], out_dir_str: str, result_
         "spz_bytes": spz_meta["output_spz_bytes"],
         "spz_sha256": spz_meta["sha256"],
         "exported_gaussians": spz_meta["exported_gaussians"],
+        "output_preview": spz_meta.get("output_preview", ""),
     }), encoding="utf-8")
 
 

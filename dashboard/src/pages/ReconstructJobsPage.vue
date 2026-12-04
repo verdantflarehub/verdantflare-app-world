@@ -23,9 +23,18 @@ interface Job {
   expected_revision_id?: string
   published_revision_id?: string
   updated_at: string
+  created_at?: string
+  completed_at?: string
   title?: string
   engine_version?: string
   total_seconds?: number | null
+  peak_vram_mib?: number | null
+  exported_gaussians?: number | null
+  spz_bytes?: number | null
+  spz_path?: string
+  spz_sha256?: string
+  input_preview?: string
+  output_preview?: string
   asset_id?: string
   asset_version_id?: string
   files?: JobFile[]
@@ -48,6 +57,7 @@ const searchQuery = ref<string>('')
 const modelQuery = ref<string>('')
 const modelCategory = ref<string>('all')
 const openMenuId = ref<string | null>(null)
+const detailJob = ref<Job | null>(null)
 const expandedModel = ref<Record<string, boolean>>({})
 
 const jobs = ref<Job[]>([])
@@ -217,6 +227,41 @@ function shortId(id: string): string {
   return id.length > 18 ? `${id.slice(0, 8)}…${id.slice(-6)}` : id
 }
 
+function formatGaussians(n?: number | null): string {
+  if (!n || n <= 0) return ''
+  return n >= 1000 ? `${Math.round(n / 1000)}K GS` : `${n} GS`
+}
+
+function formatBytes(b?: number | null): string {
+  if (!b || b <= 0) return ''
+  if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)}MB`
+  return `${Math.round(b / 1024)}KB`
+}
+
+function formatVram(mib?: number | null): string {
+  if (!mib || mib <= 0) return ''
+  return `${(mib / 1024).toFixed(1)}GB`
+}
+
+function cardCoverImage(job: Job): string {
+  if (job.state === 'succeeded' && job.output_preview) return job.output_preview
+  if (job.input_preview) return job.input_preview
+  return ''
+}
+
+function cardPlaceholderText(job: Job): string {
+  if (job.state === 'succeeded') return '已完成 · 暂无渲染截图'
+  if (job.state === 'queued') return '开始前 · 排队等待 RTX 5090 准入'
+  if (job.state === 'running' || job.state === 'acquiring' || job.state === 'validating') return '运行中 · 正在重建 3D 场景，完成后生成真实截图'
+  if (job.state === 'failed') return `任务失败 · 无重建截图（${job.stage || '执行异常'}）`
+  return '任务已取消 · 无重建截图'
+}
+
+function openDetail(job: Job) {
+  closeMenus()
+  detailJob.value = job
+}
+
 function toggleMenu(jobId: string) {
   openMenuId.value = openMenuId.value === jobId ? null : jobId
 }
@@ -379,36 +424,26 @@ watch([selectedProject, selectedStatus, selectedRoute, searchQuery], () => {
 
       <!-- 画廊模式 -->
       <div v-else-if="viewMode === 'gallery'" class="vmp-grid">
-        <article v-for="job in jobs" :key="job.job_id" class="vmp-card" :class="{ 'menu-open': openMenuId === job.job_id }">
+        <article
+          v-for="job in jobs"
+          :key="job.job_id"
+          class="vmp-card clickable"
+          :class="{ 'menu-open': openMenuId === job.job_id }"
+          tabindex="0"
+          @click="openDetail(job)"
+          @keydown.enter="openDetail(job)"
+        >
           <div class="vmp-thumb" :class="job.state">
-            <svg class="vmp-thumb-grid" viewBox="0 0 320 200" preserveAspectRatio="none" aria-hidden="true">
-              <defs>
-                <linearGradient :id="'g-' + job.job_id" x1="0" y1="0" x2="1" y2="1">
-                  <stop offset="0%" stop-color="#182228" />
-                  <stop offset="55%" stop-color="#1f3138" />
-                  <stop offset="100%" stop-color="#10181d" />
-                </linearGradient>
-              </defs>
-              <rect width="320" height="200" :fill="'url(#g-' + job.job_id + ')'" />
-              <g stroke="rgba(110, 231, 183, 0.14)" stroke-width="1" fill="none">
-                <path d="M0 155 L320 155 M0 130 L320 130 M0 110 L320 110 M0 95 L320 95" />
-                <path d="M160 88 L20 200 M160 88 L90 200 M160 88 L160 200 M160 88 L230 200 M160 88 L300 200" />
-              </g>
-              <g v-if="job.state === 'succeeded'" stroke="rgba(52, 211, 153, 0.45)" stroke-width="1.2" fill="rgba(16, 185, 129, 0.12)">
-                <polygon points="160,48 214,76 160,104 106,76" />
-                <polygon points="106,76 160,104 160,148 106,120" />
-                <polygon points="214,76 160,104 160,148 214,120" />
-              </g>
-              <g v-else-if="job.state === 'failed'" stroke="rgba(248, 113, 113, 0.4)" stroke-width="1.2" fill="rgba(239, 68, 68, 0.08)">
-                <polygon points="160,52 210,78 160,104 110,78" />
-                <line x1="138" y1="68" x2="182" y2="88" />
-                <line x1="182" y1="68" x2="138" y2="88" />
-              </g>
-              <g v-else stroke="rgba(251, 191, 36, 0.5)" stroke-width="1.2" fill="rgba(245, 158, 11, 0.12)">
-                <polygon points="160,48 214,76 160,104 106,76" />
-                <circle cx="160" cy="76" r="14" />
-              </g>
-            </svg>
+            <img
+              v-if="cardCoverImage(job)"
+              :src="cardCoverImage(job)"
+              :alt="job.state === 'succeeded' ? `${displayTitle(job)} 运行后真实渲染截图` : `${displayTitle(job)} 开始前输入参考图`"
+              class="vmp-thumb-img"
+            />
+            <div v-else class="vmp-thumb-empty">
+              <span class="vmp-thumb-phase">{{ job.state === 'queued' ? '开始前' : job.state === 'running' ? '运行中' : '运行后' }}</span>
+              <span class="vmp-thumb-hint">{{ cardPlaceholderText(job) }}</span>
+            </div>
 
             <div class="vmp-thumb-top">
               <div class="vmp-identity-pill">
@@ -435,14 +470,19 @@ watch([selectedProject, selectedStatus, selectedRoute, searchQuery], () => {
             <div class="vmp-card-foot">
               <div class="vmp-tags">
                 <span class="vmp-tag">{{ routeMeta[job.route]?.code || '3DGS' }}</span>
-                <span class="vmp-tag">{{ routeMeta[job.route]?.ext || '.spz' }}</span>
-                <span class="vmp-tag">{{ job.route === 'route_a' ? 'Route A' : job.route }}</span>
-                <span v-if="job.input_count" class="vmp-tag">{{ job.input_count }}输入</span>
+                <span v-if="formatGaussians(job.exported_gaussians)" class="vmp-tag">{{ formatGaussians(job.exported_gaussians) }}</span>
+                <span v-if="formatBytes(job.spz_bytes)" class="vmp-tag">{{ formatBytes(job.spz_bytes) }}</span>
+                <span v-else class="vmp-tag">{{ routeMeta[job.route]?.ext || '.spz' }}</span>
+                <span v-if="formatVram(job.peak_vram_mib)" class="vmp-tag">{{ formatVram(job.peak_vram_mib) }}</span>
+                <span v-else class="vmp-tag">{{ job.route === 'route_a' ? 'Route A' : job.route }}</span>
                 <span v-if="job.published_revision_id" class="vmp-tag accent">已发布</span>
               </div>
               <div class="vmp-more-wrap">
                 <button type="button" class="vmp-more-btn" aria-label="更多操作" @click.stop="toggleMenu(job.job_id)">···</button>
                 <div v-if="openMenuId === job.job_id" class="vmp-menu" role="menu" @click.stop>
+                  <button type="button" class="vmp-menu-item" role="menuitem" @click="openDetail(job)">
+                    查看前后对比详情
+                  </button>
                   <button
                     v-if="job.asset_id && job.asset_version_id"
                     type="button"
@@ -653,6 +693,89 @@ watch([selectedProject, selectedStatus, selectedRoute, searchQuery], () => {
         </div>
       </div>
     </section>
+
+    <!-- 任务详情：开始前 vs 运行后 对比弹窗 -->
+    <div v-if="detailJob" class="vmp-modal-backdrop" role="dialog" aria-modal="true" @click.self="detailJob = null">
+      <div class="vmp-modal">
+        <div class="vmp-modal-head">
+          <div class="vmp-modal-title-wrap">
+            <h2>{{ displayTitle(detailJob) }}</h2>
+            <span class="vmp-status-badge inline" :class="detailJob.state">{{ statusLabels[detailJob.state] || detailJob.state }}</span>
+          </div>
+          <button type="button" class="vmp-refresh-pill" @click="detailJob = null">关闭</button>
+        </div>
+
+        <div class="vmp-compare-grid">
+          <section class="vmp-compare-pane">
+            <div class="vmp-pane-head">
+              <span class="vmp-pane-pill">开始前</span>
+              <strong>输入参考与先验配置</strong>
+            </div>
+            <div class="vmp-pane-media">
+              <img v-if="detailJob.input_preview" :src="detailJob.input_preview" alt="开始前输入参考图" class="vmp-pane-img" />
+              <div v-else class="vmp-pane-empty">未附带开始前输入参考图（{{ detailJob.input_count || 0 }} 项先验输入）</div>
+            </div>
+            <dl class="vmp-kv-list">
+              <div><dt>任务编号</dt><dd>{{ detailJob.job_id }}</dd></div>
+              <div><dt>所属项目</dt><dd>{{ detailJob.project_id }}</dd></div>
+              <div><dt>重建路线</dt><dd>{{ routeMeta[detailJob.route]?.model || 'HY-WorldMirror-2.0' }}（{{ detailJob.route }}）</dd></div>
+              <div><dt>先验输入</dt><dd>{{ detailJob.input_count || 0 }} 项 · {{ shortId(detailJob.input_digest || '—') }}</dd></div>
+            </dl>
+          </section>
+
+          <section class="vmp-compare-pane">
+            <div class="vmp-pane-head">
+              <span class="vmp-pane-pill after" :class="detailJob.state">运行后</span>
+              <strong>真实渲染截图与 3D 产物</strong>
+            </div>
+            <div class="vmp-pane-media">
+              <img v-if="detailJob.state === 'succeeded' && detailJob.output_preview" :src="detailJob.output_preview" alt="运行后真实渲染截图" class="vmp-pane-img" />
+              <div v-else class="vmp-pane-empty">{{ cardPlaceholderText(detailJob) }}</div>
+            </div>
+            <dl class="vmp-kv-list">
+              <div><dt>当前阶段</dt><dd>{{ detailJob.stage || detailJob.state }}</dd></div>
+              <div><dt>运行耗时</dt><dd>{{ formatDuration(detailJob.total_seconds) }}</dd></div>
+              <div><dt>导出高斯数</dt><dd>{{ detailJob.exported_gaussians ? detailJob.exported_gaussians.toLocaleString() : '—' }}</dd></div>
+              <div><dt>SPZ 体积 / 显存</dt><dd>{{ formatBytes(detailJob.spz_bytes) || '—' }} / {{ formatVram(detailJob.peak_vram_mib) || '—' }}</dd></div>
+              <div v-if="detailJob.spz_sha256"><dt>SPZ SHA256</dt><dd>{{ shortId(detailJob.spz_sha256) }}</dd></div>
+            </dl>
+          </section>
+        </div>
+
+        <div class="vmp-modal-foot">
+          <button type="button" class="vmp-refresh-pill" @click="copyText(detailJob.job_id)">复制任务编号</button>
+          <div class="vmp-modal-actions">
+            <button
+              v-if="['queued', 'acquiring', 'running', 'validating'].includes(detailJob.state)"
+              type="button"
+              class="vmp-refresh-pill danger"
+              :disabled="busy"
+              @click="act(detailJob, 'cancel')"
+            >
+              取消重建任务
+            </button>
+            <button
+              v-if="detailJob.state === 'succeeded' && !detailJob.published_revision_id && detailJob.expected_revision_id"
+              type="button"
+              class="btn primary"
+              :disabled="busy"
+              @click="act(detailJob, 'publish')"
+            >
+              发布为片场包
+            </button>
+            <button
+              v-if="detailJob.asset_id && detailJob.asset_version_id"
+              type="button"
+              class="btn primary"
+              :disabled="busy"
+              @click="act(detailJob, 'viewer')"
+            >
+              在片场查看器打开
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -838,6 +961,7 @@ watch([selectedProject, selectedStatus, selectedRoute, searchQuery], () => {
   border-color: rgba(20, 150, 110, 0.35);
   box-shadow: 0 4px 16px rgba(15, 23, 20, 0.06);
 }
+.vmp-card.clickable { cursor: pointer; }
 .vmp-card.menu-open { z-index: 25; }
 
 .vmp-thumb {
@@ -845,15 +969,38 @@ watch([selectedProject, selectedStatus, selectedRoute, searchQuery], () => {
   aspect-ratio: 16 / 10;
   border-radius: 11px 11px 0 0;
   overflow: hidden;
-  background: #182228;
+  background: #172126;
 }
-.vmp-thumb-grid {
+.vmp-thumb-img {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
+  object-fit: cover;
   display: block;
 }
+.vmp-thumb-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 28px 14px 24px;
+  text-align: center;
+  background: linear-gradient(145deg, #1b2429 0%, #131a1e 100%);
+  color: rgba(235, 242, 239, 0.85);
+}
+.vmp-thumb-phase {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.85);
+}
+.vmp-thumb-hint { font-size: 11px; line-height: 1.4; color: rgba(203, 213, 209, 0.78); }
 .vmp-thumb-top {
   position: relative;
   z-index: 2;
@@ -1122,8 +1269,94 @@ watch([selectedProject, selectedStatus, selectedRoute, searchQuery], () => {
 .vmp-spec-detail { font-size: 11.5px; line-height: 1.5; color: var(--muted, #5c6b64); }
 .vmp-mcp-code { font-size: 13.5px; font-weight: 700; color: var(--ink, #17231e); }
 
+/* Before / After detail modal */
+.vmp-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(15, 23, 20, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.vmp-modal {
+  width: min(980px, 100%);
+  max-height: 90vh;
+  overflow-y: auto;
+  border-radius: 16px;
+  border: 1px solid var(--line, #dce3df);
+  background: var(--panel, #ffffff);
+  box-shadow: 0 20px 60px rgba(15, 23, 20, 0.2);
+  padding: 20px 22px;
+}
+.vmp-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line, #edf1ef);
+  margin-bottom: 16px;
+}
+.vmp-modal-title-wrap { display: flex; align-items: center; gap: 10px; }
+.vmp-modal-title-wrap h2 { font-size: 18px; font-weight: 700; }
+.vmp-compare-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.vmp-compare-pane {
+  border: 1px solid var(--line, #e2e7e5);
+  border-radius: 12px;
+  padding: 14px;
+  background: var(--subtle, #f7faf8);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.vmp-pane-head { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.vmp-pane-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(100, 116, 139, 0.14);
+  color: #475569;
+}
+.vmp-pane-pill.after.succeeded { background: rgba(20, 150, 110, 0.14); color: #0f8a63; }
+.vmp-pane-pill.after.failed { background: rgba(220, 38, 38, 0.14); color: #c83232; }
+.vmp-pane-pill.after.running { background: rgba(245, 158, 11, 0.16); color: #b7791f; }
+.vmp-pane-media {
+  aspect-ratio: 16 / 10;
+  border-radius: 10px;
+  overflow: hidden;
+  background: #172126;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.vmp-pane-img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.vmp-pane-empty { padding: 16px; text-align: center; font-size: 12px; color: rgba(226, 232, 230, 0.8); }
+.vmp-kv-list { display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+.vmp-kv-list > div { display: flex; justify-content: space-between; gap: 10px; }
+.vmp-kv-list dt { color: var(--muted, #6b7a73); flex: none; }
+.vmp-kv-list dd { color: var(--ink, #17231e); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; text-align: right; word-break: break-all; }
+.vmp-modal-foot {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line, #edf1ef);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.vmp-modal-actions { display: flex; gap: 8px; }
+.vmp-refresh-pill.danger { color: var(--danger, #dc2626); border-color: rgba(220, 38, 38, 0.35); }
+
 @media (max-width: 720px) {
   .vmp-page { padding: 14px 16px 36px; }
   .vmp-toolbar-right { margin-left: 0; }
+  .vmp-compare-grid { grid-template-columns: 1fr; }
 }
 </style>

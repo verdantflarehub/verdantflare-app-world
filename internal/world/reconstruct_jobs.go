@@ -42,23 +42,32 @@ type reconstructListRequest struct {
 }
 
 type reconstructListItem struct {
-	JobID             string         `json:"job_id"`
-	ProjectID         string         `json:"project_id"`
-	Route             string         `json:"route"`
-	State             string         `json:"state"`
-	Stage             string         `json:"stage"`
-	Attempt           int            `json:"attempt"`
-	IdempotencyKey    string         `json:"idempotency_key"`
-	InputDigest       string         `json:"input_digest"`
-	InputCount        int            `json:"input_count"`
-	PriorRevisionID   string         `json:"prior_revision_id"`
-	PublishedRevision string         `json:"published_revision_id,omitempty"`
-	UpdatedAt         time.Time      `json:"updated_at"`
-	Title             string         `json:"title,omitempty"`
-	EngineVersion     string         `json:"engine_version,omitempty"`
-	TotalSeconds      *float64       `json:"total_seconds,omitempty"`
-	AssetID           string         `json:"asset_id,omitempty"`
-	AssetVersionID    string         `json:"asset_version_id,omitempty"`
+	JobID             string           `json:"job_id"`
+	ProjectID         string           `json:"project_id"`
+	Route             string           `json:"route"`
+	State             string           `json:"state"`
+	Stage             string           `json:"stage"`
+	Attempt           int              `json:"attempt"`
+	IdempotencyKey    string           `json:"idempotency_key"`
+	InputDigest       string           `json:"input_digest"`
+	InputCount        int              `json:"input_count"`
+	PriorRevisionID   string           `json:"prior_revision_id"`
+	PublishedRevision string           `json:"published_revision_id,omitempty"`
+	UpdatedAt         time.Time        `json:"updated_at"`
+	CreatedAt         string           `json:"created_at,omitempty"`
+	CompletedAt       string           `json:"completed_at,omitempty"`
+	Title             string           `json:"title,omitempty"`
+	EngineVersion     string           `json:"engine_version,omitempty"`
+	TotalSeconds      *float64         `json:"total_seconds,omitempty"`
+	PeakVramMiB       *float64         `json:"peak_vram_mib,omitempty"`
+	ExportedGaussians *int64           `json:"exported_gaussians,omitempty"`
+	SpzBytes          *int64           `json:"spz_bytes,omitempty"`
+	SpzPath           string           `json:"spz_path,omitempty"`
+	SpzSHA256         string           `json:"spz_sha256,omitempty"`
+	InputPreview      string           `json:"input_preview,omitempty"`
+	OutputPreview     string           `json:"output_preview,omitempty"`
+	AssetID           string           `json:"asset_id,omitempty"`
+	AssetVersionID    string           `json:"asset_version_id,omitempty"`
 	Files             []map[string]any `json:"files,omitempty"`
 }
 
@@ -103,17 +112,35 @@ func (s *Service) reconstructList(ctx context.Context, p Principal, r reconstruc
 		}
 		if len(resRaw) > 0 {
 			var meta struct {
-				Title          string           `json:"title"`
-				EngineVersion  string           `json:"engine_version"`
-				TotalSeconds   *float64         `json:"total_seconds"`
-				AssetID        string           `json:"asset_id"`
-				AssetVersionID string           `json:"asset_version_id"`
-				Files          []map[string]any `json:"files"`
+				Title             string           `json:"title"`
+				EngineVersion     string           `json:"engine_version"`
+				CreatedAt         string           `json:"created_at"`
+				CompletedAt       string           `json:"completed_at"`
+				TotalSeconds      *float64         `json:"total_seconds"`
+				PeakVramMiB       *float64         `json:"peak_vram_mib"`
+				ExportedGaussians *int64           `json:"exported_gaussians"`
+				SpzBytes          *int64           `json:"spz_bytes"`
+				SpzPath           string           `json:"spz_path"`
+				SpzSHA256         string           `json:"spz_sha256"`
+				InputPreview      string           `json:"input_preview"`
+				OutputPreview     string           `json:"output_preview"`
+				AssetID           string           `json:"asset_id"`
+				AssetVersionID    string           `json:"asset_version_id"`
+				Files             []map[string]any `json:"files"`
 			}
 			if json.Unmarshal(resRaw, &meta) == nil {
 				it.Title = meta.Title
 				it.EngineVersion = meta.EngineVersion
+				it.CreatedAt = meta.CreatedAt
+				it.CompletedAt = meta.CompletedAt
 				it.TotalSeconds = meta.TotalSeconds
+				it.PeakVramMiB = meta.PeakVramMiB
+				it.ExportedGaussians = meta.ExportedGaussians
+				it.SpzBytes = meta.SpzBytes
+				it.SpzPath = meta.SpzPath
+				it.SpzSHA256 = meta.SpzSHA256
+				it.InputPreview = meta.InputPreview
+				it.OutputPreview = meta.OutputPreview
 				it.AssetID = meta.AssetID
 				it.AssetVersionID = meta.AssetVersionID
 				it.Files = meta.Files
