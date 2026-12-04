@@ -1,5 +1,6 @@
 import { createApp, h } from 'vue'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
+import ReconstructJobsPage from './pages/ReconstructJobsPage.vue'
 import Browser from './pages/WorldBrowser.vue'
 import ShotDetailPage from './pages/ShotDetailPage.vue'
 import SetReviewPage from './pages/SetReviewPage.vue'
@@ -29,6 +30,7 @@ async function mount() {
     ]),
     ...worldDomains.filter(d=>d.key!=='pose'&&d.key!=='costume').map(d=>({path:'/'+d.key,component:Browser})),
     ...worldDomains.filter(d=>d.key!=='pose'&&d.key!=='costume').map(d=>({path:'/'+d.key+'/item/:resultKey',component:Browser})),
+    { path: '/reconstruct-jobs', component: ReconstructJobsPage },
     { path: '/publish', component: PublicationPage },
     { path: '/collections', component: CollectionsPage },
     { path: '/collections/:draftId', component: CollectionsPage },

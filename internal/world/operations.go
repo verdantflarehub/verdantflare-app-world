@@ -94,6 +94,7 @@ type Result struct {
 	Invalidated []string   `json:"invalidated_selections"`
 }
 type OpenResult struct {
+	writable bool
 	Result
 	HeadRevisionID string `json:"head_revision_id"`
 }

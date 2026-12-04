@@ -79,6 +79,16 @@ func (c *ProjectClient) call(ctx context.Context, p Principal, path string, inpu
 		switch response.StatusCode {
 		case 401, 403:
 			return nil, ErrForbidden
+		case 409:
+			if path == "commit" {
+				var detail struct {
+					Code string `json:"code"`
+				}
+				if err := json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&detail); err == nil && detail.Code == "REVISION_CONFLICT" {
+					return nil, ErrConflict
+				}
+			}
+			return nil, ErrDependency
 		case 404:
 			return nil, ErrNotFound
 		default:
@@ -136,6 +146,7 @@ func (c *ProjectClient) Open(ctx context.Context, p Principal, projectID, revisi
 		return out, ErrDependency
 	}
 	out = wire.OpenResult
+	out.writable = wire.CanWrite != nil && *wire.CanWrite
 	out.Manifest = manifest
 	if out.ProjectID != projectID || out.RevisionID != revisionID || out.Manifest.ProjectID != projectID || !ValidID(out.HeadRevisionID) || !out.ManifestRef.Valid() {
 		return OpenResult{}, ErrDependency

@@ -3,3 +3,4 @@
 .env*
 *.exe
 coverage*
+/.go-cache

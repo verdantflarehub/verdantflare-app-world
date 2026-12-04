@@ -41,7 +41,7 @@ export function canonicalRoute(domain: Domain, path: string): string {
     const learningPage = url.pathname === '/learn' || resultDetail && resultRouteBase(url.pathname) === '/learn'
     if (learningPage && url.searchParams.has('learning') && (!uuid.test(url.searchParams.get('learning') || '') || !uuid.test(url.searchParams.get('revision') || '') || url.searchParams.has('task') || url.searchParams.has('draft'))) invalid()
     if (resultDetail && (resultRouteBase(url.pathname)==='/learn' ? !uuid.test(url.searchParams.get('task')||'') && !url.searchParams.has('learning') : !uuid.test(url.searchParams.get('asset')||'') || !uuid.test(url.searchParams.get('version')||''))) invalid()
-    if ((!['/', '/world', '/projects', '/publish', '/collections', '/learn', '/character', '/pose', '/costume', '/scene', '/sound', '/music', '/shot', '/script', '/knowledge'].includes(url.pathname) && !collectionDetail && !reviewDetail && !resultDetail && !referenceDetail) || (mode && mode !== 'world') || (url.pathname === '/projects' && mode !== 'world')) invalid()
+    if ((!['/', '/world', '/projects', '/publish', '/reconstruct-jobs', '/collections', '/learn', '/character', '/pose', '/costume', '/scene', '/sound', '/music', '/shot', '/script', '/knowledge'].includes(url.pathname) && !collectionDetail && !reviewDetail && !resultDetail && !referenceDetail) || (mode && mode !== 'world') || (url.pathname === '/projects' && mode !== 'world')) invalid()
     if (['/', '/world', '/projects'].includes(url.pathname)) url.pathname = '/'
   }
   url.searchParams.delete('mode')

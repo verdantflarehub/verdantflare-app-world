@@ -72,6 +72,30 @@ func (s *Service) HTTPHandler(serviceToken string, _ ...string) (http.Handler, e
 			path = "/internal/v1/world/" + strings.TrimPrefix(path, "/api/v1/world/")
 		}
 		switch path {
+		case "/internal/v1/world/reconstruct":
+			var request reconstructRequest
+			if !decode(&request) {
+				return
+			}
+			result, err = s.reconstruct(r.Context(), p, request)
+		case "/internal/v1/world/job/status", "/internal/v1/world/job/cancel", "/internal/v1/world/job/result":
+			var request struct {
+				JobID string `json:"job_id"`
+			}
+			if !decode(&request) {
+				return
+			}
+			result, err = s.reconstructJob(r.Context(), p, request.JobID, strings.TrimPrefix(path, "/internal/v1/world/job/"), "", "")
+		case "/internal/v1/world/publish":
+			var request struct {
+				JobID    string `json:"job_id"`
+				Expected string `json:"expected_revision_id"`
+				Key      string `json:"idempotency_key"`
+			}
+			if !decode(&request) {
+				return
+			}
+			result, err = s.reconstructJob(r.Context(), p, request.JobID, "publish", request.Expected, request.Key)
 		case "/internal/v1/world/review/open":
 			var request ReviewOpenRequest
 			if decodeReview(data, &request) != nil {
@@ -198,7 +222,7 @@ func httpError(w http.ResponseWriter, p Principal, err error) {
 	for _, item := range []struct {
 		err    error
 		status int
-	}{{ErrReviewNotReady, 503}, {ErrReviewConflict, 409}, {ErrTargetMismatch, 409}, {ErrReviewScope, 422}, {ErrEmptySetHasActors, 422}, {ErrInvalid, 400}, {ErrForbidden, 403}, {ErrNotFound, 404}, {ErrConflict, 409}, {ErrIdempotency, 409}, {ErrNotReady, 409}, {ErrDependency, 503}, {coordination.ErrPending, 409}} {
+	}{{errJobNotReady, 409}, {errPackageSize, 422}, {ErrReviewNotReady, 503}, {ErrReviewConflict, 409}, {ErrTargetMismatch, 409}, {ErrReviewScope, 422}, {ErrEmptySetHasActors, 422}, {ErrInvalid, 400}, {ErrForbidden, 403}, {ErrNotFound, 404}, {ErrConflict, 409}, {ErrIdempotency, 409}, {ErrNotReady, 409}, {ErrDependency, 503}, {coordination.ErrPending, 409}} {
 		if errors.Is(err, item.err) {
 			status, code = item.status, item.err.Error()
 			break
