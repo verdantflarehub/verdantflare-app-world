@@ -45,9 +45,9 @@ func (s *Service) MCPHandler(token string, _ ...string) (http.Handler, error) {
 		routes[tool.Name] = "/internal/v1/" + strings.Replace(tool.Name, ".", "/", 1)
 	}
 	routes["world.reconstruct"] = "/internal/v1/world/reconstruct"
-	routes["world.job.status"] = "/internal/v1/world/job/status"
-	routes["world.job.cancel"] = "/internal/v1/world/job/cancel"
-	routes["world.job.result"] = "/internal/v1/world/job/result"
+	routes["world.job_status"] = "/internal/v1/world/job/status"
+	routes["world.job_cancel"] = "/internal/v1/world/job/cancel"
+	routes["world.job_result"] = "/internal/v1/world/job/result"
 	routes["world.publish"] = "/internal/v1/world/publish"
 	for _, action := range []string{"open", "append", "status"} {
 		routes["world.review_"+action] = "/internal/v1/world/review/" + action

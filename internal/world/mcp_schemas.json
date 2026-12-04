@@ -45,7 +45,7 @@
     }
   },
   {
-    "name": "world.job.status",
+    "name": "world.job_status",
     "description": "Read reconstruction status.",
     "inputSchema": {
       "type": "object",
@@ -62,7 +62,7 @@
     }
   },
   {
-    "name": "world.job.cancel",
+    "name": "world.job_cancel",
     "description": "Request cancellation.",
     "inputSchema": {
       "type": "object",
@@ -79,7 +79,7 @@
     }
   },
   {
-    "name": "world.job.result",
+    "name": "world.job_result",
     "description": "Read the completed reconstruction.",
     "inputSchema": {
       "type": "object",
