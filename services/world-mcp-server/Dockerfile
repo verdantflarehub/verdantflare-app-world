@@ -17,6 +17,7 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY internal ./internal
+COPY migrations ./migrations
 COPY services/world-mcp-server ./services/world-mcp-server
 RUN test -n "$APP_VERSION" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X github.com/verdantflarehub/verdantflare-app-world/internal/buildinfo.Version=$APP_VERSION" -o /out/world-mcp-server ./services/world-mcp-server
 
