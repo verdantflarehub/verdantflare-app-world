@@ -40,10 +40,15 @@ interface ListResponse {
 
 const { appSDK } = useHost()
 const activeTab = ref<'tasks' | 'models' | 'mcp'>('tasks')
+const viewMode = ref<'gallery' | 'table'>('gallery')
 const selectedProject = ref<string>(appSDK.context.get().projectId || 'all')
 const selectedStatus = ref<string>('all')
 const selectedRoute = ref<string>('all')
 const searchQuery = ref<string>('')
+const modelQuery = ref<string>('')
+const modelCategory = ref<string>('all')
+const openMenuId = ref<string | null>(null)
+const expandedModel = ref<Record<string, boolean>>({})
 
 const jobs = ref<Job[]>([])
 const total = ref<number>(0)
@@ -52,6 +57,7 @@ const projects = ref<string[]>([])
 const loading = ref<boolean>(false)
 const busy = ref<boolean>(false)
 const errorMessage = ref<string>('')
+const lastSync = ref<string>('')
 let generation = 0
 
 const stopContext = appSDK.context.subscribe(ctx => {
@@ -59,7 +65,18 @@ const stopContext = appSDK.context.subscribe(ctx => {
     selectedProject.value = ctx.projectId
   }
 })
+
+function closeMenus() {
+  openMenuId.value = null
+}
+
+onMounted(() => {
+  document.addEventListener('click', closeMenus)
+  void refresh()
+})
+
 onBeforeUnmount(() => {
+  document.removeEventListener('click', closeMenus)
   stopContext()
   generation++
 })
@@ -75,62 +92,91 @@ const statusLabels: Record<string, string> = {
   cancelled: '已取消',
 }
 
-const routeMeta: Record<string, { model: string; label: string; badge: string }> = {
-  route_a: { model: 'HY-WorldMirror-2.0', label: '本地 5090', badge: '3DGS .spz' },
-  route_b: { model: 'Multi-View Projection', label: '本地 5090', badge: 'Dual-UV Mesh' },
-  route_c: { model: 'Custom Reconstruct', label: '本地 5090', badge: 'Set Package' },
+const routeMeta: Record<string, { model: string; channel: string; code: string; ext: string }> = {
+  route_a: { model: 'HY-WorldMirror-2.0', channel: '本地', code: '3DGS', ext: '.spz' },
+  route_b: { model: 'Multi-View Projection', channel: '本地', code: 'PROJ', ext: '.glb' },
+  route_c: { model: 'Custom Reconstruct', channel: '本地', code: 'PKG', ext: 'v1.2' },
 }
 
-const mcpTools = [
-  { name: 'world.reconstruct', desc: '提交 3D 场景重建作业（route_a / route_b / route_c），按幂等键防重复扣费并绑定项目修订输入。' },
-  { name: 'world.job_status', desc: '查询重建作业状态、阶段进度、重试次数与已发布修订号。' },
-  { name: 'world.job_cancel', desc: '安全取消排队中或运行中的 3D 重建作业并触发 GPU 显存租约回收。' },
-  { name: 'world.job_result', desc: '获取已通过 set-package v1.2 审计的重建结果与产物文件清单。' },
-  { name: 'world.publish', desc: '将重建产物原子提交至项目修订并签发可追溯资产版本。' },
+const statusChips = [
+  { key: 'all', label: '全部状态', icon: '' },
+  { key: 'queued', label: '排队中', icon: '⏳' },
+  { key: 'running', label: '重建中', icon: '⚡' },
+  { key: 'succeeded', label: '已完成', icon: '✓' },
+  { key: 'failed', label: '失败', icon: '✕' },
+  { key: 'cancelled', label: '已取消', icon: '' },
 ]
 
 const modelCatalog = [
   {
-    id: 'route_a',
+    id: 'worldmirror2',
+    category: '3D 场景重建',
     name: 'HY-WorldMirror-2.0',
-    tag: '主生产管线 · Route A',
+    desc: '多视角参考图与空间先验联合重建高保真 3D Gaussian Splatting 写实片场层，自动通过 set-package v1.2 审计。',
+    badge: '3DGS 神经渲染',
     vram: '10,240 MiB VRAM',
-    output: '.spz (3DGS) + set-package v1.2',
-    runtime: 'world-reconstruct-v0.1.0 · RTX 5090',
-    desc: '多视角参考图与空间先验联合重建高保真 3D Gaussian Splatting 写实片场层，自动校验打包规范并落盘。',
+    output: 'set-package v1.2 (.spz)',
+    adapterStatus: '执行适配已就绪',
+    ready: true,
+    chips: ['Route A', '.spz', 'RTX 5090'],
+    specDetail: '引擎镜像 world-reconstruct-v0.1.0，经 station-runtime GPU 租约准入，单卡峰值预算 10,240 MiB，单 .spz 上限 128 MiB。',
   },
   {
     id: 'dual_uv',
+    category: '几何与光照烘焙',
     name: 'Blender Dual-UV Baker',
-    tag: '几何与光照烘焙',
+    desc: '与 3DGS 写实层配对生成可碰撞、可布光的 Dual-UV 高精 Mesh 物理底模，支持片场查看器九机位核对。',
+    badge: 'Dual-UV Mesh',
     vram: '共享 RTX 5090',
-    output: 'scene.glb (Dual-UV 4K Baked)',
-    runtime: 'Blender 4.x Headless · Linux K8s',
-    desc: '与 3DGS 写实层配对生成可碰撞、可布光的 Dual-UV 高精 Mesh 物理底模，支持导演九机位核对。',
+    output: 'scene.glb (4K Baked)',
+    adapterStatus: '执行适配已就绪',
+    ready: true,
+    chips: ['Dual-UV', '.glb', '4K'],
+    specDetail: '无头 Blender 4.x 管线在 Linux K8s 5090 节点执行双层 UV 展开与光线追踪烘焙，交付可编辑物理底模。',
   },
   {
-    id: 'route_b',
+    id: 'route_b_proj',
+    category: '多视角贴图',
     name: 'Multi-View Projection',
-    tag: '预留扩展 · Route B',
-    vram: '12,288 MiB VRAM',
-    output: 'UV-Projected Mesh Texture',
-    runtime: 'Phase 2 槽位',
     desc: '面向多机位重投影自动贴图的扩展引擎槽位，与 Route A 共享统一作业表与 GPU 租约治理。',
+    badge: 'UV 重投影',
+    vram: '12,288 MiB VRAM',
+    output: 'UV-Projected Texture',
+    adapterStatus: '仅目录收录·暂不可提交',
+    ready: false,
+    chips: ['Route B', 'Phase 2'],
+    specDetail: 'Phase 1 仅保留接口槽位（route_b），待后续阶段接入后统一开放提交流程。',
   },
 ]
 
-const statusChips = [
-  { key: 'all', label: '全部状态' },
-  { key: 'queued', label: '⏳ 排队中' },
-  { key: 'running', label: '⚡ 重建中' },
-  { key: 'succeeded', label: '✓ 已完成' },
-  { key: 'failed', label: '✕ 失败' },
-  { key: 'cancelled', label: '已取消' },
+const mcpTools = [
+  { name: 'world.reconstruct', method: 'POST /api/v1/world/reconstruct', desc: '提交 3D 场景重建作业（route_a / route_b / route_c），按幂等键防重复扣费并绑定项目修订输入。' },
+  { name: 'world.job_status', method: 'POST /api/v1/world/job/status', desc: '查询重建作业状态、阶段进度、重试次数与已发布修订号。' },
+  { name: 'world.job_cancel', method: 'POST /api/v1/world/job/cancel', desc: '安全取消排队中或运行中的 3D 重建作业并触发 GPU 显存租约回收。' },
+  { name: 'world.job_result', method: 'POST /api/v1/world/job/result', desc: '获取已通过 set-package v1.2 审计的重建结果与产物文件清单。' },
+  { name: 'world.publish', method: 'POST /api/v1/world/publish', desc: '将重建产物原子提交至项目修订并签发可追溯资产版本。' },
 ]
 
-const totalAllCount = computed(() => {
-  const c = counts.value
-  return (c.queued || 0) + (c.running || 0) + (c.succeeded || 0) + (c.failed || 0) + (c.cancelled || 0)
+const breadcrumbLabel = computed(() => {
+  if (activeTab.value === 'models') return '模型'
+  if (activeTab.value === 'mcp') return 'MCP'
+  return '任务'
+})
+
+const avgDurationLabel = computed(() => {
+  const vals = jobs.value.map(j => j.total_seconds).filter((v): v is number => typeof v === 'number' && v > 0)
+  if (!vals.length) return '—'
+  const avg = vals.reduce((a, b) => a + b, 0) / vals.length
+  return formatDuration(avg)
+})
+
+const filteredModels = computed(() => {
+  const q = modelQuery.value.trim().toLowerCase()
+  return modelCatalog.filter(m => {
+    if (modelCategory.value !== 'all' && m.category !== modelCategory.value) return false
+    if (!q) return true
+    return (m.name + ' ' + m.desc + ' ' + m.category + ' ' + m.badge).toLowerCase().includes(q)
+  })
 })
 
 function displayTitle(job: Job): string {
@@ -140,27 +186,48 @@ function displayTitle(job: Job): string {
   return raw
 }
 
+function displayDesc(job: Job): string {
+  const engine = routeMeta[job.route]?.model || job.engine_version || 'HY-WorldMirror-2.0'
+  if (job.state === 'succeeded') {
+    return `${engine} 3D 场景重建已完成 · 阶段 ${job.stage || 'completed'} · 产物支持 set-package v1.2 审计与片场查看器预览。`
+  }
+  if (job.state === 'failed') {
+    return `${engine} 3D 场景重建失败 · 原因：${job.stage || '执行异常'} · 项目 ${shortId(job.project_id)}。`
+  }
+  if (job.state === 'running' || job.state === 'acquiring' || job.state === 'validating') {
+    return `${engine} 3D 场景重建进行中 · 当前阶段：${job.stage || job.state} · 第 ${job.attempt} 次尝试。`
+  }
+  return `${engine} 3D 场景重建任务 · 阶段 ${job.stage || job.state} · 项目 ${shortId(job.project_id)}。`
+}
+
 function formatTime(iso: string): string {
   if (!iso) return '—'
   const d = new Date(iso)
-  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString()
+  if (Number.isNaN(d.getTime())) return iso
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 
 function formatDuration(sec?: number | null): string {
   if (sec == null || !Number.isFinite(sec) || sec <= 0) return '—'
-  return sec >= 60 ? `${Math.floor(sec / 60)}m ${Math.round(sec % 60)}s` : `${Math.round(sec)}s`
+  return sec >= 60 ? `${Math.floor(sec / 60)}m${Math.round(sec % 60)}s` : `${Math.round(sec)}s`
 }
 
 function shortId(id: string): string {
-  return id.length > 20 ? `${id.slice(0, 8)}…${id.slice(-6)}` : id
+  return id.length > 18 ? `${id.slice(0, 8)}…${id.slice(-6)}` : id
 }
 
-function stageHint(job: Job): string {
-  if (job.state === 'succeeded') return '3D 重建已完成 · 可预览或发布为项目片场包'
-  if (job.state === 'running' || job.state === 'acquiring' || job.state === 'validating') return `进行中 · 当前阶段：${job.stage || job.state}`
-  if (job.state === 'failed') return `失败原因：${job.stage || '执行异常'}`
-  if (job.state === 'queued') return '排队等待 RTX 5090 GPU 准入租约'
-  return `状态：${statusLabels[job.state] || job.state}`
+function toggleMenu(jobId: string) {
+  openMenuId.value = openMenuId.value === jobId ? null : jobId
+}
+
+async function copyText(text: string) {
+  closeMenus()
+  try {
+    await navigator.clipboard.writeText(text)
+  } catch {
+    // ignore clipboard restrictions
+  }
 }
 
 async function request<T>(path: string, body: Record<string, string>): Promise<T> {
@@ -185,6 +252,7 @@ async function refresh() {
     total.value = typeof data.total === 'number' ? data.total : jobs.value.length
     counts.value = data.counts || {}
     projects.value = Array.isArray(data.projects) ? data.projects : []
+    lastSync.value = formatTime(new Date().toISOString())
   } catch (err) {
     if (current === generation) {
       errorMessage.value = err instanceof Error ? err.message : String(err)
@@ -195,6 +263,7 @@ async function refresh() {
 }
 
 async function act(job: Job, action: 'cancel' | 'publish' | 'viewer') {
+  closeMenus()
   if (busy.value) return
   const current = generation
   busy.value = true
@@ -224,328 +293,837 @@ async function act(job: Job, action: 'cancel' | 'publish' | 'viewer') {
 watch([selectedProject, selectedStatus, selectedRoute, searchQuery], () => {
   void refresh()
 })
-
-onMounted(() => {
-  void refresh()
-})
 </script>
 
 <template>
-  <div class="wm-shell">
-    <header class="wm-header">
-      <div class="wm-brand">
-        <span class="wm-logo" aria-hidden="true">◆</span>
-        <span class="wm-brand-name">World MCP</span>
-        <span class="wm-version-pill">v0.1.78</span>
+  <div class="vmp-page">
+    <header class="vmp-head">
+      <div class="vmp-breadcrumb">
+        <span>World MCP</span>
+        <span class="vmp-bc-sep">/</span>
+        <span class="vmp-bc-cur">{{ breadcrumbLabel }}</span>
       </div>
-      <div class="wm-metrics">
-        <span class="wm-metric-pill">任务 {{ totalAllCount }}</span>
-        <span class="wm-metric-pill">管线 {{ modelCatalog.length }}</span>
-        <span class="wm-metric-pill">MCP {{ mcpTools.length }}</span>
-        <button type="button" class="btn" :disabled="loading" @click="refresh">{{ loading ? '刷新中…' : '刷新' }}</button>
-      </div>
+      <h1 class="vmp-title">World MCP</h1>
+      <p class="vmp-subtitle">统一 3D 世界与神经渲染重建工具，安装后查看能力，按需连接本地 RTX 5090 重建服务。</p>
     </header>
 
-    <div class="wm-workspace">
-      <aside class="wm-nav" aria-label="World MCP 导航">
-        <p class="wm-nav-label">WORKSPACE</p>
-        <button
-          v-for="item in [['tasks', '01 / 任务'], ['models', '02 / 模型管线'], ['mcp', '03 / MCP 服务']]"
-          :key="item[0]"
-          type="button"
-          class="wm-nav-btn"
-          :class="{ selected: activeTab === item[0] }"
-          @click="activeTab = item[0] as typeof activeTab"
-        >
-          {{ item[1] }}
-        </button>
-      </aside>
-
-      <main class="wm-main">
-        <section v-if="activeTab === 'tasks'" class="wm-section">
-          <div class="wm-head">
-            <div>
-              <h1>3D 重建任务</h1>
-              <p class="wm-muted">数字世界与神经渲染片场重建任务 · 共 {{ total }} 条</p>
-            </div>
-          </div>
-
-          <div class="wm-toolbar">
-            <label class="wm-field wm-search">
-              <span>任务 / 场景 / 项目</span>
-              <input v-model="searchQuery" type="search" placeholder="搜索任务编号、场景标识或阶段…" />
-            </label>
-            <label class="wm-field">
-              <span>重建路线</span>
-              <select v-model="selectedRoute">
-                <option value="all">全部路线</option>
-                <option value="route_a">Route A · WorldMirror 2.0</option>
-                <option value="route_b">Route B · Multi-View Projection</option>
-                <option value="route_c">Route C · Custom</option>
-              </select>
-            </label>
-            <label class="wm-field">
-              <span>所属项目</span>
-              <select v-model="selectedProject">
-                <option value="all">全部项目 ({{ projects.length }})</option>
-                <option v-for="pid in projects" :key="pid" :value="pid">{{ shortId(pid) }}</option>
-              </select>
-            </label>
-          </div>
-
-          <div class="wm-chips">
-            <button
-              v-for="chip in statusChips"
-              :key="chip.key"
-              type="button"
-              class="wm-chip"
-              :class="{ active: selectedStatus === chip.key }"
-              @click="selectedStatus = chip.key"
-            >
-              <span>{{ chip.label }}</span>
-              <span v-if="chip.key !== 'all'" class="wm-chip-count">{{ counts[chip.key] || 0 }}</span>
-            </button>
-          </div>
-
-          <p v-if="errorMessage" class="wm-alert" role="alert">
-            {{ errorMessage }}
-            <button type="button" class="btn" @click="refresh">重试</button>
-          </p>
-
-          <p v-if="loading && !jobs.length" class="wm-empty">正在读取 3D 重建任务…</p>
-          <p v-else-if="!jobs.length" class="wm-empty">暂无符合条件的 3D 重建任务。</p>
-
-          <div v-else class="wm-grid">
-            <article v-for="job in jobs" :key="job.job_id" class="wm-card">
-              <div class="wm-card-banner" :class="job.state">
-                <div class="wm-card-identity">
-                  <strong>{{ routeMeta[job.route]?.model || job.engine_version || 'WorldMirror 2.0' }}</strong>
-                  <span class="wm-sep">×</span>
-                  <span>{{ routeMeta[job.route]?.label || '本地 5090' }}</span>
-                </div>
-                <span class="wm-status-pill" :class="job.state">{{ statusLabels[job.state] || job.state }}</span>
-                <div class="wm-card-center-hint">{{ stageHint(job) }}</div>
-                <div class="wm-card-times">
-                  <span>{{ formatTime(job.updated_at) }}</span>
-                  <span>总耗时 {{ formatDuration(job.total_seconds) }}</span>
-                </div>
-              </div>
-
-              <div class="wm-card-body">
-                <div class="wm-card-title" :title="job.title || job.job_id">{{ displayTitle(job) }}</div>
-                <p class="wm-card-sub" :title="job.job_id">
-                  ID: {{ shortId(job.job_id) }} · 项目: {{ shortId(job.project_id) }}
-                </p>
-                <p class="wm-card-stage">阶段：{{ job.stage || '—' }} · 第 {{ job.attempt }} 次尝试</p>
-
-                <div class="wm-card-footer">
-                  <div class="wm-tags">
-                    <span class="wm-tag">{{ routeMeta[job.route]?.badge || job.route }}</span>
-                    <span v-if="job.input_count" class="wm-tag">{{ job.input_count }} 项输入</span>
-                    <span v-if="job.published_revision_id" class="wm-tag published">已发布</span>
-                  </div>
-                  <div class="wm-actions">
-                    <button
-                      v-if="['queued', 'acquiring', 'running', 'validating'].includes(job.state)"
-                      type="button"
-                      class="btn"
-                      :disabled="busy"
-                      @click="act(job, 'cancel')"
-                    >
-                      取消
-                    </button>
-                    <button
-                      v-if="job.state === 'succeeded' && !job.published_revision_id && job.expected_revision_id"
-                      type="button"
-                      class="btn primary"
-                      :disabled="busy"
-                      @click="act(job, 'publish')"
-                    >
-                      发布
-                    </button>
-                    <button
-                      v-if="job.asset_id && job.asset_version_id"
-                      type="button"
-                      class="btn"
-                      :disabled="busy"
-                      @click="act(job, 'viewer')"
-                    >
-                      片场查看器
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </article>
-          </div>
-        </section>
-
-        <section v-else-if="activeTab === 'models'" class="wm-section">
-          <div class="wm-head">
-            <div>
-              <h1>模型与重建管线</h1>
-              <p class="wm-muted">RTX 5090 本地 3D 数字世界重建引擎与产物契约</p>
-            </div>
-          </div>
-          <div class="wm-grid">
-            <article v-for="m in modelCatalog" :key="m.id" class="wm-info-card">
-              <div class="wm-info-top">
-                <h3>{{ m.name }}</h3>
-                <span class="wm-tag">{{ m.tag }}</span>
-              </div>
-              <p class="wm-card-stage">{{ m.desc }}</p>
-              <div class="wm-tags">
-                <span class="wm-tag">{{ m.vram }}</span>
-                <span class="wm-tag">{{ m.output }}</span>
-                <span class="wm-tag">{{ m.runtime }}</span>
-              </div>
-            </article>
-          </div>
-        </section>
-
-        <section v-else class="wm-section">
-          <div class="wm-head">
-            <div>
-              <h1>World MCP 服务</h1>
-              <p class="wm-muted">独立一等公民 3D 重建 MCP 接口 · 已连接至 app-world 业务总线</p>
-            </div>
-          </div>
-          <div class="wm-tool-list">
-            <article v-for="tool in mcpTools" :key="tool.name" class="wm-info-card">
-              <div class="wm-info-top">
-                <code class="wm-tool-name">{{ tool.name }}</code>
-                <span class="wm-status-pill succeeded">已注册</span>
-              </div>
-              <p class="wm-card-stage">{{ tool.desc }}</p>
-            </article>
-          </div>
-        </section>
-      </main>
+    <div class="vmp-tabs-bar">
+      <nav class="vmp-tabs" aria-label="World MCP 页签">
+        <button type="button" class="vmp-tab" :class="{ active: activeTab === 'tasks' }" @click="activeTab = 'tasks'">任务</button>
+        <button type="button" class="vmp-tab" :class="{ active: activeTab === 'models' }" @click="activeTab = 'models'">模型</button>
+        <button type="button" class="vmp-tab" :class="{ active: activeTab === 'mcp' }" @click="activeTab = 'mcp'">MCP</button>
+      </nav>
+      <button type="button" class="vmp-refresh-pill" :disabled="loading" @click="refresh">
+        {{ loading ? '同步中…' : '刷新数据' }}
+      </button>
     </div>
+
+    <!-- 01. 任务 Tab -->
+    <section v-if="activeTab === 'tasks'" class="vmp-section">
+      <div class="vmp-meta-lines">
+        <p>任务状态同步：{{ lastSync || '—' }} · 数据按当前筛选统计。</p>
+        <p>平均处理耗时：{{ avgDurationLabel }} · 数量按路线、项目和关键词汇总。</p>
+      </div>
+
+      <div class="vmp-toolbar">
+        <label class="vmp-field vmp-field-search">
+          <span>任务名称 / 场景</span>
+          <input v-model="searchQuery" type="search" placeholder="搜索名称、场景标识或任务编号…" />
+        </label>
+        <label class="vmp-field vmp-field-select">
+          <span>路线</span>
+          <select v-model="selectedRoute">
+            <option value="all">全部路线</option>
+            <option value="route_a">Route A · HY-WorldMirror-2.0</option>
+            <option value="route_b">Route B · Multi-View Projection</option>
+            <option value="route_c">Route C · Custom</option>
+          </select>
+        </label>
+        <label class="vmp-field vmp-field-select">
+          <span>所属项目</span>
+          <select v-model="selectedProject">
+            <option value="all">全部项目</option>
+            <option v-for="pid in projects" :key="pid" :value="pid">{{ shortId(pid) }}</option>
+          </select>
+        </label>
+        <div class="vmp-toolbar-right">
+          <div class="vmp-view-switch" role="group" aria-label="视图模式">
+            <button type="button" :class="{ active: viewMode === 'gallery' }" @click="viewMode = 'gallery'">画廊模式</button>
+            <button type="button" :class="{ active: viewMode === 'table' }" @click="viewMode = 'table'">工单表格</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="vmp-chips">
+        <button
+          v-for="chip in statusChips"
+          :key="chip.key"
+          type="button"
+          class="vmp-chip"
+          :class="{ active: selectedStatus === chip.key }"
+          @click="selectedStatus = chip.key"
+        >
+          <span v-if="chip.icon" class="vmp-chip-icon">{{ chip.icon }}</span>
+          <span>{{ chip.label }}</span>
+          <span v-if="chip.key !== 'all'" class="vmp-chip-count">{{ counts[chip.key] || 0 }}</span>
+        </button>
+      </div>
+
+      <p v-if="errorMessage" class="vmp-alert" role="alert">
+        <span>{{ errorMessage }}</span>
+        <button type="button" class="vmp-refresh-pill" @click="refresh">重试</button>
+      </p>
+
+      <p v-if="loading && !jobs.length" class="vmp-empty">正在读取任务…</p>
+      <p v-else-if="!jobs.length" class="vmp-empty">暂无符合条件的 3D 重建任务。</p>
+
+      <!-- 画廊模式 -->
+      <div v-else-if="viewMode === 'gallery'" class="vmp-grid">
+        <article v-for="job in jobs" :key="job.job_id" class="vmp-card" :class="{ 'menu-open': openMenuId === job.job_id }">
+          <div class="vmp-thumb" :class="job.state">
+            <svg class="vmp-thumb-grid" viewBox="0 0 320 200" preserveAspectRatio="none" aria-hidden="true">
+              <defs>
+                <linearGradient :id="'g-' + job.job_id" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0%" stop-color="#182228" />
+                  <stop offset="55%" stop-color="#1f3138" />
+                  <stop offset="100%" stop-color="#10181d" />
+                </linearGradient>
+              </defs>
+              <rect width="320" height="200" :fill="'url(#g-' + job.job_id + ')'" />
+              <g stroke="rgba(110, 231, 183, 0.14)" stroke-width="1" fill="none">
+                <path d="M0 155 L320 155 M0 130 L320 130 M0 110 L320 110 M0 95 L320 95" />
+                <path d="M160 88 L20 200 M160 88 L90 200 M160 88 L160 200 M160 88 L230 200 M160 88 L300 200" />
+              </g>
+              <g v-if="job.state === 'succeeded'" stroke="rgba(52, 211, 153, 0.45)" stroke-width="1.2" fill="rgba(16, 185, 129, 0.12)">
+                <polygon points="160,48 214,76 160,104 106,76" />
+                <polygon points="106,76 160,104 160,148 106,120" />
+                <polygon points="214,76 160,104 160,148 214,120" />
+              </g>
+              <g v-else-if="job.state === 'failed'" stroke="rgba(248, 113, 113, 0.4)" stroke-width="1.2" fill="rgba(239, 68, 68, 0.08)">
+                <polygon points="160,52 210,78 160,104 110,78" />
+                <line x1="138" y1="68" x2="182" y2="88" />
+                <line x1="182" y1="68" x2="138" y2="88" />
+              </g>
+              <g v-else stroke="rgba(251, 191, 36, 0.5)" stroke-width="1.2" fill="rgba(245, 158, 11, 0.12)">
+                <polygon points="160,48 214,76 160,104 106,76" />
+                <circle cx="160" cy="76" r="14" />
+              </g>
+            </svg>
+
+            <div class="vmp-thumb-top">
+              <div class="vmp-identity-pill">
+                <strong>{{ routeMeta[job.route]?.model || 'HY-WorldMirror-2.0' }}</strong>
+                <span class="vmp-x">×</span>
+                <svg class="vmp-local-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                  <rect x="3" y="4" width="18" height="12" rx="2" />
+                  <path d="M8 20h8m-4-4v4" />
+                </svg>
+                <span>{{ routeMeta[job.route]?.channel || '本地' }}</span>
+              </div>
+              <span class="vmp-status-badge" :class="job.state">{{ statusLabels[job.state] || job.state }}</span>
+            </div>
+
+            <div class="vmp-thumb-bottom">
+              <span>{{ formatTime(job.updated_at) }}</span>
+              <span>运行 {{ formatDuration(job.total_seconds) }}</span>
+            </div>
+          </div>
+
+          <div class="vmp-card-body">
+            <div class="vmp-card-title" :title="job.title || job.job_id">{{ displayTitle(job) }}</div>
+            <p class="vmp-card-desc" :title="displayDesc(job)">{{ displayDesc(job) }}</p>
+            <div class="vmp-card-foot">
+              <div class="vmp-tags">
+                <span class="vmp-tag">{{ routeMeta[job.route]?.code || '3DGS' }}</span>
+                <span class="vmp-tag">{{ routeMeta[job.route]?.ext || '.spz' }}</span>
+                <span class="vmp-tag">{{ job.route === 'route_a' ? 'Route A' : job.route }}</span>
+                <span v-if="job.input_count" class="vmp-tag">{{ job.input_count }}输入</span>
+                <span v-if="job.published_revision_id" class="vmp-tag accent">已发布</span>
+              </div>
+              <div class="vmp-more-wrap">
+                <button type="button" class="vmp-more-btn" aria-label="更多操作" @click.stop="toggleMenu(job.job_id)">···</button>
+                <div v-if="openMenuId === job.job_id" class="vmp-menu" role="menu" @click.stop>
+                  <button
+                    v-if="job.asset_id && job.asset_version_id"
+                    type="button"
+                    class="vmp-menu-item"
+                    role="menuitem"
+                    @click="act(job, 'viewer')"
+                  >
+                    在片场查看器打开
+                  </button>
+                  <button
+                    v-if="job.state === 'succeeded' && !job.published_revision_id && job.expected_revision_id"
+                    type="button"
+                    class="vmp-menu-item"
+                    role="menuitem"
+                    @click="act(job, 'publish')"
+                  >
+                    发布为片场包
+                  </button>
+                  <button
+                    v-if="['queued', 'acquiring', 'running', 'validating'].includes(job.state)"
+                    type="button"
+                    class="vmp-menu-item danger"
+                    role="menuitem"
+                    @click="act(job, 'cancel')"
+                  >
+                    取消重建任务
+                  </button>
+                  <button type="button" class="vmp-menu-item" role="menuitem" @click="copyText(job.job_id)">
+                    复制任务编号
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <!-- 工单表格模式 -->
+      <div v-else class="vmp-table-wrap">
+        <table class="vmp-table">
+          <thead>
+            <tr>
+              <th>任务名称</th>
+              <th>模型 / 路线</th>
+              <th>状态</th>
+              <th>阶段 / 原因</th>
+              <th>所属项目</th>
+              <th>耗时</th>
+              <th>更新时间</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="job in jobs" :key="job.job_id">
+              <td>
+                <div class="vmp-td-title">{{ displayTitle(job) }}</div>
+                <div class="vmp-td-sub">{{ shortId(job.job_id) }}</div>
+              </td>
+              <td>{{ routeMeta[job.route]?.model || 'HY-WorldMirror-2.0' }} · 本地</td>
+              <td><span class="vmp-status-badge inline" :class="job.state">{{ statusLabels[job.state] || job.state }}</span></td>
+              <td class="vmp-td-mono">{{ job.stage || '—' }}</td>
+              <td class="vmp-td-mono">{{ shortId(job.project_id) }}</td>
+              <td>{{ formatDuration(job.total_seconds) }}</td>
+              <td>{{ formatTime(job.updated_at) }}</td>
+              <td>
+                <button
+                  v-if="['queued', 'acquiring', 'running', 'validating'].includes(job.state)"
+                  type="button"
+                  class="vmp-refresh-pill"
+                  :disabled="busy"
+                  @click="act(job, 'cancel')"
+                >
+                  取消
+                </button>
+                <button
+                  v-else-if="job.asset_id && job.asset_version_id"
+                  type="button"
+                  class="vmp-refresh-pill"
+                  :disabled="busy"
+                  @click="act(job, 'viewer')"
+                >
+                  查看器
+                </button>
+                <span v-else class="vmp-td-sub">—</span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 02. 模型 Tab (按 Video MCP 模型目录布局) -->
+    <section v-else-if="activeTab === 'models'" class="vmp-section">
+      <div class="vmp-meta-lines">
+        <p>任务状态同步：{{ lastSync || '—' }} · 数据按当前筛选统计。</p>
+        <p>按模型或渠道查看用途、规格与资料状态。</p>
+      </div>
+
+      <div class="vmp-toolbar">
+        <label class="vmp-field vmp-field-select">
+          <span>查看方式</span>
+          <select disabled>
+            <option>按渠道查看</option>
+          </select>
+        </label>
+        <label class="vmp-field vmp-field-search">
+          <span>搜索模型</span>
+          <input v-model="modelQuery" type="search" placeholder="模型名称或用途" />
+        </label>
+        <label class="vmp-field vmp-field-select">
+          <span>业务</span>
+          <select v-model="modelCategory">
+            <option value="all">全部业务</option>
+            <option value="3D 场景重建">3D 场景重建</option>
+            <option value="几何与光照烘焙">几何与光照烘焙</option>
+            <option value="多视角贴图">多视角贴图</option>
+          </select>
+        </label>
+        <label class="vmp-field vmp-field-select">
+          <span>渠道</span>
+          <select disabled>
+            <option>全部渠道</option>
+          </select>
+        </label>
+      </div>
+
+      <p class="vmp-catalog-count">{{ filteredModels.length }} 个模型卡片 · {{ modelCatalog.length }} 条目录能力 · 1 个渠道</p>
+
+      <div class="vmp-channel-box">
+        <div class="vmp-channel-head">
+          <div class="vmp-channel-title">
+            <span class="vmp-channel-icon-box" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" width="14" height="14">
+                <rect x="3" y="4" width="18" height="12" rx="2" />
+                <path d="M8 20h8m-4-4v4" />
+              </svg>
+            </span>
+            <strong>本地</strong>
+          </div>
+          <div class="vmp-channel-pills">
+            <span class="vmp-soft-pill">已审核规格</span>
+            <span class="vmp-soft-pill">{{ filteredModels.length }} 个模型</span>
+            <span class="vmp-soft-pill">RTX 5090 节点按需调度</span>
+          </div>
+        </div>
+
+        <div class="vmp-model-grid">
+          <article v-for="m in filteredModels" :key="m.id" class="vmp-model-card">
+            <div class="vmp-model-cat">{{ m.category }}</div>
+            <h3 class="vmp-model-name">{{ m.name }}</h3>
+            <p class="vmp-model-desc">{{ m.desc }}</p>
+            <div><span class="vmp-model-badge">{{ m.badge }}</span></div>
+
+            <div class="vmp-model-kv">
+              <span>显存预算</span>
+              <strong>{{ m.vram }}</strong>
+            </div>
+            <div class="vmp-model-kv">
+              <span>输出规范</span>
+              <strong>{{ m.output }}</strong>
+            </div>
+
+            <div class="vmp-model-status" :class="{ muted: !m.ready }">{{ m.adapterStatus }}</div>
+
+            <div class="vmp-model-foot">
+              <span class="vmp-model-foot-label">输出规格</span>
+              <div class="vmp-tags">
+                <span v-for="c in m.chips" :key="c" class="vmp-tag">{{ c }}</span>
+              </div>
+            </div>
+
+            <button type="button" class="vmp-spec-toggle" @click="expandedModel[m.id] = !expandedModel[m.id]">
+              {{ expandedModel[m.id] ? '▾' : '▸' }} 能力规格与审核状态
+            </button>
+            <p v-if="expandedModel[m.id]" class="vmp-spec-detail">{{ m.specDetail }}</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 03. MCP Tab -->
+    <section v-else class="vmp-section">
+      <div class="vmp-meta-lines">
+        <p>服务状态：已连接 · app-world 业务总线（5 项一等公民单点工具）。</p>
+        <p>所有工具遵循幂等键、项目修订边界与 set-package v1.2 审计门禁。</p>
+      </div>
+
+      <div class="vmp-channel-box">
+        <div class="vmp-channel-head">
+          <div class="vmp-channel-title">
+            <strong>World MCP Server</strong>
+          </div>
+          <div class="vmp-channel-pills">
+            <span class="vmp-status-badge inline succeeded">已连接</span>
+            <span class="vmp-soft-pill">{{ mcpTools.length }} 项 MCP 工具</span>
+          </div>
+        </div>
+
+        <div class="vmp-mcp-grid">
+          <article v-for="t in mcpTools" :key="t.name" class="vmp-model-card">
+            <div class="vmp-model-kv">
+              <code class="vmp-mcp-code">{{ t.name }}</code>
+              <span class="vmp-status-badge inline succeeded">已注册</span>
+            </div>
+            <p class="vmp-model-desc">{{ t.desc }}</p>
+            <div class="vmp-td-sub">{{ t.method }}</div>
+          </article>
+        </div>
+      </div>
+    </section>
   </div>
 </template>
 
 <style scoped>
-.wm-shell { width: 100%; min-width: 0; color: var(--ink); }
-.wm-header {
-  display: flex; align-items: center; justify-content: space-between; gap: 16px;
-  padding: 14px 24px; border-bottom: 1px solid var(--line); background: var(--panel);
-}
-.wm-brand { display: flex; align-items: center; gap: 10px; }
-.wm-logo { color: var(--accent); font-size: 16px; }
-.wm-brand-name { font-size: 15px; font-weight: 650; }
-.wm-version-pill, .wm-metric-pill {
-  display: inline-flex; align-items: center; padding: 3px 10px; border-radius: 999px;
-  font-size: 12px; color: var(--muted); background: var(--subtle); border: 1px solid var(--line);
-}
-.wm-metrics { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-
-.wm-workspace { display: grid; grid-template-columns: 184px minmax(0, 1fr); min-height: calc(100vh - 60px); }
-.wm-nav {
-  padding: 20px 14px; border-right: 1px solid var(--line); background: var(--panel);
-  display: flex; flex-direction: column; gap: 6px;
-}
-.wm-nav-label { font-size: 11px; letter-spacing: .08em; color: var(--muted); padding: 0 10px 8px; }
-.wm-nav-btn {
-  text-align: left; padding: 9px 12px; border-radius: 8px; font-size: 13px; color: var(--muted);
-}
-.wm-nav-btn:hover { background: var(--subtle); color: var(--ink); }
-.wm-nav-btn.selected { background: var(--subtle); color: var(--ink); font-weight: 600; border: 1px solid var(--line); }
-
-.wm-main { padding: 24px 28px 48px; min-width: 0; }
-.wm-section { max-width: 1440px; margin: 0 auto; }
-.wm-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
-.wm-head h1 { font-size: 24px; font-weight: 650; line-height: 1.25; }
-.wm-muted { color: var(--muted); font-size: 13px; margin-top: 4px; }
-
-.wm-toolbar {
-  display: grid; grid-template-columns: minmax(220px, 1.4fr) minmax(180px, 1fr) minmax(180px, 1fr);
-  gap: 12px; margin-bottom: 14px;
-}
-.wm-field { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
-.wm-field input, .wm-field select {
-  border: 1px solid var(--line); border-radius: 8px; padding: 8px 11px;
-  background: var(--panel); color: var(--ink); font-size: 13px;
+.vmp-page {
+  width: 100%;
+  min-width: 0;
+  padding: 16px 28px 48px;
+  color: var(--ink, #17231e);
 }
 
-.wm-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
-.wm-chip {
-  display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 999px;
-  border: 1px solid var(--line); background: var(--panel); color: var(--muted); font-size: 12px;
-}
-.wm-chip.active { background: var(--subtle); color: var(--ink); border-color: var(--accent); font-weight: 600; }
-.wm-chip-count { opacity: .8; font-variant-numeric: tabular-nums; }
+.vmp-head { margin-bottom: 14px; }
+.vmp-breadcrumb { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted, #6b7a73); margin-bottom: 6px; }
+.vmp-bc-sep { opacity: .6; }
+.vmp-bc-cur { color: var(--ink, #17231e); font-weight: 500; }
+.vmp-title { font-size: 26px; font-weight: 700; letter-spacing: -.4px; line-height: 1.2; color: var(--ink, #17231e); }
+.vmp-subtitle { margin-top: 6px; font-size: 13px; color: var(--muted, #6b7a73); }
 
-.wm-alert {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  padding: 10px 14px; border-radius: 10px; border: 1px solid var(--danger);
-  color: var(--danger); background: var(--panel); margin-bottom: 16px; font-size: 13px;
+.vmp-tabs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  border-bottom: 1px solid var(--line, #e2e8e5);
+  margin-bottom: 14px;
 }
-.wm-empty { padding: 48px 20px; text-align: center; color: var(--muted); }
-
-.wm-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; }
-.wm-card {
-  display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 12px;
-  background: var(--panel); overflow: hidden;
+.vmp-tabs { display: flex; align-items: center; gap: 22px; }
+.vmp-tab {
+  position: relative;
+  padding: 8px 2px 10px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted, #6b7a73);
 }
-.wm-card-banner {
-  position: relative; min-height: 136px; padding: 12px;
-  display: flex; flex-direction: column; justify-content: space-between;
-  background: linear-gradient(135deg, rgba(16, 185, 129, .14), rgba(15, 23, 42, .08));
-  border-bottom: 1px solid var(--line);
+.vmp-tab:hover { color: var(--ink, #17231e); }
+.vmp-tab.active {
+  color: var(--accent, #14966e);
+  font-weight: 600;
 }
-.wm-card-banner.failed { background: linear-gradient(135deg, rgba(239, 68, 68, .12), rgba(15, 23, 42, .06)); }
-.wm-card-banner.running, .wm-card-banner.acquiring, .wm-card-banner.validating {
-  background: linear-gradient(135deg, rgba(245, 158, 11, .16), rgba(15, 23, 42, .06));
-}
-.wm-card-identity {
-  display: inline-flex; align-items: center; gap: 6px; width: fit-content; max-width: 72%;
-  padding: 3px 9px; border-radius: 999px; font-size: 11px;
-  background: var(--panel); border: 1px solid var(--line); color: var(--ink);
-}
-.wm-sep { opacity: .5; }
-.wm-status-pill {
-  position: absolute; right: 12px; top: 12px;
-  display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px;
-  font-size: 11px; font-weight: 600; background: var(--panel); border: 1px solid var(--line); color: var(--muted);
-}
-.wm-status-pill.succeeded { color: var(--accent); border-color: var(--accent); }
-.wm-status-pill.failed { color: var(--danger); border-color: var(--danger); }
-.wm-status-pill.running, .wm-status-pill.acquiring, .wm-status-pill.validating { color: #d97706; border-color: #d97706; }
-
-.wm-card-center-hint { font-size: 12px; color: var(--muted); margin: 14px 0; line-height: 1.45; }
-.wm-card-times {
-  display: flex; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--muted);
+.vmp-tab.active::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent, #14966e);
 }
 
-.wm-card-body { padding: 14px; display: flex; flex-direction: column; gap: 6px; flex: 1; }
-.wm-card-title { font-size: 15px; font-weight: 650; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.wm-card-sub { font-size: 12px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-.wm-card-stage { font-size: 12px; color: var(--muted); line-height: 1.5; }
-.wm-card-footer {
-  margin-top: auto; padding-top: 10px; border-top: 1px solid var(--line);
-  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+.vmp-refresh-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line, #dbe3df);
+  background: var(--panel, #ffffff);
+  color: var(--muted, #5c6b64);
+  font-size: 12px;
 }
-.wm-tags { display: flex; flex-wrap: wrap; gap: 6px; }
-.wm-tag {
-  display: inline-flex; padding: 2px 8px; border-radius: 6px; font-size: 11px;
-  background: var(--subtle); color: var(--muted); border: 1px solid var(--line);
-}
-.wm-tag.published { color: var(--accent); border-color: var(--accent); }
-.wm-actions { display: flex; gap: 6px; }
+.vmp-refresh-pill:hover:not(:disabled) { color: var(--ink, #17231e); border-color: var(--accent, #14966e); }
 
-.wm-info-card {
-  padding: 16px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel);
-  display: flex; flex-direction: column; gap: 10px;
+.vmp-meta-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-bottom: 14px;
+  font-size: 12px;
+  color: var(--muted, #6b7a73);
 }
-.wm-info-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; position: relative; }
-.wm-info-top .wm-status-pill { position: static; }
-.wm-tool-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap: 14px; }
-.wm-tool-name { font-size: 14px; font-weight: 650; color: var(--ink); }
 
-@media (max-width: 860px) {
-  .wm-workspace { grid-template-columns: 1fr; }
-  .wm-nav { flex-direction: row; border-right: 0; border-bottom: 1px solid var(--line); overflow-x: auto; }
-  .wm-nav-label { display: none; }
-  .wm-toolbar { grid-template-columns: 1fr; }
+.vmp-toolbar {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.vmp-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--muted, #6b7a73);
+}
+.vmp-field-search { flex: 1 1 260px; max-width: 360px; }
+.vmp-field-select { flex: 0 1 190px; min-width: 150px; }
+.vmp-field input,
+.vmp-field select {
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--line, #dce3df);
+  border-radius: 8px;
+  background: var(--panel, #ffffff);
+  color: var(--ink, #17231e);
+  font-size: 13px;
+}
+.vmp-toolbar-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.vmp-view-switch {
+  display: inline-flex;
+  border: 1px solid var(--line, #dce3df);
+  border-radius: 8px;
+  background: var(--panel, #ffffff);
+  padding: 2px;
+}
+.vmp-view-switch button {
+  padding: 5px 11px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--muted, #6b7a73);
+}
+.vmp-view-switch button.active {
+  background: var(--subtle, #edf2ef);
+  color: var(--ink, #17231e);
+  font-weight: 600;
+}
+
+.vmp-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+.vmp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line, #dce3df);
+  background: var(--panel, #ffffff);
+  color: var(--muted, #5d6c65);
+  font-size: 12px;
+}
+.vmp-chip.active {
+  background: rgba(20, 150, 110, 0.1);
+  border-color: rgba(20, 150, 110, 0.45);
+  color: var(--accent, #14966e);
+  font-weight: 600;
+}
+.vmp-chip-icon { font-size: 11px; }
+.vmp-chip-count { font-variant-numeric: tabular-nums; opacity: .85; }
+
+.vmp-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--danger, #dc2626);
+  background: var(--panel, #ffffff);
+  color: var(--danger, #dc2626);
+  font-size: 13px;
+  margin-bottom: 14px;
+}
+.vmp-empty { padding: 48px 16px; text-align: center; color: var(--muted, #6b7a73); font-size: 13px; }
+
+/* 6-column responsive gallery grid matching Video MCP */
+.vmp-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(238px, 1fr));
+  gap: 14px;
+}
+.vmp-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line, #e1e7e4);
+  border-radius: 12px;
+  background: var(--panel, #ffffff);
+  overflow: visible;
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+.vmp-card:hover {
+  border-color: rgba(20, 150, 110, 0.35);
+  box-shadow: 0 4px 16px rgba(15, 23, 20, 0.06);
+}
+.vmp-card.menu-open { z-index: 25; }
+
+.vmp-thumb {
+  position: relative;
+  aspect-ratio: 16 / 10;
+  border-radius: 11px 11px 0 0;
+  overflow: hidden;
+  background: #182228;
+}
+.vmp-thumb-grid {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.vmp-thumb-top {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 8px 9px 0;
+}
+.vmp-identity-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 72%;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: rgba(14, 21, 25, 0.78);
+  color: #f1f5f4;
+  font-size: 10.5px;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.vmp-x { opacity: .65; }
+.vmp-local-icon { width: 12px; height: 12px; flex: none; opacity: .9; }
+
+.vmp-status-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.92);
+  color: #4b5a53;
+  white-space: nowrap;
+}
+.vmp-status-badge.inline { border: 1px solid var(--line, #dce3df); }
+.vmp-status-badge.succeeded { background: rgba(230, 248, 240, 0.95); color: #0f8a63; }
+.vmp-status-badge.failed { background: rgba(254, 236, 236, 0.95); color: #c83232; }
+.vmp-status-badge.running,
+.vmp-status-badge.acquiring,
+.vmp-status-badge.validating { background: rgba(254, 245, 227, 0.96); color: #b7791f; }
+
+.vmp-thumb-bottom {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 18px 9px 7px;
+  background: linear-gradient(to top, rgba(10, 15, 18, 0.85), transparent);
+  color: rgba(241, 245, 244, 0.92);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.vmp-card-body {
+  padding: 11px 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex: 1;
+}
+.vmp-card-title {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ink, #17231e);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.vmp-card-desc {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted, #6b7a73);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  min-height: 33px;
+}
+.vmp-card-foot {
+  margin-top: auto;
+  padding-top: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.vmp-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+.vmp-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--line, #e2e7e5);
+  background: var(--subtle, #f5f7f6);
+  color: var(--muted, #5c6b64);
+  font-size: 10.5px;
+}
+.vmp-tag.accent { border-color: rgba(20, 150, 110, 0.4); color: var(--accent, #14966e); background: rgba(20, 150, 110, 0.08); }
+
+.vmp-more-wrap { position: relative; flex: none; }
+.vmp-more-btn {
+  width: 24px;
+  height: 22px;
+  border-radius: 6px;
+  border: 1px solid var(--line, #e2e7e5);
+  background: var(--panel, #ffffff);
+  color: var(--muted, #5c6b64);
+  font-size: 12px;
+  line-height: 1;
+}
+.vmp-more-btn:hover { background: var(--subtle, #edf2ef); color: var(--ink, #17231e); }
+.vmp-menu {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 4px);
+  z-index: 30;
+  min-width: 144px;
+  padding: 5px;
+  border-radius: 10px;
+  border: 1px solid var(--line, #dce3df);
+  background: var(--panel, #ffffff);
+  box-shadow: 0 8px 24px rgba(15, 23, 20, 0.12);
+}
+.vmp-menu-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 7px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--ink, #17231e);
+}
+.vmp-menu-item:hover { background: var(--subtle, #edf2ef); }
+.vmp-menu-item.danger { color: var(--danger, #dc2626); }
+
+/* Table view */
+.vmp-table-wrap {
+  border: 1px solid var(--line, #e1e7e4);
+  border-radius: 12px;
+  background: var(--panel, #ffffff);
+  overflow-x: auto;
+}
+.vmp-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.vmp-table th, .vmp-table td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--line, #edf1ef); }
+.vmp-table th { font-size: 11.5px; font-weight: 600; color: var(--muted, #6b7a73); background: var(--subtle, #f7faf8); }
+.vmp-td-title { font-weight: 600; color: var(--ink, #17231e); }
+.vmp-td-sub { font-size: 11px; color: var(--muted, #6b7a73); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.vmp-td-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: var(--muted, #5c6b64); }
+
+/* Models & MCP channel box matching Video MCP */
+.vmp-catalog-count { font-size: 12px; color: var(--muted, #6b7a73); margin-bottom: 12px; }
+.vmp-channel-box {
+  border: 1px solid var(--line, #e1e7e4);
+  border-radius: 14px;
+  background: var(--panel, #ffffff);
+  padding: 16px 18px 20px;
+}
+.vmp-channel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-bottom: 14px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--line, #edf1ef);
+}
+.vmp-channel-title { display: flex; align-items: center; gap: 8px; font-size: 15px; }
+.vmp-channel-icon-box {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  border: 1px solid var(--line, #dce3df);
+  background: var(--subtle, #f5f8f6);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent, #14966e);
+}
+.vmp-channel-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.vmp-soft-pill {
+  display: inline-flex;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line, #e2e7e5);
+  background: var(--subtle, #f6f8f7);
+  color: var(--muted, #5c6b64);
+  font-size: 11px;
+}
+
+.vmp-model-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(255px, 1fr));
+  gap: 14px;
+}
+.vmp-mcp-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 14px;
+}
+.vmp-model-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 15px;
+  border-radius: 12px;
+  border: 1px solid var(--line, #e4eae7);
+  background: var(--panel, #ffffff);
+}
+.vmp-model-cat { font-size: 11px; color: var(--muted, #76857e); }
+.vmp-model-name { font-size: 15px; font-weight: 700; color: var(--ink, #17231e); line-height: 1.25; }
+.vmp-model-desc { font-size: 12px; line-height: 1.5; color: var(--muted, #5c6b64); }
+.vmp-model-badge {
+  display: inline-flex;
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: rgba(20, 150, 110, 0.12);
+  color: var(--accent, #14966e);
+  font-size: 11px;
+  font-weight: 600;
+}
+.vmp-model-kv {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--muted, #6b7a73);
+}
+.vmp-model-kv strong { color: var(--ink, #17231e); font-weight: 600; }
+.vmp-model-status {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line, #e2e7e5);
+  background: var(--subtle, #f7faf8);
+  font-size: 11.5px;
+  color: var(--ink, #17231e);
+}
+.vmp-model-status.muted { color: var(--muted, #6b7a73); }
+.vmp-model-foot {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--line, #edf1ef);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.vmp-model-foot-label { font-size: 11px; color: var(--muted, #6b7a73); }
+.vmp-spec-toggle {
+  text-align: left;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--accent, #14966e);
+  padding-top: 2px;
+}
+.vmp-spec-detail { font-size: 11.5px; line-height: 1.5; color: var(--muted, #5c6b64); }
+.vmp-mcp-code { font-size: 13.5px; font-weight: 700; color: var(--ink, #17231e); }
+
+@media (max-width: 720px) {
+  .vmp-page { padding: 14px 16px 36px; }
+  .vmp-toolbar-right { margin-left: 0; }
 }
 </style>
