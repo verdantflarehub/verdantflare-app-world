@@ -50,12 +50,14 @@ func (a *Assets) Handler(token string) (http.Handler, error) {
 		switch r.URL.Path {
 		case "/internal/dashboard/declaration":
 			data = a.Declaration()
-		case "/internal/dashboard/world-mcp-declaration":
-			data = []byte(strings.Replace(string(a.Declaration()), "\"appId\":\"world\"", "\"appId\":\"world-mcp\"", 1))
 		case "/internal/dashboard/index":
 			data = a.Index()
 		case "/internal/dashboard/navigation":
 			data = a.Navigation()
+			if len(data) == 0 {
+				w.WriteHeader(404)
+				return
+			}
 		default:
 			if !strings.HasPrefix(r.URL.Path, "/internal/dashboard/assets/") {
 				w.WriteHeader(404)

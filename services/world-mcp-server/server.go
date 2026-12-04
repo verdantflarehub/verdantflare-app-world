@@ -1,0 +1,708 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net/http"
+	"path"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/verdantflarehub/verdantflare-app-world/internal/buildinfo"
+	"github.com/verdantflarehub/verdantflare-app-world/internal/dashboard"
+	"github.com/verdantflarehub/verdantflare-app-world/internal/mcprpc"
+	"github.com/verdantflarehub/verdantflare-app-world/internal/strictjson"
+	"github.com/verdantflarehub/verdantflare-app-world/internal/world"
+)
+
+const maxRequestBytes = 2 << 20
+
+type Server struct {
+	store             JobStore
+	projects          ProjectClient
+	artifacts         ArtifactClient
+	worker            *Worker
+	assets            *dashboard.Assets
+	serviceTokenHash  [32]byte
+	serviceToken      string
+	freezeSubmissions atomic.Bool
+	autoDispatch      bool
+}
+
+type ServerConfig struct {
+	Store             JobStore
+	Projects          ProjectClient
+	Artifacts         ArtifactClient
+	Worker            *Worker
+	Assets            *dashboard.Assets
+	ServiceToken      string
+	FreezeSubmissions bool
+	AutoDispatch      bool
+}
+
+func NewServer(cfg ServerConfig) (*Server, error) {
+	if len(cfg.ServiceToken) < 32 || strings.ContainsAny(cfg.ServiceToken, " \r\n\t") {
+		return nil, errors.New("WORLD_MCP_SERVICE_TOKEN must be >= 32 non-whitespace chars")
+	}
+	if cfg.Store == nil || cfg.Projects == nil || cfg.Artifacts == nil {
+		return nil, errors.New("store, projects, and artifacts clients are required")
+	}
+	s := &Server{
+		store:            cfg.Store,
+		projects:         cfg.Projects,
+		artifacts:        cfg.Artifacts,
+		worker:           cfg.Worker,
+		assets:           cfg.Assets,
+		serviceTokenHash: sha256.Sum256([]byte("Bearer " + cfg.ServiceToken)),
+		serviceToken:     cfg.ServiceToken,
+		autoDispatch:     cfg.AutoDispatch,
+	}
+	s.freezeSubmissions.Store(cfg.FreezeSubmissions)
+	return s, nil
+}
+
+func (s *Server) SetFrozen(frozen bool) {
+	s.freezeSubmissions.Store(frozen)
+}
+
+func validUUID(v string) bool {
+	u, err := uuid.Parse(v)
+	return err == nil && u.String() == v
+}
+
+func validKey(v string) bool {
+	return len(v) > 0 && len(v) <= 256 && strings.TrimSpace(v) == v
+}
+
+func (s *Server) authenticate(r *http.Request) (Authority, bool) {
+	for _, h := range []string{"Authorization", "X-Organization-Id", "X-User-Id", "X-Request-Id"} {
+		if len(r.Header.Values(h)) != 1 {
+			return Authority{}, false
+		}
+	}
+	actual := sha256.Sum256([]byte(r.Header.Get("Authorization")))
+	if subtle.ConstantTimeCompare(actual[:], s.serviceTokenHash[:]) != 1 {
+		return Authority{}, false
+	}
+	auth := Authority{
+		UserID:         r.Header.Get("X-User-Id"),
+		OrganizationID: r.Header.Get("X-Organization-Id"),
+		RequestID:      r.Header.Get("X-Request-Id"),
+	}
+	if !validUUID(auth.UserID) || !validUUID(auth.OrganizationID) || !validUUID(auth.RequestID) {
+		return Authority{}, false
+	}
+	return auth, true
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeError(w http.ResponseWriter, auth Authority, status int, code, msg string) {
+	if auth.RequestID != "" {
+		w.Header().Set("X-Request-Id", auth.RequestID)
+	}
+	writeJSON(w, status, map[string]any{
+		"error": map[string]any{
+			"code":    code,
+			"message": msg,
+		},
+	})
+}
+
+func mapServiceErr(w http.ResponseWriter, auth Authority, err error) {
+	switch {
+	case errors.Is(err, errForbidden):
+		writeError(w, auth, http.StatusForbidden, "FORBIDDEN", "Access denied")
+	case errors.Is(err, errNotFound):
+		writeError(w, auth, http.StatusNotFound, "NOT_FOUND", "Resource not found")
+	case errors.Is(err, errConflict):
+		writeError(w, auth, http.StatusConflict, "CONFLICT", "Conflict or idempotency mismatch")
+	case errors.Is(err, errInvalid):
+		writeError(w, auth, http.StatusBadRequest, "INVALID_ARGUMENT", "Invalid request")
+	case err != nil && err.Error() == "JOB_NOT_READY":
+		writeError(w, auth, http.StatusConflict, "JOB_NOT_READY", "Job has not succeeded")
+	case err != nil && err.Error() == "MIGRATION_FROZEN":
+		writeError(w, auth, http.StatusServiceUnavailable, "MIGRATION_FROZEN", "Job submissions are temporarily frozen during migration")
+	default:
+		writeError(w, auth, http.StatusServiceUnavailable, "DEPENDENCY_UNAVAILABLE", "Service dependency unavailable")
+	}
+}
+
+type reconstructInput struct {
+	ProjectID       string   `json:"project_id"`
+	PriorRevisionID string   `json:"prior_revision_id"`
+	Route           string   `json:"route"`
+	InputFileIDs    []string `json:"input_file_ids"`
+	IdempotencyKey  string   `json:"idempotency_key"`
+}
+
+func (s *Server) handleReconstruct(ctx context.Context, auth Authority, req reconstructInput) (any, error) {
+	if s.freezeSubmissions.Load() {
+		return nil, errors.New("MIGRATION_FROZEN")
+	}
+	if !validUUID(req.ProjectID) || !validUUID(req.PriorRevisionID) || !validKey(req.IdempotencyKey) || len(req.InputFileIDs) == 0 || len(req.InputFileIDs) > 64 {
+		return nil, errInvalid
+	}
+	switch req.Route {
+	case "route_a", "route_b", "route_c":
+	default:
+		return nil, errInvalid
+	}
+	seen := map[string]bool{}
+	for _, id := range req.InputFileIDs {
+		if !validUUID(id) || seen[id] {
+			return nil, errInvalid
+		}
+		seen[id] = true
+	}
+	proj, err := s.projects.Open(ctx, auth, req.ProjectID, req.PriorRevisionID, true)
+	if err != nil {
+		if errors.Is(err, errForbidden) {
+			return nil, errNotFound
+		}
+		return nil, err
+	}
+	if !proj.Writable {
+		return nil, errNotFound
+	}
+	files := map[string]bool{}
+	for _, f := range proj.Manifest.Files {
+		files[f.ID] = true
+	}
+	for _, id := range req.InputFileIDs {
+		if !files[id] {
+			return nil, errNotFound
+		}
+	}
+	raw, _ := json.Marshal(req)
+	sum := sha256.Sum256(raw)
+	rec, err := s.store.CreateOrGet(ctx, JobRecord{
+		OrganizationID:  auth.OrganizationID,
+		AuthorityUserID: auth.UserID,
+		ProjectID:       req.ProjectID,
+		Route:           req.Route,
+		InputFileIDs:    req.InputFileIDs,
+		PriorRevisionID: req.PriorRevisionID,
+		IdempotencyKey:  req.IdempotencyKey,
+		InputDigest:     hex.EncodeToString(sum[:]),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if s.autoDispatch && s.worker != nil && rec.State == "queued" {
+		go func(j JobRecord) {
+			runCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			defer cancel()
+			_ = s.worker.ExecuteJob(runCtx, j)
+		}(rec)
+	}
+	return map[string]any{
+		"job_id":     rec.JobID,
+		"state":      rec.State,
+		"stage":      rec.Stage,
+		"attempt":    rec.Attempt,
+		"updated_at": rec.UpdatedAt,
+	}, nil
+}
+
+type jobListInput struct {
+	ProjectID string `json:"project_id"`
+	Status    string `json:"status"`
+	Route     string `json:"route"`
+	Query     string `json:"q"`
+}
+
+func (s *Server) handleJobList(ctx context.Context, auth Authority, req jobListInput) (any, error) {
+	records, err := s.store.List(ctx, auth.OrganizationID)
+	if err != nil {
+		return nil, err
+	}
+	counts := map[string]int{"queued": 0, "running": 0, "succeeded": 0, "failed": 0, "cancelled": 0, "stale": 0}
+	cutoff := time.Now().UTC().Add(-30 * time.Minute)
+	projSet := map[string]bool{}
+	projects := []string{}
+	items := []map[string]any{}
+	wantProject := strings.TrimSpace(req.ProjectID)
+	if wantProject == "all" {
+		wantProject = ""
+	}
+	wantStatus := strings.TrimSpace(req.Status)
+	if wantStatus == "all" {
+		wantStatus = ""
+	}
+	wantRoute := strings.TrimSpace(req.Route)
+	if wantRoute == "all" {
+		wantRoute = ""
+	}
+	q := strings.ToLower(strings.TrimSpace(req.Query))
+	for _, rec := range records {
+		if !projSet[rec.ProjectID] {
+			projSet[rec.ProjectID] = true
+			projects = append(projects, rec.ProjectID)
+		}
+		if wantProject != "" && rec.ProjectID != wantProject {
+			continue
+		}
+		if wantRoute != "" && rec.Route != wantRoute {
+			continue
+		}
+		bucket := rec.State
+		if bucket == "acquiring" || bucket == "validating" {
+			bucket = "running"
+		} else if bucket == "cancelling" {
+			bucket = "cancelled"
+		}
+		counts[bucket]++
+		if (bucket == "queued" || bucket == "running") && rec.UpdatedAt.Before(cutoff) {
+			counts["stale"]++
+		}
+		if wantStatus != "" && bucket != wantStatus && rec.State != wantStatus {
+			continue
+		}
+		item := map[string]any{
+			"job_id":                rec.JobID,
+			"project_id":            rec.ProjectID,
+			"route":                 rec.Route,
+			"state":                 rec.State,
+			"stage":                 rec.Stage,
+			"attempt":               rec.Attempt,
+			"idempotency_key":       rec.IdempotencyKey,
+			"input_digest":          rec.InputDigest,
+			"input_count":           len(rec.InputFileIDs),
+			"prior_revision_id":     rec.PriorRevisionID,
+			"published_revision_id": rec.PublishedRevisionID,
+			"updated_at":            rec.UpdatedAt,
+			"title":                 rec.IdempotencyKey,
+		}
+		if len(rec.ResultJSON) > 0 {
+			var meta map[string]any
+			if json.Unmarshal(rec.ResultJSON, &meta) == nil {
+				for _, k := range []string{"title", "engine_version", "created_at", "completed_at", "total_seconds", "peak_vram_mib", "exported_gaussians", "spz_bytes", "spz_path", "spz_sha256", "input_preview", "output_preview", "asset_id", "asset_version_id", "files"} {
+					if v, ok := meta[k]; ok && v != nil {
+						item[k] = v
+					}
+				}
+			}
+		}
+		if q != "" {
+			hay := strings.ToLower(rec.JobID + " " + rec.ProjectID + " " + rec.IdempotencyKey + " " + rec.Stage + " " + rec.Route)
+			if !strings.Contains(hay, q) {
+				continue
+			}
+		}
+		items = append(items, item)
+	}
+	return map[string]any{
+		"items":    items,
+		"total":    len(items),
+		"counts":   counts,
+		"projects": projects,
+	}, nil
+}
+
+type candidateFile struct {
+	ID      string `json:"id"`
+	Path    string `json:"path"`
+	Role    string `json:"role"`
+	Content struct {
+		VersionID string `json:"version_id"`
+	} `json:"content"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+}
+
+type candidatePayload struct {
+	Schema string          `json:"schema_version"`
+	Files  []candidateFile `json:"files"`
+	Audit  struct {
+		SPZ       bool `json:"spz_decodable"`
+		Geometry  bool `json:"glb_geometry"`
+		Materials bool `json:"glb_materials"`
+		UV0       bool `json:"uv0"`
+		UV1       bool `json:"uv1"`
+		Cameras   bool `json:"camera_registration"`
+	} `json:"audit"`
+}
+
+func (s *Server) handleJobAction(ctx context.Context, auth Authority, action, jobID, expectedRev, publishKey string) (any, error) {
+	if !validUUID(jobID) {
+		return nil, errInvalid
+	}
+	if action == "publish" && (!validUUID(expectedRev) || !validKey(publishKey)) {
+		return nil, errInvalid
+	}
+	rec, err := s.store.Get(ctx, auth.OrganizationID, jobID)
+	if err != nil {
+		return nil, err
+	}
+	requireWrite := action == "cancel" || action == "publish"
+	proj, err := s.projects.Open(ctx, auth, rec.ProjectID, rec.PriorRevisionID, requireWrite)
+	if err != nil {
+		if errors.Is(err, errForbidden) {
+			return nil, errNotFound
+		}
+		return nil, err
+	}
+	if requireWrite && !proj.Writable {
+		return nil, errNotFound
+	}
+	switch action {
+	case "status":
+		return map[string]any{
+			"job_id":                rec.JobID,
+			"state":                 rec.State,
+			"stage":                 rec.Stage,
+			"attempt":               rec.Attempt,
+			"updated_at":            rec.UpdatedAt,
+			"published_revision_id": rec.PublishedRevisionID,
+		}, nil
+	case "cancel":
+		updated, err := s.store.Cancel(ctx, auth.OrganizationID, jobID)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"job_id":     updated.JobID,
+			"state":      updated.State,
+			"stage":      updated.Stage,
+			"attempt":    updated.Attempt,
+			"updated_at": updated.UpdatedAt,
+		}, nil
+	case "result":
+		if rec.State != "succeeded" {
+			return nil, errors.New("JOB_NOT_READY")
+		}
+		return map[string]any{
+			"job_id":       rec.JobID,
+			"route":        rec.Route,
+			"input_digest": rec.InputDigest,
+			"result":       rec.ResultJSON,
+		}, nil
+	case "publish":
+		if rec.State != "succeeded" {
+			return nil, errors.New("JOB_NOT_READY")
+		}
+		reserved, err := s.store.ReservePublish(ctx, auth.OrganizationID, jobID, publishKey, expectedRev)
+		if err != nil {
+			return nil, err
+		}
+		if reserved.PublishedRevisionID != "" {
+			return map[string]any{
+				"job_id":                reserved.JobID,
+				"state":                 reserved.State,
+				"stage":                 reserved.Stage,
+				"attempt":               reserved.Attempt,
+				"updated_at":            reserved.UpdatedAt,
+				"published_revision_id": reserved.PublishedRevisionID,
+			}, nil
+		}
+		if proj.HeadRevisionID != "" && proj.HeadRevisionID != expectedRev {
+			return nil, errConflict
+		}
+		var cand candidatePayload
+		if json.Unmarshal(reserved.ResultJSON, &cand) != nil || cand.Schema != "1.2" || len(cand.Files) == 0 || len(cand.Files) > 32 {
+			return nil, errInvalid
+		}
+		if !cand.Audit.SPZ || !cand.Audit.Geometry || !cand.Audit.Materials || !cand.Audit.UV0 || !cand.Audit.UV1 || !cand.Audit.Cameras {
+			return nil, errInvalid
+		}
+		// Use frozen job authority when verifying candidate artifacts & committing (design §7.1).
+		frozenAuth := Authority{
+			UserID:         reserved.AuthorityUserID,
+			OrganizationID: reserved.OrganizationID,
+			RequestID:      auth.RequestID,
+		}
+		if !validUUID(frozenAuth.UserID) {
+			frozenAuth.UserID = auth.UserID
+		}
+		upserts := make([]map[string]any, 0, len(cand.Files))
+		for _, f := range cand.Files {
+			if !validUUID(f.ID) || f.Content.VersionID == "" || f.Size <= 0 || len(f.SHA256) != 64 {
+				return nil, errInvalid
+			}
+			ext := strings.ToLower(path.Ext(f.Path))
+			switch ext {
+			case ".spz", ".glb", ".json", ".gltf", ".png", ".jpg":
+			default:
+				return nil, errInvalid
+			}
+			meta, err := s.artifacts.GetMetadata(ctx, frozenAuth, f.Content.VersionID, reserved.ProjectID)
+			if err != nil {
+				return nil, err
+			}
+			if meta.Size != f.Size || meta.SHA256 != f.SHA256 {
+				return nil, errInvalid
+			}
+			h := sha256.New()
+			n, err := s.artifacts.DownloadContent(ctx, frozenAuth, f.Content.VersionID, reserved.ProjectID, h, f.Size)
+			if err != nil {
+				return nil, err
+			}
+			if n != f.Size || hex.EncodeToString(h.Sum(nil)) != f.SHA256 {
+				return nil, errInvalid
+			}
+			upserts = append(upserts, map[string]any{
+				"id":   f.ID,
+				"path": f.Path,
+				"role": f.Role,
+				"content": map[string]any{
+					"version_id": f.Content.VersionID,
+				},
+			})
+		}
+		commitResp, err := s.projects.Commit(ctx, frozenAuth, map[string]any{
+			"project_id":           reserved.ProjectID,
+			"expected_revision_id": expectedRev,
+			"commit_id":            reserved.JobID,
+			"changes": map[string]any{
+				"upsert_files": upserts,
+			},
+		})
+		if err != nil {
+			if errors.Is(err, errForbidden) {
+				return nil, errNotFound
+			}
+			return nil, err
+		}
+		if commitResp.ProjectID != reserved.ProjectID || !validUUID(commitResp.RevisionID) {
+			return nil, errDependency
+		}
+		done, err := s.store.MarkPublished(ctx, reserved.JobID, commitResp.RevisionID)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"job_id":                done.JobID,
+			"state":                 done.State,
+			"stage":                 done.Stage,
+			"attempt":               done.Attempt,
+			"updated_at":            done.UpdatedAt,
+			"published_revision_id": done.PublishedRevisionID,
+		}, nil
+	default:
+		return nil, errInvalid
+	}
+}
+
+func (s *Server) apiHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth, ok := s.authenticate(r)
+		if !ok {
+			writeError(w, auth, http.StatusForbidden, "FORBIDDEN", "Forbidden")
+			return
+		}
+		w.Header().Set("X-Request-Id", auth.RequestID)
+		p := r.URL.Path
+		if strings.HasPrefix(p, "/api/v1/world/") {
+			p = "/internal/v1/world/" + strings.TrimPrefix(p, "/api/v1/world/")
+		}
+		if p == "/internal/v1/world/models/status" && (r.Method == http.MethodGet || r.Method == http.MethodPost) {
+			writeJSON(w, http.StatusOK, s.worker.ModelsStatus(r.Context()))
+			return
+		}
+		mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if r.Method != http.MethodPost || r.URL.RawQuery != "" || err != nil || mt != "application/json" || r.Header.Get("Content-Encoding") != "" {
+			writeError(w, auth, http.StatusBadRequest, "INVALID_ARGUMENT", "Invalid request")
+			return
+		}
+		raw, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBytes+1))
+		if err != nil || len(raw) > maxRequestBytes {
+			writeError(w, auth, http.StatusBadRequest, "INVALID_ARGUMENT", "Payload too large")
+			return
+		}
+		decode := func(dst any) bool {
+			if strictjson.Decode(bytes.NewReader(raw), maxRequestBytes, dst) != nil {
+				writeError(w, auth, http.StatusBadRequest, "INVALID_ARGUMENT", "Malformed JSON")
+				return false
+			}
+			return true
+		}
+		var out any
+		switch p {
+		case "/internal/v1/world/reconstruct":
+			var req reconstructInput
+			if !decode(&req) {
+				return
+			}
+			out, err = s.handleReconstruct(r.Context(), auth, req)
+		case "/internal/v1/world/job/list":
+			var req jobListInput
+			if !decode(&req) {
+				return
+			}
+			out, err = s.handleJobList(r.Context(), auth, req)
+		case "/internal/v1/world/job/cleanup":
+			var req struct {
+				ProjectID      string `json:"project_id"`
+				CleanStale     bool   `json:"clean_stale"`
+				CleanFailed    bool   `json:"clean_failed"`
+				CleanCancelled bool   `json:"clean_cancelled"`
+			}
+			if !decode(&req) {
+				return
+			}
+			n, cErr := s.store.Cleanup(r.Context(), auth.OrganizationID, req.ProjectID, req.CleanStale, req.CleanFailed, req.CleanCancelled)
+			out, err = map[string]any{"deleted": n}, cErr
+		case "/internal/v1/world/job/delete":
+			var req struct {
+				JobID string `json:"job_id"`
+			}
+			if !decode(&req) {
+				return
+			}
+			if !validUUID(req.JobID) {
+				err = errInvalid
+			} else {
+				err = s.store.Delete(r.Context(), auth.OrganizationID, req.JobID)
+				out = map[string]any{"deleted": 1, "job_id": req.JobID}
+			}
+		case "/internal/v1/world/job/status", "/internal/v1/world/job/cancel", "/internal/v1/world/job/result":
+			var req struct {
+				JobID string `json:"job_id"`
+			}
+			if !decode(&req) {
+				return
+			}
+			action := strings.TrimPrefix(p, "/internal/v1/world/job/")
+			out, err = s.handleJobAction(r.Context(), auth, action, req.JobID, "", "")
+		case "/internal/v1/world/publish":
+			var req struct {
+				JobID              string `json:"job_id"`
+				ExpectedRevisionID string `json:"expected_revision_id"`
+				IdempotencyKey     string `json:"idempotency_key"`
+			}
+			if !decode(&req) {
+				return
+			}
+			out, err = s.handleJobAction(r.Context(), auth, "publish", req.JobID, req.ExpectedRevisionID, req.IdempotencyKey)
+		default:
+			writeError(w, auth, http.StatusNotFound, "NOT_FOUND", "Unknown route")
+			return
+		}
+		if err != nil {
+			mapServiceErr(w, auth, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
+}
+
+func (s *Server) BusinessHandler(health http.Handler) (http.Handler, error) {
+	mux := http.NewServeMux()
+	api := s.apiHandler()
+	mux.Handle("/internal/v1/world/", api)
+	mux.Handle("/api/v1/world/", api)
+	if s.assets != nil {
+		assetHandler, err := s.assets.Handler(s.serviceToken)
+		if err != nil {
+			return nil, err
+		}
+		mux.Handle("/internal/dashboard/", assetHandler)
+	}
+	if health != nil {
+		mux.Handle("GET /healthz", health)
+	}
+	return mux, nil
+}
+
+type captureWriter struct {
+	headers http.Header
+	status  int
+	body    bytes.Buffer
+}
+
+func (c *captureWriter) Header() http.Header         { return c.headers }
+func (c *captureWriter) WriteHeader(code int)        { c.status = code }
+func (c *captureWriter) Write(p []byte) (int, error) { return c.body.Write(p) }
+
+func (s *Server) MCPHandler() http.Handler {
+	api := s.apiHandler()
+	tools := world.ReconstructMCPTools()
+	routes := map[string]string{
+		"world.reconstruct": "/internal/v1/world/reconstruct",
+		"world.job_status":  "/internal/v1/world/job/status",
+		"world.job_cancel":  "/internal/v1/world/job/cancel",
+		"world.job_result":  "/internal/v1/world/job/result",
+		"world.publish":     "/internal/v1/world/publish",
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		var empty mcprpc.Request
+		auth, ok := s.authenticate(r)
+		if !ok {
+			mcprpc.Reject(w, r, empty, http.StatusForbidden, -32000, "Forbidden")
+			return
+		}
+		mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if r.Method != http.MethodPost || r.URL.RawQuery != "" || mt != "application/json" || err != nil || r.Header.Get("Content-Encoding") != "" {
+			mcprpc.Reject(w, r, empty, http.StatusBadRequest, -32600, "Invalid request")
+			return
+		}
+		req, err := mcprpc.Decode(r.Body)
+		if err != nil {
+			mcprpc.Reject(w, r, empty, http.StatusBadRequest, -32700, "Invalid JSON-RPC request")
+			return
+		}
+		w.Header().Set("X-Request-Id", auth.RequestID)
+		if mcprpc.Common(w, req, "verdantflare-world-mcp", buildinfo.Version) {
+			return
+		}
+		switch req.Method {
+		case "tools/list":
+			if len(req.ID) == 0 {
+				mcprpc.Reject(w, r, req, http.StatusBadRequest, -32600, "Request ID required")
+				return
+			}
+			mcprpc.Result(w, req, map[string]any{"tools": tools})
+		case "tools/call":
+			name, _, args, err := req.Call()
+			if err != nil {
+				mcprpc.Reject(w, r, req, http.StatusBadRequest, -32602, "Invalid tool parameters")
+				return
+			}
+			targetPath, ok := routes[name]
+			if !ok {
+				mcprpc.Reject(w, r, req, http.StatusNotFound, -32601, "Unknown tool")
+				return
+			}
+			inner := r.Clone(r.Context())
+			inner.URL.Path = targetPath
+			inner.Body = io.NopCloser(bytes.NewReader(args))
+			inner.ContentLength = int64(len(args))
+			capW := &captureWriter{headers: make(http.Header), status: http.StatusOK}
+			api.ServeHTTP(capW, inner)
+			data := json.RawMessage(capW.body.Bytes())
+			if !json.Valid(data) {
+				mcprpc.Reject(w, r, req, http.StatusServiceUnavailable, -32603, "Service response unavailable")
+				return
+			}
+			if capW.status >= 400 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(capW.status)
+			}
+			mcprpc.Result(w, req, map[string]any{
+				"content":           []map[string]string{{"type": "text", "text": capW.body.String()}},
+				"structuredContent": data,
+				"isError":           capW.status >= 400,
+			})
+		default:
+			mcprpc.Reject(w, r, req, http.StatusNotFound, -32601, "Method not found")
+		}
+	})
+}

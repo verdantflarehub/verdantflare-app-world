@@ -26,12 +26,16 @@ type ToolDefinition struct {
 }
 type ServiceRegistration struct {
 	Domain         string           `json:"domain"`
+	AppID          string           `json:"app_id,omitempty"`
+	InstallationID string           `json:"installation_id,omitempty"`
 	Endpoint       string           `json:"endpoint"`
 	HealthEndpoint string           `json:"health_endpoint"`
 	Version        string           `json:"version"`
 	UpdatedAt      string           `json:"updated_at"`
 	Tools          []ToolDefinition `json:"tools"`
 }
+
+var domainKeyPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
 
 var versionPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
 var toolPattern = regexp.MustCompile(`^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$`)
@@ -51,22 +55,42 @@ func cleanURL(raw string) (*url.URL, bool) {
 	return u, true
 }
 func registration(address, version string, tools []ToolDefinition) (ServiceRegistration, error) {
+	return registrationForIdentity(Domain, strings.TrimSpace(os.Getenv("WORLD_APP_ID")), strings.TrimSpace(os.Getenv("WORLD_INSTALLATION_ID")), address, version, tools)
+}
+
+func registrationForIdentity(serviceKey, appID, installationID, address, version string, tools []ToolDefinition) (ServiceRegistration, error) {
 	u, ok := cleanURL(address)
-	if !ok || u.Path != "/mcp" || !versionPattern.MatchString(version) {
+	if !ok || u.Path != "/mcp" || !versionPattern.MatchString(version) || !domainKeyPattern.MatchString(serviceKey) {
 		return ServiceRegistration{}, errors.New("invalid MCP registration")
 	}
 	if ip := net.ParseIP(u.Hostname()); u.Scheme != "https" && (ip == nil || !ip.IsLoopback()) {
 		return ServiceRegistration{}, errors.New("MCP non-loopback advertisement requires TLS")
 	}
 	u.Path = "/healthz"
-	r := ServiceRegistration{Domain: Domain, Endpoint: address, HealthEndpoint: u.String(), Version: version, UpdatedAt: time.Now().UTC().Format(time.RFC3339), Tools: tools}
-	if !validRegistration(ServicesPrefix+Domain, r) {
+	r := ServiceRegistration{
+		Domain:         serviceKey,
+		AppID:          appID,
+		InstallationID: installationID,
+		Endpoint:       address,
+		HealthEndpoint: u.String(),
+		Version:        version,
+		UpdatedAt:      time.Now().UTC().Format(time.RFC3339),
+		Tools:          tools,
+	}
+	if !validRegistration(ServicesPrefix+serviceKey, r) {
 		return ServiceRegistration{}, errors.New("invalid MCP tool declaration")
 	}
 	return r, nil
 }
 func validRegistration(key string, r ServiceRegistration) bool {
-	if key != ServicesPrefix+Domain || r.Domain != Domain || !versionPattern.MatchString(r.Version) || len(r.Tools) == 0 {
+	if !strings.HasPrefix(key, ServicesPrefix) {
+		return false
+	}
+	expectedDomain := strings.TrimPrefix(key, ServicesPrefix)
+	if !domainKeyPattern.MatchString(expectedDomain) || r.Domain != expectedDomain || !versionPattern.MatchString(r.Version) || len(r.Tools) == 0 {
+		return false
+	}
+	if expectedDomain != Domain && expectedDomain != "world-mcp" {
 		return false
 	}
 	u, ok := cleanURL(r.Endpoint)
@@ -115,13 +139,17 @@ func endpoints(raw string) ([]string, error) {
 // Start is optional only when both registration settings are absent. Shutdown
 // revokes the publication's lease before closing its private client.
 func Start(ctx context.Context, address, registryEndpoints, version string, tools []ToolDefinition) (*Publication, error) {
+	return StartWithIdentity(ctx, Domain, strings.TrimSpace(os.Getenv("WORLD_APP_ID")), strings.TrimSpace(os.Getenv("WORLD_INSTALLATION_ID")), address, registryEndpoints, version, tools)
+}
+
+func StartWithIdentity(ctx context.Context, serviceKey, appID, installationID, address, registryEndpoints, version string, tools []ToolDefinition) (*Publication, error) {
 	if address == "" && registryEndpoints == "" {
 		return nil, nil
 	}
 	if address == "" || registryEndpoints == "" {
 		return nil, errors.New("MCP address and registry endpoints are required together")
 	}
-	r, err := registration(address, version, tools)
+	r, err := registrationForIdentity(serviceKey, appID, installationID, address, version, tools)
 	if err != nil {
 		return nil, err
 	}

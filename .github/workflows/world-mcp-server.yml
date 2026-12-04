@@ -1,0 +1,103 @@
+name: World MCP Server
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [release]
+    paths:
+      - services/world-mcp-server/**
+      - internal/dashboard/**
+      - internal/mcpregistration/**
+      - internal/mcprpc/**
+      - internal/world/mcp.go
+      - internal/world/mcp_schemas.json
+      - dashboard/**
+      - .github/workflows/world-mcp-server.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: world-mcp-server-release
+  cancel-in-progress: false
+
+env:
+  REGISTRY_ENDPOINT: ${{ secrets.REGISTRY_ENDPOINT_ALIYUN }}
+  IMAGE_NAME: wod/verdantflare-app
+
+jobs:
+  image:
+    name: Build and publish world-mcp-server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Configure release destination
+        id: image
+        shell: bash
+        run: |
+          set -euo pipefail
+          endpoint="${REGISTRY_ENDPOINT%/}"
+          version="$(tr -d '\r\n' < services/world-mcp-server/VERSION)"
+          [[ "$endpoint" =~ ^[a-zA-Z0-9.-]+(:[0-9]+)?$ ]] || exit 1
+          [[ "$version" =~ ^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$ ]] || exit 1
+          echo "endpoint=$endpoint" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$endpoint/$IMAGE_NAME:world-mcp-v$version" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ steps.image.outputs.endpoint }}
+          username: ${{ secrets.REGISTRY_USER_ALIYUN }}
+          password: ${{ secrets.REGISTRY_PASSWORD_ALIYUN }}
+      - name: Refuse an existing release tag
+        env:
+          IMAGE: ${{ steps.image.outputs.tag }}
+        run: bash scripts/check-image-absent.sh
+      - name: Export compiled World MCP Dashboard metadata
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: services/world-mcp-server/Dockerfile
+          target: dashboard-artifact
+          push: false
+          platforms: linux/amd64
+          outputs: type=local,dest=release/dashboard
+          build-args: APP_VERSION=${{ steps.image.outputs.version }}
+          cache-from: type=gha,scope=world-mcp-server
+          provenance: false
+          sbom: false
+      - name: Build and publish versioned image
+        id: publish
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: services/world-mcp-server/Dockerfile
+          push: true
+          platforms: linux/amd64
+          tags: ${{ steps.image.outputs.tag }}
+          build-args: APP_VERSION=${{ steps.image.outputs.version }}
+          cache-from: type=gha,scope=world-mcp-server
+          cache-to: type=gha,mode=max,scope=world-mcp-server
+          provenance: false
+          sbom: false
+      - name: Record delivery identity
+        env:
+          APP_VERSION: ${{ steps.image.outputs.version }}
+          IMAGE: ${{ steps.image.outputs.tag }}
+          IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
+        run: |
+          set -euo pipefail
+          jq -n --arg appId 'world-mcp' --arg appVersion "$APP_VERSION" \
+            --arg image "$IMAGE" --arg imageDigest "$IMAGE_DIGEST" \
+            --arg repository "$GITHUB_REPOSITORY" --arg revision "$GITHUB_SHA" \
+            '{schemaVersion:1,appId:$appId,appVersion:$appVersion,image:$image,imageDigest:$imageDigest,repository:$repository,revision:$revision}' > release/delivery.json
+      - name: Upload exact World MCP Dashboard delivery material
+        uses: actions/upload-artifact@v4
+        with:
+          name: world-mcp-dashboard-${{ steps.image.outputs.version }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 30

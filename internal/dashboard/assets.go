@@ -74,6 +74,13 @@ func validName(name string) bool {
 func hash(data []byte) string { h := sha256.Sum256(data); return hex.EncodeToString(h[:]) }
 
 func Load(root, version string) (*Assets, error) {
+	return LoadForApp(root, "world", version)
+}
+
+func LoadForApp(root, expectedAppID, version string) (*Assets, error) {
+	if expectedAppID != "world" && expectedAppID != "world-mcp" {
+		return nil, errors.New("unsupported dashboard appId")
+	}
 	r, err := os.OpenRoot(root)
 	if err != nil {
 		return nil, errors.New("dashboard assets unavailable")
@@ -100,10 +107,16 @@ func Load(root, version string) (*Assets, error) {
 		return nil, err
 	}
 	var metadata declaration
-	if strictjson.Decode(bytes.NewReader(d), 64<<10, &metadata) != nil || metadata.SchemaVersion != 1 || metadata.AppID != "world" || metadata.AppVersion != version ||
+	policyValid := func(ref string) bool {
+		if expectedAppID == "world-mcp" {
+			return ref == "world-mcp-jobs-v1"
+		}
+		return ref == "world-learning-v1" || ref == "world-analysis-v1" || ref == "world-set-review-v1"
+	}
+	if strictjson.Decode(bytes.NewReader(d), 64<<10, &metadata) != nil || metadata.SchemaVersion != 1 || metadata.AppID != expectedAppID || metadata.AppVersion != version ||
 		metadata.Dashboard.EntryRef != "dashboard/index.html" || metadata.Dashboard.Adapter != "wujie" || metadata.Dashboard.SDKMajor != 1 ||
 		metadata.Dashboard.MinimumSDKVersion != "1.1.0" ||
-		(metadata.Dashboard.AppAPIPolicyRef != "world-learning-v1" && metadata.Dashboard.AppAPIPolicyRef != "world-analysis-v1" && metadata.Dashboard.AppAPIPolicyRef != "world-set-review-v1") || metadata.Dashboard.ArtifactDigest != "sha256:"+hash(index) {
+		!policyValid(metadata.Dashboard.AppAPIPolicyRef) || metadata.Dashboard.ArtifactDigest != "sha256:"+hash(index) {
 		return nil, errors.New("invalid dashboard declaration")
 	}
 	var entries struct {
@@ -113,26 +126,29 @@ func Load(root, version string) (*Assets, error) {
 	if strictjson.Decode(bytes.NewReader(index), 64<<10, &entries) != nil || entries.SchemaVersion != 1 || len(entries.Files) < 1 || len(entries.Files) > 256 || entries.Files["index.html"] == "" {
 		return nil, errors.New("invalid dashboard index")
 	}
-	navigation, err := read("navigation-declaration.json", 64<<10)
-	if err != nil {
-		return nil, err
-	}
-	var nav struct {
-		SchemaVersion  int    `json:"schemaVersion"`
-		AppID          string `json:"appId"`
-		AppVersion     string `json:"appVersion"`
-		ArtifactDigest string `json:"artifactDigest"`
-		Entry          struct {
-			Children      []navigationChild `json:"children,omitempty"`
-			EntryID       string            `json:"entryId"`
-			Title         string            `json:"title"`
-			IconRef       string            `json:"iconRef"`
-			Route         string            `json:"route"`
-			AccessRuleRef string            `json:"accessRuleRef"`
-		} `json:"entry"`
-	}
-	if strictjson.Decode(bytes.NewReader(navigation), 64<<10, &nav) != nil || !validNavigationChildren(nav.SchemaVersion, nav.Entry.Children) || nav.AppID != metadata.AppID || nav.AppVersion != version || nav.ArtifactDigest != metadata.Dashboard.ArtifactDigest || nav.Entry.EntryID != "main" || nav.Entry.Title != "数字世界" || nav.Entry.IconRef != "globe" || nav.Entry.Route != "/" || nav.Entry.AccessRuleRef != "world-read" {
-		return nil, errors.New("invalid navigation declaration")
+	var navigation []byte
+	if expectedAppID == "world" {
+		navigation, err = read("navigation-declaration.json", 64<<10)
+		if err != nil {
+			return nil, err
+		}
+		var nav struct {
+			SchemaVersion  int    `json:"schemaVersion"`
+			AppID          string `json:"appId"`
+			AppVersion     string `json:"appVersion"`
+			ArtifactDigest string `json:"artifactDigest"`
+			Entry          struct {
+				Children      []navigationChild `json:"children,omitempty"`
+				EntryID       string            `json:"entryId"`
+				Title         string            `json:"title"`
+				IconRef       string            `json:"iconRef"`
+				Route         string            `json:"route"`
+				AccessRuleRef string            `json:"accessRuleRef"`
+			} `json:"entry"`
+		}
+		if strictjson.Decode(bytes.NewReader(navigation), 64<<10, &nav) != nil || !validNavigationChildren(nav.SchemaVersion, nav.Entry.Children) || nav.AppID != metadata.AppID || nav.AppVersion != version || nav.ArtifactDigest != metadata.Dashboard.ArtifactDigest || nav.Entry.EntryID != "main" || nav.Entry.Title != "数字世界" || nav.Entry.IconRef != "globe" || nav.Entry.Route != "/" || nav.Entry.AccessRuleRef != "world-read" {
+			return nil, errors.New("invalid navigation declaration")
+		}
 	}
 	a := &Assets{declaration: d, index: index, navigation: navigation, files: map[string][]byte{}}
 	for name, digest := range entries.Files {

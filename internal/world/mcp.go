@@ -24,12 +24,46 @@ type MCPTool struct {
 	InputSchema map[string]any `json:"inputSchema"`
 }
 
-func MCPTools() []MCPTool {
+var reconstructToolNames = map[string]bool{
+	"world.reconstruct": true,
+	"world.job_status":  true,
+	"world.job_cancel":  true,
+	"world.job_result":  true,
+	"world.publish":     true,
+}
+
+func allEmbeddedMCPTools() []MCPTool {
 	var tools []MCPTool
 	if json.Unmarshal(generatedTools, &tools) != nil {
 		panic("invalid embedded MCP tool schema")
 	}
 	return tools
+}
+
+// MCPTools returns only app-world's content and review tools. Reconstruction
+// job tools belong exclusively to the independent world-mcp application.
+func MCPTools() []MCPTool {
+	all := allEmbeddedMCPTools()
+	out := make([]MCPTool, 0, len(all))
+	for _, tool := range all {
+		if !reconstructToolNames[tool.Name] {
+			out = append(out, tool)
+		}
+	}
+	return out
+}
+
+// ReconstructMCPTools returns the five 3D reconstruction job tools owned by
+// world-mcp-server.
+func ReconstructMCPTools() []MCPTool {
+	all := allEmbeddedMCPTools()
+	out := make([]MCPTool, 0, len(reconstructToolNames))
+	for _, tool := range all {
+		if reconstructToolNames[tool.Name] {
+			out = append(out, tool)
+		}
+	}
+	return out
 }
 
 // MCPHandler shares HTTP parsing and persistent operations.
@@ -44,11 +78,6 @@ func (s *Service) MCPHandler(token string, _ ...string) (http.Handler, error) {
 	for _, tool := range tools {
 		routes[tool.Name] = "/internal/v1/" + strings.Replace(tool.Name, ".", "/", 1)
 	}
-	routes["world.reconstruct"] = "/internal/v1/world/reconstruct"
-	routes["world.job_status"] = "/internal/v1/world/job/status"
-	routes["world.job_cancel"] = "/internal/v1/world/job/cancel"
-	routes["world.job_result"] = "/internal/v1/world/job/result"
-	routes["world.publish"] = "/internal/v1/world/publish"
 	for _, action := range []string{"open", "append", "status"} {
 		routes["world.review_"+action] = "/internal/v1/world/review/" + action
 	}
