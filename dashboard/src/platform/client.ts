@@ -10,7 +10,7 @@ const cancelled = () => new DOMException('页面已隐藏或会话已失效。',
 /** Application consumer: explicit read operations, using the injected SDK only. */
 export function createReadClient(sdk: AppSDK, domain: 'project' | 'world') {
   const context = sdk.context.get()
-  if (context.appId !== domain) throw new Error('应用身份不匹配。')
+  if (context.appId !== domain && !(domain === 'world' && context.appId === 'world-mcp')) throw new Error('应用身份不匹配。')
   const initialIdentity = identity(context)
   let disposed = false, hidden = false, generation = 0
   const controllers = new Set<AbortController>()
