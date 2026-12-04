@@ -50,6 +50,8 @@ func (a *Assets) Handler(token string) (http.Handler, error) {
 		switch r.URL.Path {
 		case "/internal/dashboard/declaration":
 			data = a.Declaration()
+		case "/internal/dashboard/world-mcp-declaration":
+			data = []byte(strings.Replace(string(a.Declaration()), "\"appId\":\"world\"", "\"appId\":\"world-mcp\"", 1))
 		case "/internal/dashboard/index":
 			data = a.Index()
 		case "/internal/dashboard/navigation":

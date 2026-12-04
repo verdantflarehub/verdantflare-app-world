@@ -40,7 +40,15 @@ async function mount() {
   ] })
   const app = createApp({ render: () => h(RouterView) }).use(router)
   document.body.dataset.theme = sdk.theme.get()
-  await router.replace(canonicalRoute('world', sdk.navigation.get().path))
+  const isWorldMCP = (() => {
+    try {
+      if ((sdk as { context?: { appId?: string } }).context?.appId === 'world-mcp') return true
+      if (typeof window !== 'undefined' && (window.location.href.includes('world-mcp') || String(window.parent?.location?.hash || '').includes('/apps/world-mcp'))) return true
+    } catch {}
+    return false
+  })()
+  const initialPath = canonicalRoute('world', sdk.navigation.get().path)
+  await router.replace(isWorldMCP && initialPath === '/' ? '/reconstruct-jobs' : initialPath)
   await router.isReady()
   app.mount(root)
   let disposed = false, revision = sdk.navigation.get().revision
