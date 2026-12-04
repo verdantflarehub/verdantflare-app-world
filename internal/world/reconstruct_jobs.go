@@ -34,6 +34,133 @@ type reconstructionStatus struct {
 	Revision string    `json:"published_revision_id,omitempty"`
 }
 
+type reconstructListRequest struct {
+	Project string `json:"project_id"`
+	Status  string `json:"status"`
+	Route   string `json:"route"`
+	Query   string `json:"q"`
+}
+
+type reconstructListItem struct {
+	JobID             string         `json:"job_id"`
+	ProjectID         string         `json:"project_id"`
+	Route             string         `json:"route"`
+	State             string         `json:"state"`
+	Stage             string         `json:"stage"`
+	Attempt           int            `json:"attempt"`
+	IdempotencyKey    string         `json:"idempotency_key"`
+	InputDigest       string         `json:"input_digest"`
+	InputCount        int            `json:"input_count"`
+	PriorRevisionID   string         `json:"prior_revision_id"`
+	PublishedRevision string         `json:"published_revision_id,omitempty"`
+	UpdatedAt         time.Time      `json:"updated_at"`
+	Title             string         `json:"title,omitempty"`
+	EngineVersion     string         `json:"engine_version,omitempty"`
+	TotalSeconds      *float64       `json:"total_seconds,omitempty"`
+	AssetID           string         `json:"asset_id,omitempty"`
+	AssetVersionID    string         `json:"asset_version_id,omitempty"`
+	Files             []map[string]any `json:"files,omitempty"`
+}
+
+func (s *Service) reconstructList(ctx context.Context, p Principal, r reconstructListRequest) (any, error) {
+	rows, err := s.db.Query(ctx, `SELECT job_id, project_id, route, state, stage, attempt,
+ idempotency_key, input_digest, cardinality(input_file_ids), prior_revision_id,
+ coalesce(published_revision_id,''), updated_at, result_json
+ FROM studio.world_reconstruct_jobs
+ WHERE organization_id=$1
+ ORDER BY updated_at DESC
+ LIMIT 200`, p.OrganizationID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	counts := map[string]int{"queued": 0, "running": 0, "succeeded": 0, "failed": 0, "cancelled": 0}
+	projSet := map[string]bool{}
+	projects := []string{}
+	items := []reconstructListItem{}
+	q := strings.ToLower(strings.TrimSpace(r.Query))
+	wantProject := strings.TrimSpace(r.Project)
+	if wantProject == "all" {
+		wantProject = ""
+	}
+	wantStatus := strings.TrimSpace(r.Status)
+	if wantStatus == "all" {
+		wantStatus = ""
+	}
+	wantRoute := strings.TrimSpace(r.Route)
+	if wantRoute == "all" {
+		wantRoute = ""
+	}
+
+	for rows.Next() {
+		var it reconstructListItem
+		var resRaw []byte
+		if err := rows.Scan(&it.JobID, &it.ProjectID, &it.Route, &it.State, &it.Stage, &it.Attempt,
+			&it.IdempotencyKey, &it.InputDigest, &it.InputCount, &it.PriorRevisionID,
+			&it.PublishedRevision, &it.UpdatedAt, &resRaw); err != nil {
+			return nil, err
+		}
+		if len(resRaw) > 0 {
+			var meta struct {
+				Title          string           `json:"title"`
+				EngineVersion  string           `json:"engine_version"`
+				TotalSeconds   *float64         `json:"total_seconds"`
+				AssetID        string           `json:"asset_id"`
+				AssetVersionID string           `json:"asset_version_id"`
+				Files          []map[string]any `json:"files"`
+			}
+			if json.Unmarshal(resRaw, &meta) == nil {
+				it.Title = meta.Title
+				it.EngineVersion = meta.EngineVersion
+				it.TotalSeconds = meta.TotalSeconds
+				it.AssetID = meta.AssetID
+				it.AssetVersionID = meta.AssetVersionID
+				it.Files = meta.Files
+			}
+		}
+		if it.Title == "" {
+			it.Title = it.IdempotencyKey
+		}
+		if !projSet[it.ProjectID] {
+			projSet[it.ProjectID] = true
+			projects = append(projects, it.ProjectID)
+		}
+		if wantProject != "" && it.ProjectID != wantProject {
+			continue
+		}
+		if wantRoute != "" && it.Route != wantRoute {
+			continue
+		}
+		bucket := it.State
+		if bucket == "acquiring" || bucket == "validating" {
+			bucket = "running"
+		} else if bucket == "cancelling" {
+			bucket = "cancelled"
+		}
+		counts[bucket]++
+		if wantStatus != "" && bucket != wantStatus && it.State != wantStatus {
+			continue
+		}
+		if q != "" {
+			hay := strings.ToLower(it.JobID + " " + it.ProjectID + " " + it.Title + " " + it.IdempotencyKey + " " + it.Stage + " " + it.Route)
+			if !strings.Contains(hay, q) {
+				continue
+			}
+		}
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"items":    items,
+		"total":    len(items),
+		"counts":   counts,
+		"projects": projects,
+	}, nil
+}
+
 func visibleProjectError(err error) error {
 	if errors.Is(err, ErrForbidden) || errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
