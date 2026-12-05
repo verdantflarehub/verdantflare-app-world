@@ -223,7 +223,7 @@ func (m *MemoryJobStore) CreateOrGet(_ context.Context, rec JobRecord) (JobRecor
 		rec.JobID = uuid.Must(uuid.NewV7()).String()
 	}
 	if rec.WriteID == "" {
-		rec.WriteID = "wm-write-" + rec.JobID
+		rec.WriteID = uuid.Must(uuid.NewV7()).String()
 	}
 	if rec.State == "" {
 		rec.State = "queued"
@@ -425,7 +425,7 @@ func (p *PostgresJobStore) CreateOrGet(ctx context.Context, rec JobRecord) (JobR
 		rec.JobID = uuid.Must(uuid.NewV7()).String()
 	}
 	if rec.WriteID == "" {
-		rec.WriteID = "wm-write-" + rec.JobID
+		rec.WriteID = uuid.Must(uuid.NewV7()).String()
 	}
 	err := p.pool.QueryRow(ctx, `INSERT INTO world_mcp.reconstruct_jobs AS j
  (job_id, organization_id, authority_user_id, project_id, route, input_file_ids, prior_revision_id, idempotency_key, input_digest, write_id)

@@ -16,85 +16,45 @@ import (
 	"github.com/google/uuid"
 )
 
-type fakeProjectClient struct {
-	openResp      ProjectOpenResponse
-	openErr       error
-	commitResp    ProjectCommitResponse
-	commitErr     error
-	lastOpenAuth  Authority
-	lastCommit    map[string]any
-	lastCommitAuth Authority
-}
-
-func (f *fakeProjectClient) Open(_ context.Context, auth Authority, projectID, _ string, _ bool) (ProjectOpenResponse, error) {
-	f.lastOpenAuth = auth
-	if f.openErr != nil {
-		return ProjectOpenResponse{}, f.openErr
+// realAppProjectOpenSample matches the exact desensitized wire response from
+// verdantflare-app-project POST /internal/v1/project/open (internal/project.OpenResult).
+func realAppProjectOpenSample(projectID, headRevID, storeID, fileID, artifactID, versionID string, canWrite bool) map[string]any {
+	return map[string]any{
+		"project_id":         projectID,
+		"revision_id":        headRevID,
+		"head_revision_id":   headRevID,
+		"parent_revision_id": "",
+		"created_at":         "2026-10-07T16:38:10.619411Z",
+		"can_write":          canWrite,
+		"can_delete":         canWrite,
+		"lifecycle_version":  0,
+		"manifest_ref": map[string]any{
+			"store_id":    storeID,
+			"artifact_id": uuid.Must(uuid.NewV7()).String(),
+			"version_id":  uuid.Must(uuid.NewV7()).String(),
+		},
+		"manifest": map[string]any{
+			"schema_version": 1,
+			"kind":           "project",
+			"project_id":     projectID,
+			"name":           "desensitized-project",
+			"category":       "video",
+			"status":         "draft",
+			"files": []map[string]any{
+				{
+					"file_id": fileID,
+					"path":    "source/identity/ref-front.png",
+					"role":    "reference",
+					"content_ref": map[string]any{
+						"store_id":    storeID,
+						"artifact_id": artifactID,
+						"version_id":  versionID,
+					},
+				},
+			},
+		},
+		"invalidated_selections": []string{},
 	}
-	out := f.openResp
-	if out.ProjectID == "" {
-		out.ProjectID = projectID
-	}
-	return out, nil
-}
-
-func (f *fakeProjectClient) Commit(_ context.Context, auth Authority, payload map[string]any) (ProjectCommitResponse, error) {
-	f.lastCommitAuth = auth
-	f.lastCommit = payload
-	if f.commitErr != nil {
-		return ProjectCommitResponse{}, f.commitErr
-	}
-	return f.commitResp, nil
-}
-
-type fakeArtifactClient struct {
-	blobs        map[string][]byte
-	uploads      map[string]ArtifactUploadReceipt
-	lastAuth     Authority
-	lastWriteID  string
-}
-
-func (f *fakeArtifactClient) GetMetadata(_ context.Context, auth Authority, versionID, _ string) (ArtifactMetadata, error) {
-	f.lastAuth = auth
-	b, ok := f.blobs[versionID]
-	if !ok {
-		return ArtifactMetadata{}, errNotFound
-	}
-	s := sha256.Sum256(b)
-	return ArtifactMetadata{VersionID: versionID, Size: int64(len(b)), SHA256: hex.EncodeToString(s[:])}, nil
-}
-
-func (f *fakeArtifactClient) DownloadContent(_ context.Context, auth Authority, versionID, _ string, w io.Writer, maxBytes int64) (int64, error) {
-	f.lastAuth = auth
-	b, ok := f.blobs[versionID]
-	if !ok {
-		return 0, errNotFound
-	}
-	if int64(len(b)) > maxBytes {
-		return 0, errInvalid
-	}
-	n, err := w.Write(b)
-	return int64(n), err
-}
-
-func (f *fakeArtifactClient) UploadImmutable(_ context.Context, auth Authority, writeID, _ string, _ string, data []byte) (ArtifactUploadReceipt, error) {
-	f.lastAuth = auth
-	f.lastWriteID = writeID
-	if prev, ok := f.uploads[writeID]; ok {
-		return prev, nil
-	}
-	ver := uuid.Must(uuid.NewV7()).String()
-	f.blobs[ver] = append([]byte(nil), data...)
-	s := sha256.Sum256(data)
-	rcpt := ArtifactUploadReceipt{
-		UploadID:    "upl-" + writeID,
-		ContentPath: "/v2/artifacts/uploads/upl-" + writeID + "/content",
-		VersionID:   ver,
-		SizeBytes:   int64(len(data)),
-		SHA256:      hex.EncodeToString(s[:]),
-	}
-	f.uploads[writeID] = rcpt
-	return rcpt, nil
 }
 
 type fakeWorldMirror struct {
@@ -125,6 +85,15 @@ func (f *fakeWorldMirror) DownloadSPZ(_ context.Context, _, _ string) ([]byte, e
 	return f.spz, nil
 }
 
+type recordingScaler struct {
+	calls []int
+}
+
+func (s *recordingScaler) Scale(_ context.Context, replicas int) error {
+	s.calls = append(s.calls, replicas)
+	return nil
+}
+
 func TestValidateIndependentTokens(t *testing.T) {
 	t1 := strings.Repeat("a", 32)
 	t2 := strings.Repeat("b", 32)
@@ -145,33 +114,66 @@ func TestHTTPArtifactClientThreeStepUploadAndContentPathCheck(t *testing.T) {
 	var seenWriteID string
 	var bodyBuf []byte
 	badContentPath := false
+	storeID := uuid.Must(uuid.NewV7()).String()
+	uploadID := uuid.Must(uuid.NewV7()).String()
+	artID := uuid.Must(uuid.NewV7()).String()
+	verID := uuid.Must(uuid.NewV7()).String()
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/v2/artifacts/uploads":
 			seenSteps = append(seenSteps, "create")
-			var req map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			seenWriteID, _ = req["write_id"].(string)
-			cp := "/v2/artifacts/uploads/upl-123/content"
+			var req struct {
+				WriteID string `json:"write_id"`
+				Source  struct {
+					Kind      string `json:"kind"`
+					ProjectID string `json:"project_id"`
+				} `json:"source"`
+				SHA256 string `json:"sha256"`
+				Size   int64  `json:"size"`
+				MIME   string `json:"mime"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if !validUUID(req.WriteID) || req.Source.Kind != "user_edit" || !validUUID(req.Source.ProjectID) || req.Size <= 0 || req.MIME == "" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			seenWriteID = req.WriteID
+			cp := "/v2/artifacts/uploads/" + uploadID + "/content"
 			if badContentPath {
 				cp = "/v2/artifacts/uploads/other/evil"
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"upload_id":    "upl-123",
+				"upload_id":    uploadID,
+				"version_id":   verID,
+				"artifact_id":  artID,
+				"state":        "prepared",
 				"content_path": cp,
 			})
-		case r.Method == http.MethodPut && r.URL.Path == "/v2/artifacts/uploads/upl-123/content":
+		case r.Method == http.MethodPut && r.URL.Path == "/v2/artifacts/uploads/"+uploadID+"/content":
 			seenSteps = append(seenSteps, "put")
 			bodyBuf, _ = io.ReadAll(r.Body)
-			w.WriteHeader(http.StatusNoContent)
-		case r.Method == http.MethodPost && r.URL.Path == "/v2/artifacts/uploads/upl-123/commit":
+			_ = json.NewEncoder(w).Encode(map[string]any{"upload_id": uploadID, "state": "uploaded"})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/artifacts/uploads/"+uploadID+"/commit":
+			// Mirror real station-artifact empty(w, r) enforcement: commit body must be empty.
+			rawBody, _ := io.ReadAll(r.Body)
+			if len(rawBody) != 0 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			seenSteps = append(seenSteps, "commit")
 			sum := sha256.Sum256(bodyBuf)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"version_id": uuid.Must(uuid.NewV7()).String(),
-				"sha256":     hex.EncodeToString(sum[:]),
-				"size_bytes": len(bodyBuf),
+				"schema_version": 2,
+				"store_id":       storeID,
+				"artifact_id":    artID,
+				"version_id":     verID,
+				"sha256":         hex.EncodeToString(sum[:]),
+				"size":           len(bodyBuf),
+				"mime":           "application/octet-stream",
 			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -188,62 +190,261 @@ func TestHTTPArtifactClientThreeStepUploadAndContentPathCheck(t *testing.T) {
 		OrganizationID: uuid.Must(uuid.NewV7()).String(),
 		RequestID:      uuid.Must(uuid.NewV7()).String(),
 	}
-	rcpt, err := cli.UploadImmutable(context.Background(), auth, "wm-write-1", uuid.Must(uuid.NewV7()).String(), "model/spz", []byte("spz-bytes"))
+	writeID1 := uuid.Must(uuid.NewV7()).String()
+	rcpt, err := cli.UploadImmutable(context.Background(), auth, writeID1, uuid.Must(uuid.NewV7()).String(), "application/octet-stream", []byte("spz-bytes"))
 	if err != nil {
 		t.Fatalf("upload failed: %v", err)
 	}
-	if strings.Join(seenSteps, ",") != "create,put,commit" || seenWriteID != "wm-write-1" || rcpt.VersionID == "" {
+	if strings.Join(seenSteps, ",") != "create,put,commit" || seenWriteID != writeID1 || rcpt.StoreID != storeID || rcpt.ArtifactID != artID || rcpt.VersionID != verID {
 		t.Fatalf("unexpected upload sequence: steps=%v writeID=%q rcpt=%+v", seenSteps, seenWriteID, rcpt)
 	}
 
 	badContentPath = true
-	if _, err := cli.UploadImmutable(context.Background(), auth, "wm-write-2", uuid.Must(uuid.NewV7()).String(), "model/spz", []byte("spz-bytes")); err == nil {
+	if _, err := cli.UploadImmutable(context.Background(), auth, uuid.Must(uuid.NewV7()).String(), uuid.Must(uuid.NewV7()).String(), "application/octet-stream", []byte("spz-bytes")); err == nil {
 		t.Fatal("expected mismatched content_path to be rejected")
 	}
 }
 
-func TestWorldMCPToolsLifecycleFrozenAuthorityAndMigration(t *testing.T) {
+func TestWorldMCPToolsLifecycleRealWireContractsFrozenAuthorityAndMigration(t *testing.T) {
 	orgID := uuid.Must(uuid.NewV7()).String()
 	creatorUserID := uuid.Must(uuid.NewV7()).String()
 	otherCallerID := uuid.Must(uuid.NewV7()).String()
 	projID := uuid.Must(uuid.NewV7()).String()
 	revID := uuid.Must(uuid.NewV7()).String()
 	newRevID := uuid.Must(uuid.NewV7()).String()
+	storeID := uuid.Must(uuid.NewV7()).String()
 	inputFileID := uuid.Must(uuid.NewV7()).String()
+	inputArtID := uuid.Must(uuid.NewV7()).String()
 	inputVerID := uuid.Must(uuid.NewV7()).String()
 
-	openResp := ProjectOpenResponse{
-		ProjectID:      projID,
-		HeadRevisionID: revID,
-		Writable:       true,
+	projTok := strings.Repeat("p", 40)
+	artTok := strings.Repeat("a", 40)
+	schedTok := strings.Repeat("g", 40)
+	canWrite := true
+
+	var lastCommitAuthUser string
+	var lastCommitBody map[string]any
+	var seenRoutes []string
+
+	// Real wire-contract Project server matching verdantflare-app-project internal/project/http.go.
+	projSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+projTok {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		seenRoutes = append(seenRoutes, "project:"+r.Method+" "+r.URL.Path)
+		switch r.URL.Path {
+		case "/internal/v1/project/open":
+			var req struct {
+				ProjectID    string `json:"project_id"`
+				RevisionID   string `json:"revision_id"`
+				RequireWrite bool   `json:"require_write"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ProjectID != projID {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(realAppProjectOpenSample(projID, revID, storeID, inputFileID, inputArtID, inputVerID, canWrite))
+		case "/internal/v1/project/commit":
+			lastCommitAuthUser = r.Header.Get("X-User-Id")
+			var req map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			// Enforce app-project FileUpdate wire contract: content_ref + valid role + omitted file_id for new file.
+			changes, _ := req["changes"].(map[string]any)
+			upserts, _ := changes["upsert_files"].([]any)
+			if len(upserts) != 1 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			f0, _ := upserts[0].(map[string]any)
+			if _, hasID := f0["file_id"]; hasID {
+				t.Errorf("new file upsert must omit file_id, got %v", f0["file_id"])
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			role, _ := f0["role"].(string)
+			if strings.Contains(role, ".") || role == "" {
+				t.Errorf("invalid project manifest role %q", role)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			cref, _ := f0["content_ref"].(map[string]any)
+			if cref == nil || !validUUID(cref["store_id"].(string)) || !validUUID(cref["artifact_id"].(string)) || !validUUID(cref["version_id"].(string)) {
+				t.Errorf("invalid content_ref in commit: %+v", cref)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			lastCommitBody = req
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"project_id":  projID,
+				"revision_id": newRevID,
+			})
+		default:
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	defer projSrv.Close()
+
+	// Real wire-contract Artifact v2 server matching verdantflare-station-artifact internal/httpapi/server.go.
+	blobs := map[string][]byte{inputVerID: []byte("png-data")}
+	metaByVer := map[string]ContentRef{inputVerID: {StoreID: storeID, ArtifactID: inputArtID, VersionID: inputVerID}}
+	uploads := map[string]struct {
+		artID, verID string
+		data         []byte
+	}{}
+	var lastUploadAuthUser string
+	var lastUploadWriteID string
+
+	artSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+artTok {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		seenRoutes = append(seenRoutes, "artifact:"+r.Method+" "+r.URL.Path)
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/artifacts/uploads":
+			lastUploadAuthUser = r.Header.Get("X-User-Id")
+			var req struct {
+				WriteID string `json:"write_id"`
+				Source  struct {
+					Kind      string `json:"kind"`
+					ProjectID string `json:"project_id"`
+				} `json:"source"`
+				SHA256 string `json:"sha256"`
+				Size   int64  `json:"size"`
+				MIME   string `json:"mime"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !validUUID(req.WriteID) || req.Source.Kind != "user_edit" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			lastUploadWriteID = req.WriteID
+			uid := uuid.Must(uuid.NewV7()).String()
+			aid := uuid.Must(uuid.NewV7()).String()
+			vid := uuid.Must(uuid.NewV7()).String()
+			uploads[uid] = struct {
+				artID, verID string
+				data         []byte
+			}{artID: aid, verID: vid}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"upload_id":    uid,
+				"artifact_id":  aid,
+				"version_id":   vid,
+				"state":        "prepared",
+				"content_path": "/v2/artifacts/uploads/" + uid + "/content",
+			})
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/v2/artifacts/uploads/") && strings.HasSuffix(r.URL.Path, "/content"):
+			uid := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v2/artifacts/uploads/"), "/content")
+			u := uploads[uid]
+			u.data, _ = io.ReadAll(r.Body)
+			uploads[uid] = u
+			_ = json.NewEncoder(w).Encode(map[string]any{"upload_id": uid, "state": "uploaded"})
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v2/artifacts/uploads/") && strings.HasSuffix(r.URL.Path, "/commit"):
+			rawBody, _ := io.ReadAll(r.Body)
+			if len(rawBody) != 0 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			uid := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v2/artifacts/uploads/"), "/commit")
+			u := uploads[uid]
+			blobs[u.verID] = append([]byte(nil), u.data...)
+			metaByVer[u.verID] = ContentRef{StoreID: storeID, ArtifactID: u.artID, VersionID: u.verID}
+			sum := sha256.Sum256(u.data)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"schema_version": 2,
+				"store_id":       storeID,
+				"artifact_id":    u.artID,
+				"version_id":     u.verID,
+				"size":           len(u.data),
+				"sha256":         hex.EncodeToString(sum[:]),
+				"mime":           "application/octet-stream",
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v2/artifacts/") && strings.HasSuffix(r.URL.Path, "/content"):
+			vid := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v2/artifacts/"), "/content")
+			ref, ok := metaByVer[vid]
+			if !ok || r.URL.Query().Get("store_id") != ref.StoreID || r.URL.Query().Get("artifact_id") != ref.ArtifactID || r.URL.Query().Get("project_id") != projID {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write(blobs[vid])
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v2/artifacts/"):
+			vid := strings.TrimPrefix(r.URL.Path, "/v2/artifacts/")
+			ref, ok := metaByVer[vid]
+			if !ok || r.URL.Query().Get("store_id") != ref.StoreID || r.URL.Query().Get("artifact_id") != ref.ArtifactID || r.URL.Query().Get("project_id") != projID {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			data := blobs[vid]
+			sum := sha256.Sum256(data)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"schema_version": 2,
+				"store_id":       ref.StoreID,
+				"artifact_id":    ref.ArtifactID,
+				"version_id":     ref.VersionID,
+				"size":           len(data),
+				"sha256":         hex.EncodeToString(sum[:]),
+			})
+		default:
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	defer artSrv.Close()
+
+	// Real wire-contract GPU scheduler server matching station-runtime /internal/v1/gpu-scheduler/*.
+	schedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+schedTok {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/internal/v1/gpu-scheduler/leases/acquire":
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req["consumer_kind"] != "world_reconstruct" {
+				t.Errorf("expected consumer_kind=world_reconstruct, got %v", req["consumer_kind"])
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"lease_id":      "lease-wm-1",
+				"fencing_token": 7,
+				"version":       1,
+				"state":         "granted",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/internal/v1/gpu-scheduler/leases/lease-wm-1/release":
+			_ = json.NewEncoder(w).Encode(map[string]any{"lease_id": "lease-wm-1", "state": "released"})
+		case r.Method == http.MethodGet && r.URL.Path == "/internal/v1/gpu-scheduler/snapshot":
+			_ = json.NewEncoder(w).Encode(map[string]any{"gpus": []any{}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer schedSrv.Close()
+
+	projCli, err := NewHTTPProjectClient(projSrv.URL, projTok, "")
+	if err != nil {
+		t.Fatal(err)
 	}
-	openResp.Manifest.Files = append(openResp.Manifest.Files, struct {
-		ID      string `json:"id"`
-		Path    string `json:"path"`
-		Content struct {
-			VersionID string `json:"version_id"`
-		} `json:"content"`
-	}{
-		ID:   inputFileID,
-		Path: "ref/front.png",
-		Content: struct {
-			VersionID string `json:"version_id"`
-		}{VersionID: inputVerID},
-	})
-	projCli := &fakeProjectClient{
-		openResp:   openResp,
-		commitResp: ProjectCommitResponse{ProjectID: projID, RevisionID: newRevID},
+	artCli, err := NewHTTPArtifactClient(artSrv.URL, artTok, "")
+	if err != nil {
+		t.Fatal(err)
 	}
-	artCli := &fakeArtifactClient{
-		blobs:   map[string][]byte{inputVerID: []byte("png-data")},
-		uploads: map[string]ArtifactUploadReceipt{},
+	schedCli, err := NewGPUSchedulerClient(schedSrv.URL, schedTok, "")
+	if err != nil {
+		t.Fatal(err)
 	}
+	scaler := &recordingScaler{}
 	store := NewMemoryJobStore()
 	worker := &Worker{
 		store:     store,
 		projects:  projCli,
 		artifacts: artCli,
+		scheduler: schedCli,
 		mirror:    &fakeWorldMirror{spz: []byte("fake-spz-payload")},
+		scaler:    scaler,
 	}
 	tok := strings.Repeat("s", 40)
 	srv, err := NewServer(ServerConfig{
@@ -287,11 +488,33 @@ func TestWorldMCPToolsLifecycleFrozenAuthorityAndMigration(t *testing.T) {
 		t.Fatalf("expected 5 tools, got %d (%s)", len(listResp.Result.Tools), rec.Body.String())
 	}
 
-	// 2. Frozen submissions reject world.reconstruct with 503.
+	// 2. Read-only project (can_write=false) must be rejected with 404.
+	canWrite = false
+	recRO := callMCP(creatorUserID, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "world.reconstruct",
+			"arguments": map[string]any{
+				"project_id":        projID,
+				"prior_revision_id": revID,
+				"route":             "route_a",
+				"input_file_ids":    []string{inputFileID},
+				"idempotency_key":   "job-readonly-1",
+			},
+		},
+	})
+	if recRO.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for can_write=false, got %d %s", recRO.Code, recRO.Body.String())
+	}
+	canWrite = true
+
+	// 3. Frozen submissions reject world.reconstruct with 503.
 	srv.SetFrozen(true)
 	recFrozen := callMCP(creatorUserID, map[string]any{
 		"jsonrpc": "2.0",
-		"id":      2,
+		"id":      3,
 		"method":  "tools/call",
 		"params": map[string]any{
 			"name": "world.reconstruct",
@@ -309,10 +532,10 @@ func TestWorldMCPToolsLifecycleFrozenAuthorityAndMigration(t *testing.T) {
 	}
 	srv.SetFrozen(false)
 
-	// 3. Submit job via MCP world.reconstruct.
+	// 4. Submit job via MCP world.reconstruct against real app-project open wire response.
 	recSub := callMCP(creatorUserID, map[string]any{
 		"jsonrpc": "2.0",
-		"id":      3,
+		"id":      4,
 		"method":  "tools/call",
 		"params": map[string]any{
 			"name": "world.reconstruct",
@@ -337,26 +560,32 @@ func TestWorldMCPToolsLifecycleFrozenAuthorityAndMigration(t *testing.T) {
 	}
 	_ = json.Unmarshal(recSub.Body.Bytes(), &subWrap)
 	jobID := subWrap.Result.StructuredContent.JobID
-	if jobID == "" {
-		t.Fatalf("missing job_id in %s", recSub.Body.String())
+	if !validUUID(jobID) {
+		t.Fatalf("missing valid job_id in %s", recSub.Body.String())
 	}
 
-	// 4. Worker executes job using frozen creator authority & stable write_id.
+	// 5. Worker executes job using frozen creator authority, GPU lease, scaler 1->0, and UUIDv7 write_id.
 	jobRec, err := store.Get(context.Background(), orgID, jobID)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !validUUID(jobRec.WriteID) {
+		t.Fatalf("expected UUIDv7 write_id, got %q", jobRec.WriteID)
+	}
 	if err := worker.ExecuteJob(context.Background(), jobRec); err != nil {
 		t.Fatalf("worker execute failed: %v", err)
 	}
-	if artCli.lastAuth.UserID != creatorUserID || artCli.lastWriteID != jobRec.WriteID+"-spz" {
-		t.Fatalf("expected frozen authority %s and write_id %s-spz, got user=%s write_id=%s", creatorUserID, jobRec.WriteID, artCli.lastAuth.UserID, artCli.lastWriteID)
+	if lastUploadAuthUser != creatorUserID || lastUploadWriteID != jobRec.WriteID {
+		t.Fatalf("expected frozen authority %s and write_id %s, got user=%s write_id=%s", creatorUserID, jobRec.WriteID, lastUploadAuthUser, lastUploadWriteID)
+	}
+	if len(scaler.calls) != 2 || scaler.calls[0] != 1 || scaler.calls[1] != 0 {
+		t.Fatalf("expected scaler 1->0, got %v", scaler.calls)
 	}
 
-	// 5. Publish called by a different caller still commits with frozen creator authority & commit_id=jobID.
+	// 6. Publish called by a different caller still commits with frozen creator authority & commit_id=jobID.
 	recPub := callMCP(otherCallerID, map[string]any{
 		"jsonrpc": "2.0",
-		"id":      4,
+		"id":      5,
 		"method":  "tools/call",
 		"params": map[string]any{
 			"name": "world.publish",
@@ -370,11 +599,11 @@ func TestWorldMCPToolsLifecycleFrozenAuthorityAndMigration(t *testing.T) {
 	if recPub.Code != http.StatusOK {
 		t.Fatalf("publish failed: %d %s", recPub.Code, recPub.Body.String())
 	}
-	if projCli.lastCommitAuth.UserID != creatorUserID || projCli.lastCommit["commit_id"] != jobID {
-		t.Fatalf("expected commit with frozen authority %s and commit_id=%s, got auth=%+v payload=%+v", creatorUserID, jobID, projCli.lastCommitAuth, projCli.lastCommit)
+	if lastCommitAuthUser != creatorUserID || lastCommitBody["commit_id"] != jobID {
+		t.Fatalf("expected commit with frozen authority %s and commit_id=%s, got user=%s body=%+v", creatorUserID, jobID, lastCommitAuthUser, lastCommitBody)
 	}
 
-	// 6. Export -> idempotent import -> repeat import -> zero-diff manifest comparison.
+	// 7. Export -> idempotent import -> repeat import -> zero-diff manifest comparison.
 	beforeRecs, _ := store.ExportAll(context.Background())
 	beforeManifest := BuildMigrationManifest(beforeRecs)
 	if beforeManifest.InFlight != 0 || beforeManifest.Count != 1 {
@@ -396,7 +625,7 @@ func TestWorldMCPToolsLifecycleFrozenAuthorityAndMigration(t *testing.T) {
 		t.Fatalf("expected zero migration diff, got %+v", diff)
 	}
 
-	// 7. Models status endpoint reports world-mirror ready.
+	// 8. Models status endpoint reports world-mirror ready.
 	bizH, err := srv.BusinessHandler(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -412,4 +641,7 @@ func TestWorldMCPToolsLifecycleFrozenAuthorityAndMigration(t *testing.T) {
 		t.Fatalf("unexpected models status response: %d %s", mRec.Code, mRec.Body.String())
 	}
 	_ = time.Now()
+	if len(seenRoutes) < 7 {
+		t.Fatalf("expected all 7 section-7.1 routes exercised, got %v", seenRoutes)
+	}
 }

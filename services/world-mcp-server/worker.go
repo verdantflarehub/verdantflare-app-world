@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -56,16 +58,17 @@ func (c *GPUSchedulerClient) Acquire(ctx context.Context, jobID string, peakBudg
 	body, _ := json.Marshal(map[string]any{
 		"idempotency_key":      "world-mcp-acquire-" + jobID,
 		"holder_app_id":        "world-mcp",
-		"consumer_kind":        "world-mirror",
+		"consumer_kind":        "world_reconstruct",
 		"task_id":              jobID,
 		"attempt_id":           "attempt-1",
 		"stage_id":             "route_a_worldmirror2",
 		"card_count":           1,
+		"k8s_slots_required":   1,
 		"peak_budget_mib":      peakBudgetMiB,
 		"startup_free_min_mib": peakBudgetMiB,
 		"ttl_seconds":          300,
 	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/leases/acquire", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/internal/v1/gpu-scheduler/leases/acquire", bytes.NewReader(body))
 	if err != nil {
 		return GPUSchedulerLease{}, errDependency
 	}
@@ -78,11 +81,14 @@ func (c *GPUSchedulerClient) Acquire(ctx context.Context, jobID string, peakBudg
 		return GPUSchedulerLease{}, errDependency
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusAccepted {
+		log.Printf("world-mcp gpu-scheduler acquire failed job=%s status=%d body=%s", jobID, resp.StatusCode, strings.TrimSpace(string(raw)))
 		return GPUSchedulerLease{}, errDependency
 	}
 	var out GPUSchedulerLease
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil || out.LeaseID == "" {
+	if err := json.Unmarshal(raw, &out); err != nil || out.LeaseID == "" {
+		log.Printf("world-mcp gpu-scheduler acquire invalid response job=%s body=%s", jobID, strings.TrimSpace(string(raw)))
 		return GPUSchedulerLease{}, errDependency
 	}
 	return out, nil
@@ -93,13 +99,13 @@ func (c *GPUSchedulerClient) Release(ctx context.Context, lease GPUSchedulerLeas
 		return nil
 	}
 	payload := map[string]any{
-		"idempotency_key": "world-mcp-release-" + lease.LeaseID,
-		"fencing_token":   lease.FencingToken,
+		"idempotency_key":  "world-mcp-release-" + lease.LeaseID,
+		"fencing_token":    lease.FencingToken,
 		"expected_version": lease.Version,
-		"worker_settled":  true,
-		"gpu_epoch":       gpuEpoch,
-		"reclaim_mode":    "epoch_unload",
-		"reclaim_proof":   proof,
+		"worker_settled":   true,
+		"gpu_epoch":        gpuEpoch,
+		"reclaim_mode":     "epoch_unload",
+		"reclaim_proof":    proof,
 	}
 	for _, k := range []string{"pod_uid", "container_id", "boot_id", "supervisor_pid", "supervisor_starttime_ticks"} {
 		if v, ok := identity[k]; ok {
@@ -107,7 +113,7 @@ func (c *GPUSchedulerClient) Release(ctx context.Context, lease GPUSchedulerLeas
 		}
 	}
 	body, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/leases/"+url.PathEscape(lease.LeaseID)+"/release", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/internal/v1/gpu-scheduler/leases/"+url.PathEscape(lease.LeaseID)+"/release", bytes.NewReader(body))
 	if err != nil {
 		return errDependency
 	}
@@ -121,6 +127,8 @@ func (c *GPUSchedulerClient) Release(ctx context.Context, lease GPUSchedulerLeas
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		log.Printf("world-mcp gpu-scheduler release failed lease=%s status=%d body=%s", lease.LeaseID, resp.StatusCode, strings.TrimSpace(string(raw)))
 		return errDependency
 	}
 	return nil
@@ -130,7 +138,7 @@ func (c *GPUSchedulerClient) Snapshot(ctx context.Context) map[string]any {
 	if c == nil {
 		return map[string]any{"configured": false}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/snapshot", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/internal/v1/gpu-scheduler/snapshot", nil)
 	if err != nil {
 		return map[string]any{"configured": true, "reachable": false}
 	}
@@ -269,12 +277,87 @@ func (c *HTTPWorldMirrorClient) DownloadSPZ(ctx context.Context, taskID, project
 	return data, nil
 }
 
+type WorldMirrorScaler interface {
+	Scale(ctx context.Context, replicas int) error
+}
+
+type K8sDeploymentScaler struct {
+	endpoint   string
+	namespace  string
+	deployment string
+	tokenPath  string
+	client     *http.Client
+}
+
+func NewK8sDeploymentScaler(namespace, deployment string) *K8sDeploymentScaler {
+	host := strings.TrimSpace(os.Getenv("KUBERNETES_SERVICE_HOST"))
+	port := strings.TrimSpace(os.Getenv("KUBERNETES_SERVICE_PORT"))
+	if host == "" || port == "" {
+		return nil
+	}
+	const saDir = "/var/run/secrets/kubernetes.io/serviceaccount"
+	tokenPath := saDir + "/token"
+	caPath := saDir + "/ca.crt"
+	if _, err := os.Stat(tokenPath); err != nil {
+		return nil
+	}
+	cli, err := newHTTPClientWithCA(caPath, 15*time.Second)
+	if err != nil {
+		return nil
+	}
+	if namespace == "" {
+		if b, err := os.ReadFile(saDir + "/namespace"); err == nil && strings.TrimSpace(string(b)) != "" {
+			namespace = strings.TrimSpace(string(b))
+		} else {
+			namespace = "verdantflare-app"
+		}
+	}
+	return &K8sDeploymentScaler{
+		endpoint:   fmt.Sprintf("https://%s:%s", host, port),
+		namespace:  namespace,
+		deployment: deployment,
+		tokenPath:  tokenPath,
+		client:     cli,
+	}
+}
+
+func (s *K8sDeploymentScaler) Scale(ctx context.Context, replicas int) error {
+	if s == nil {
+		return nil
+	}
+	tokBytes, err := os.ReadFile(s.tokenPath)
+	if err != nil {
+		return errDependency
+	}
+	body := fmt.Sprintf(`{"spec":{"replicas":%d}}`, replicas)
+	ep := fmt.Sprintf("%s/apis/apps/v1/namespaces/%s/deployments/%s/scale", s.endpoint, url.PathEscape(s.namespace), url.PathEscape(s.deployment))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, ep, strings.NewReader(body))
+	if err != nil {
+		return errDependency
+	}
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(tokBytes)))
+	req.Header.Set("Content-Type", "application/merge-patch+json")
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return errDependency
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		log.Printf("world-mcp scale %s/%s replicas=%d failed status=%d body=%s", s.namespace, s.deployment, replicas, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return errDependency
+	}
+	log.Printf("world-mcp scale %s/%s replicas=%d ok", s.namespace, s.deployment, replicas)
+	return nil
+}
+
 type Worker struct {
 	store     JobStore
 	projects  ProjectClient
 	artifacts ArtifactClient
 	scheduler *GPUSchedulerClient
 	mirror    WorldMirrorClient
+	scaler    WorldMirrorScaler
 }
 
 func (w *Worker) ModelsStatus(ctx context.Context) map[string]any {
@@ -340,22 +423,31 @@ func (w *Worker) ExecuteJob(ctx context.Context, job JobRecord) error {
 	_ = w.store.UpdateState(ctx, job.JobID, "acquiring", "loading_inputs", "", nil)
 	proj, err := w.projects.Open(ctx, auth, job.ProjectID, job.PriorRevisionID, false)
 	if err != nil {
+		log.Printf("world-mcp worker job=%s stage=project_open_failed err=%v", job.JobID, err)
 		_ = w.store.UpdateState(ctx, job.JobID, "failed", "project_open_failed", "", nil)
 		return err
 	}
-	fileVer := map[string]struct{ Path, VersionID string }{}
+	fileVer := map[string]struct {
+		Path string
+		Ref  ContentRef
+	}{}
 	for _, f := range proj.Manifest.Files {
-		fileVer[f.ID] = struct{ Path, VersionID string }{Path: f.Path, VersionID: f.Content.VersionID}
+		fileVer[f.FileID] = struct {
+			Path string
+			Ref  ContentRef
+		}{Path: f.Path, Ref: f.ContentRef}
 	}
 	images := make(map[string]string, len(job.InputFileIDs))
 	for i, fid := range job.InputFileIDs {
 		entry, ok := fileVer[fid]
-		if !ok || entry.VersionID == "" {
+		if !ok || !entry.Ref.Valid() {
+			log.Printf("world-mcp worker job=%s stage=input_missing file_id=%s", job.JobID, fid)
 			_ = w.store.UpdateState(ctx, job.JobID, "failed", "input_missing", "", nil)
 			return errNotFound
 		}
 		var buf bytes.Buffer
-		if _, err := w.artifacts.DownloadContent(ctx, auth, entry.VersionID, job.ProjectID, &buf, 32<<20); err != nil {
+		if _, err := w.artifacts.DownloadContent(ctx, auth, entry.Ref, job.ProjectID, job.PriorRevisionID, &buf, 32<<20); err != nil {
+			log.Printf("world-mcp worker job=%s stage=input_download_failed file_id=%s err=%v", job.JobID, fid, err)
 			_ = w.store.UpdateState(ctx, job.JobID, "failed", "input_download_failed", "", nil)
 			return err
 		}
@@ -368,13 +460,48 @@ func (w *Worker) ExecuteJob(ctx context.Context, job JobRecord) error {
 
 	lease, err := w.scheduler.Acquire(ctx, job.JobID, 10240)
 	if err != nil {
+		log.Printf("world-mcp worker job=%s stage=gpu_lease_failed err=%v", job.JobID, err)
 		_ = w.store.UpdateState(ctx, job.JobID, "failed", "gpu_lease_failed", "", nil)
 		return err
+	}
+	if w.scaler != nil {
+		_ = w.store.UpdateState(ctx, job.JobID, "acquiring", "waking_world_mirror", lease.LeaseID, nil)
+		if err := w.scaler.Scale(ctx, 1); err != nil {
+			_ = w.scheduler.Release(ctx, lease, nil, nil, 0)
+			_ = w.store.UpdateState(ctx, job.JobID, "failed", "world_mirror_scale_failed", lease.LeaseID, nil)
+			return err
+		}
+		defer func() {
+			downCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			_ = w.scaler.Scale(downCtx, 0)
+		}()
+		ready := false
+		deadline := time.Now().Add(3 * time.Minute)
+		for time.Now().Before(deadline) {
+			if _, hErr := w.mirror.Health(ctx); hErr == nil {
+				ready = true
+				break
+			}
+			select {
+			case <-ctx.Done():
+				_ = w.scheduler.Release(context.Background(), lease, nil, nil, 0)
+				_ = w.store.UpdateState(context.Background(), job.JobID, "failed", "world_mirror_wake_cancelled", lease.LeaseID, nil)
+				return ctx.Err()
+			case <-time.After(3 * time.Second):
+			}
+		}
+		if !ready {
+			_ = w.scheduler.Release(ctx, lease, nil, nil, 0)
+			_ = w.store.UpdateState(ctx, job.JobID, "failed", "world_mirror_wake_timeout", lease.LeaseID, nil)
+			return errDependency
+		}
 	}
 	_ = w.store.UpdateState(ctx, job.JobID, "running", "world_mirror_infer", lease.LeaseID, nil)
 
 	resp, err := w.mirror.Reconstruct(ctx, lease, job.ProjectID, job.IdempotencyKey, images)
 	if err != nil {
+		log.Printf("world-mcp worker job=%s stage=world_mirror_failed err=%v", job.JobID, err)
 		_ = w.scheduler.Release(ctx, lease, nil, nil, 0)
 		_ = w.store.UpdateState(ctx, job.JobID, "failed", "world_mirror_failed", lease.LeaseID, nil)
 		return err
@@ -382,6 +509,7 @@ func (w *Worker) ExecuteJob(ctx context.Context, job JobRecord) error {
 	spzBytes, err := w.mirror.DownloadSPZ(ctx, resp.TaskID, job.ProjectID)
 	_ = w.scheduler.Release(ctx, lease, resp.ReclaimProof, resp.RuntimeIdentity, resp.GPUEpoch)
 	if err != nil || len(spzBytes) == 0 {
+		log.Printf("world-mcp worker job=%s stage=spz_download_failed err=%v len=%d", job.JobID, err, len(spzBytes))
 		_ = w.store.UpdateState(ctx, job.JobID, "failed", "spz_download_failed", lease.LeaseID, nil)
 		return errDependency
 	}
@@ -392,12 +520,18 @@ func (w *Worker) ExecuteJob(ctx context.Context, job JobRecord) error {
 		_ = w.store.UpdateState(ctx, job.JobID, "failed", "spz_sha_mismatch", lease.LeaseID, nil)
 		return errInvalid
 	}
-	spzReceipt, err := w.artifacts.UploadImmutable(ctx, auth, job.WriteID+"-spz", job.ProjectID, "model/spz", spzBytes)
+	writeID := job.WriteID
+	if !validUUID(writeID) {
+		writeID = uuid.Must(uuid.NewV7()).String()
+	}
+	spzReceipt, err := w.artifacts.UploadImmutable(ctx, auth, writeID, job.ProjectID, "application/octet-stream", spzBytes)
 	if err != nil {
+		log.Printf("world-mcp worker job=%s stage=artifact_upload_failed write_id=%s err=%v", job.JobID, writeID, err)
 		_ = w.store.UpdateState(ctx, job.JobID, "failed", "artifact_upload_failed", lease.LeaseID, nil)
 		return err
 	}
 
+	spzPath := fmt.Sprintf("world/reconstruct/%s/scene.spz", job.JobID)
 	resultPayload := map[string]any{
 		"schema_version":     "1.2",
 		"engine_version":     resp.Result.EngineVersion,
@@ -405,18 +539,23 @@ func (w *Worker) ExecuteJob(ctx context.Context, job JobRecord) error {
 		"peak_vram_mib":      resp.Result.PeakVRAMMiB,
 		"exported_gaussians": resp.Result.ExportedGaussians,
 		"spz_bytes":          spzReceipt.SizeBytes,
-		"spz_path":           "scene.spz",
+		"spz_path":           spzPath,
 		"spz_sha256":         spzReceipt.SHA256,
 		"output_preview":     resp.Result.OutputPreview,
+		"store_id":           spzReceipt.StoreID,
+		"asset_id":           spzReceipt.ArtifactID,
 		"asset_version_id":   spzReceipt.VersionID,
+		"upload_id":          spzReceipt.UploadID,
+		"write_id":           writeID,
 		"completed_at":       time.Now().UTC().Format(time.RFC3339),
 		"files": []map[string]any{
 			{
-				"id":   uuid.Must(uuid.NewV7()).String(),
-				"path": "scene.spz",
-				"role": "world.splat",
-				"content": map[string]any{
-					"version_id": spzReceipt.VersionID,
+				"path": spzPath,
+				"role": "world_splat",
+				"content_ref": map[string]any{
+					"store_id":    spzReceipt.StoreID,
+					"artifact_id": spzReceipt.ArtifactID,
+					"version_id":  spzReceipt.VersionID,
 				},
 				"size":   spzReceipt.SizeBytes,
 				"sha256": spzReceipt.SHA256,
@@ -432,5 +571,6 @@ func (w *Worker) ExecuteJob(ctx context.Context, job JobRecord) error {
 		},
 	}
 	rawResult, _ := json.Marshal(resultPayload)
+	log.Printf("world-mcp worker job=%s stage=completed store_id=%s artifact_id=%s version_id=%s", job.JobID, spzReceipt.StoreID, spzReceipt.ArtifactID, spzReceipt.VersionID)
 	return w.store.UpdateState(ctx, job.JobID, "succeeded", "completed", lease.LeaseID, rawResult)
 }

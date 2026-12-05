@@ -177,12 +177,12 @@ func (s *Server) handleReconstruct(ctx context.Context, auth Authority, req reco
 		}
 		return nil, err
 	}
-	if !proj.Writable {
+	if !proj.CanWrite {
 		return nil, errNotFound
 	}
 	files := map[string]bool{}
 	for _, f := range proj.Manifest.Files {
-		files[f.ID] = true
+		files[f.FileID] = true
 	}
 	for _, id := range req.InputFileIDs {
 		if !files[id] {
@@ -316,14 +316,11 @@ func (s *Server) handleJobList(ctx context.Context, auth Authority, req jobListI
 }
 
 type candidateFile struct {
-	ID      string `json:"id"`
-	Path    string `json:"path"`
-	Role    string `json:"role"`
-	Content struct {
-		VersionID string `json:"version_id"`
-	} `json:"content"`
-	Size   int64  `json:"size"`
-	SHA256 string `json:"sha256"`
+	Path       string     `json:"path"`
+	Role       string     `json:"role"`
+	ContentRef ContentRef `json:"content_ref"`
+	Size       int64      `json:"size"`
+	SHA256     string     `json:"sha256"`
 }
 
 type candidatePayload struct {
@@ -358,7 +355,7 @@ func (s *Server) handleJobAction(ctx context.Context, auth Authority, action, jo
 		}
 		return nil, err
 	}
-	if requireWrite && !proj.Writable {
+	if requireWrite && !proj.CanWrite {
 		return nil, errNotFound
 	}
 	switch action {
@@ -430,9 +427,13 @@ func (s *Server) handleJobAction(ctx context.Context, auth Authority, action, jo
 		if !validUUID(frozenAuth.UserID) {
 			frozenAuth.UserID = auth.UserID
 		}
+		existingByPath := map[string]string{}
+		for _, pf := range proj.Manifest.Files {
+			existingByPath[strings.ToLower(pf.Path)] = pf.FileID
+		}
 		upserts := make([]map[string]any, 0, len(cand.Files))
 		for _, f := range cand.Files {
-			if !validUUID(f.ID) || f.Content.VersionID == "" || f.Size <= 0 || len(f.SHA256) != 64 {
+			if !f.ContentRef.Valid() || f.Size <= 0 || len(f.SHA256) != 64 || strings.TrimSpace(f.Path) == "" || strings.TrimSpace(f.Role) == "" {
 				return nil, errInvalid
 			}
 			ext := strings.ToLower(path.Ext(f.Path))
@@ -441,7 +442,7 @@ func (s *Server) handleJobAction(ctx context.Context, auth Authority, action, jo
 			default:
 				return nil, errInvalid
 			}
-			meta, err := s.artifacts.GetMetadata(ctx, frozenAuth, f.Content.VersionID, reserved.ProjectID)
+			meta, err := s.artifacts.GetMetadata(ctx, frozenAuth, f.ContentRef, reserved.ProjectID, "")
 			if err != nil {
 				return nil, err
 			}
@@ -449,21 +450,26 @@ func (s *Server) handleJobAction(ctx context.Context, auth Authority, action, jo
 				return nil, errInvalid
 			}
 			h := sha256.New()
-			n, err := s.artifacts.DownloadContent(ctx, frozenAuth, f.Content.VersionID, reserved.ProjectID, h, f.Size)
+			n, err := s.artifacts.DownloadContent(ctx, frozenAuth, f.ContentRef, reserved.ProjectID, "", h, f.Size)
 			if err != nil {
 				return nil, err
 			}
 			if n != f.Size || hex.EncodeToString(h.Sum(nil)) != f.SHA256 {
 				return nil, errInvalid
 			}
-			upserts = append(upserts, map[string]any{
-				"id":   f.ID,
+			entry := map[string]any{
 				"path": f.Path,
 				"role": f.Role,
-				"content": map[string]any{
-					"version_id": f.Content.VersionID,
+				"content_ref": map[string]any{
+					"store_id":    f.ContentRef.StoreID,
+					"artifact_id": f.ContentRef.ArtifactID,
+					"version_id":  f.ContentRef.VersionID,
 				},
-			})
+			}
+			if existID, ok := existingByPath[strings.ToLower(f.Path)]; ok && validUUID(existID) {
+				entry["file_id"] = existID
+			}
+			upserts = append(upserts, entry)
 		}
 		commitResp, err := s.projects.Commit(ctx, frozenAuth, map[string]any{
 			"project_id":           reserved.ProjectID,

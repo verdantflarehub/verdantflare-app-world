@@ -256,6 +256,7 @@ func runServe(ctx context.Context) error {
 		artifacts: artifacts,
 		scheduler: sched,
 		mirror:    mirror,
+		scaler:    NewK8sDeploymentScaler(strings.TrimSpace(os.Getenv("WORLD_MIRROR_NAMESPACE")), "world-mirror"),
 	}
 	srv, err := NewServer(ServerConfig{
 		Store:             store,

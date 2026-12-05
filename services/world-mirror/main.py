@@ -212,7 +212,7 @@ def create_app(
     runner: Callable[[ReconstructRequest, Path], dict[str, Any]] | None = None,
     require_lease: bool | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="world-mirror", version="0.1.0")
+    app = FastAPI(title="world-mirror", version="0.1.3")
     ws_root = Path(workspace_root or os.environ.get("WORLD_MIRROR_WORKSPACE", "/workspace"))
     ws_root.mkdir(parents=True, exist_ok=True)
     exec_runner = runner or _default_worldmirror_runner

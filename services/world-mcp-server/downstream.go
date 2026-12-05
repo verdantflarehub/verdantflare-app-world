@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -69,21 +68,37 @@ func validateIndependentTokens(tokens ...string) error {
 	return nil
 }
 
+// ContentRef matches app-project and station-artifact v2 ContentRef wire format.
+type ContentRef struct {
+	StoreID    string `json:"store_id"`
+	ArtifactID string `json:"artifact_id"`
+	VersionID  string `json:"version_id"`
+}
+
+func (r ContentRef) Valid() bool {
+	return validUUID(r.StoreID) && validUUID(r.ArtifactID) && validUUID(r.VersionID)
+}
+
+// ProjectFile matches app-project internal/project.File wire format.
+type ProjectFile struct {
+	FileID     string     `json:"file_id"`
+	Path       string     `json:"path"`
+	Role       string     `json:"role"`
+	ContentRef ContentRef `json:"content_ref"`
+}
+
+// ProjectOpenResponse matches app-project internal/project.OpenResult wire format.
 type ProjectOpenResponse struct {
 	ProjectID      string `json:"project_id"`
+	RevisionID     string `json:"revision_id"`
 	HeadRevisionID string `json:"head_revision_id"`
-	Writable       bool   `json:"writable"`
+	CanWrite       bool   `json:"can_write"`
 	Manifest       struct {
-		Files []struct {
-			ID      string `json:"id"`
-			Path    string `json:"path"`
-			Content struct {
-				VersionID string `json:"version_id"`
-			} `json:"content"`
-		} `json:"files"`
+		Files []ProjectFile `json:"files"`
 	} `json:"manifest"`
 }
 
+// ProjectCommitResponse matches app-project internal/project.Result wire format.
 type ProjectCommitResponse struct {
 	ProjectID  string `json:"project_id"`
 	RevisionID string `json:"revision_id"`
@@ -173,23 +188,28 @@ func (c *HTTPProjectClient) Commit(ctx context.Context, auth Authority, payload 
 	return out, err
 }
 
+// ArtifactMetadata matches station-artifact v2 Version JSON wire format.
 type ArtifactMetadata struct {
-	VersionID string `json:"version_id"`
-	Size      int64  `json:"size_bytes"`
-	SHA256    string `json:"sha256"`
+	StoreID    string `json:"store_id"`
+	ArtifactID string `json:"artifact_id"`
+	VersionID  string `json:"version_id"`
+	Size       int64  `json:"size"`
+	SHA256     string `json:"sha256"`
 }
 
 type ArtifactUploadReceipt struct {
 	UploadID    string `json:"upload_id"`
 	ContentPath string `json:"content_path"`
+	StoreID     string `json:"store_id"`
+	ArtifactID  string `json:"artifact_id"`
 	VersionID   string `json:"version_id"`
-	SizeBytes   int64  `json:"size_bytes"`
+	SizeBytes   int64  `json:"size"`
 	SHA256      string `json:"sha256"`
 }
 
 type ArtifactClient interface {
-	GetMetadata(ctx context.Context, auth Authority, versionID, projectID string) (ArtifactMetadata, error)
-	DownloadContent(ctx context.Context, auth Authority, versionID, projectID string, w io.Writer, maxBytes int64) (int64, error)
+	GetMetadata(ctx context.Context, auth Authority, ref ContentRef, projectID, revisionID string) (ArtifactMetadata, error)
+	DownloadContent(ctx context.Context, auth Authority, ref ContentRef, projectID, revisionID string, w io.Writer, maxBytes int64) (int64, error)
 	UploadImmutable(ctx context.Context, auth Authority, writeID, projectID, mediaType string, data []byte) (ArtifactUploadReceipt, error)
 }
 
@@ -236,11 +256,29 @@ func mapArtifactStatus(status int) error {
 	}
 }
 
-func (c *HTTPArtifactClient) GetMetadata(ctx context.Context, auth Authority, versionID, projectID string) (ArtifactMetadata, error) {
-	endpoint := fmt.Sprintf("%s/v2/artifacts/%s", c.baseURL, url.PathEscape(versionID))
-	if projectID != "" {
-		endpoint += "?project_id=" + url.QueryEscape(projectID)
+func buildArtifactQueryPath(ref ContentRef, projectID, revisionID string, content bool) string {
+	q := url.Values{
+		"store_id":    {ref.StoreID},
+		"artifact_id": {ref.ArtifactID},
 	}
+	if projectID != "" {
+		q.Set("project_id", projectID)
+	}
+	if revisionID != "" {
+		q.Set("project_revision_id", revisionID)
+	}
+	suffix := ""
+	if content {
+		suffix = "/content"
+	}
+	return "/v2/artifacts/" + url.PathEscape(ref.VersionID) + suffix + "?" + q.Encode()
+}
+
+func (c *HTTPArtifactClient) GetMetadata(ctx context.Context, auth Authority, ref ContentRef, projectID, revisionID string) (ArtifactMetadata, error) {
+	if !ref.Valid() {
+		return ArtifactMetadata{}, errInvalid
+	}
+	endpoint := c.baseURL + buildArtifactQueryPath(ref, projectID, revisionID, false)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return ArtifactMetadata{}, errDependency
@@ -261,11 +299,11 @@ func (c *HTTPArtifactClient) GetMetadata(ctx context.Context, auth Authority, ve
 	return out, nil
 }
 
-func (c *HTTPArtifactClient) DownloadContent(ctx context.Context, auth Authority, versionID, projectID string, w io.Writer, maxBytes int64) (int64, error) {
-	endpoint := fmt.Sprintf("%s/v2/artifacts/%s/content", c.baseURL, url.PathEscape(versionID))
-	if projectID != "" {
-		endpoint += "?project_id=" + url.QueryEscape(projectID)
+func (c *HTTPArtifactClient) DownloadContent(ctx context.Context, auth Authority, ref ContentRef, projectID, revisionID string, w io.Writer, maxBytes int64) (int64, error) {
+	if !ref.Valid() {
+		return 0, errInvalid
 	}
+	endpoint := c.baseURL + buildArtifactQueryPath(ref, projectID, revisionID, true)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return 0, errDependency
@@ -289,29 +327,32 @@ func (c *HTTPArtifactClient) DownloadContent(ctx context.Context, auth Authority
 	return n, nil
 }
 
-// UploadImmutable executes the exact 3-step Artifact upload protocol specified
-// in design section 7.1 item 5:
-//  1. POST /v2/artifacts/uploads (idempotent by write_id)
+// UploadImmutable executes the exact 3-step Artifact v2 upload protocol specified
+// in design section 7.1 item 5 and station-artifact internal/httpapi/server.go:
+//  1. POST /v2/artifacts/uploads (idempotent by UUIDv7 write_id)
 //  2. Verify returned content_path matches /v2/artifacts/uploads/{uploadId}/content
-//     and PUT body to content_path
-//  3. POST /v2/artifacts/uploads/{uploadId}/commit
+//     and PUT raw body to content_path (when state == "prepared")
+//  3. POST /v2/artifacts/uploads/{uploadId}/commit with empty body
 func (c *HTTPArtifactClient) UploadImmutable(ctx context.Context, auth Authority, writeID, projectID, mediaType string, data []byte) (ArtifactUploadReceipt, error) {
-	if strings.TrimSpace(writeID) == "" || len(data) == 0 {
+	if !validUUID(writeID) || !validUUID(projectID) || len(data) == 0 {
 		return ArtifactUploadReceipt{}, errInvalid
+	}
+	if strings.TrimSpace(mediaType) == "" {
+		mediaType = "application/octet-stream"
 	}
 	sum := sha256.Sum256(data)
 	expectedSHA := hex.EncodeToString(sum[:])
 
-	// Step 1: Create upload
+	// Step 1: Create upload (matches artifact.PrepareRequest)
 	createPayload, _ := json.Marshal(map[string]any{
-		"write_id":   writeID,
-		"media_type": mediaType,
-		"size_bytes": len(data),
-		"sha256":     expectedSHA,
+		"write_id": writeID,
 		"source": map[string]any{
-			"kind":       "project",
+			"kind":       "user_edit",
 			"project_id": projectID,
 		},
+		"sha256": expectedSHA,
+		"size":   len(data),
+		"mime":   mediaType,
 	})
 	req1, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v2/artifacts/uploads", bytes.NewReader(createPayload))
 	if err != nil {
@@ -329,51 +370,44 @@ func (c *HTTPArtifactClient) UploadImmutable(ctx context.Context, auth Authority
 	}
 	var created struct {
 		UploadID    string `json:"upload_id"`
-		ContentPath string `json:"content_path"`
 		VersionID   string `json:"version_id"`
+		ArtifactID  string `json:"artifact_id"`
 		State       string `json:"state"`
+		ContentPath string `json:"content_path"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp1.Body, 1<<20)).Decode(&created); err != nil {
 		return ArtifactUploadReceipt{}, errDependency
-	}
-	if created.State == "committed" && created.VersionID != "" {
-		return ArtifactUploadReceipt{
-			UploadID:    created.UploadID,
-			ContentPath: created.ContentPath,
-			VersionID:   created.VersionID,
-			SizeBytes:   int64(len(data)),
-			SHA256:      expectedSHA,
-		}, nil
 	}
 	expectedContentPath := "/v2/artifacts/uploads/" + created.UploadID + "/content"
 	if created.UploadID == "" || !artifactContentPathPattern.MatchString(created.ContentPath) || created.ContentPath != expectedContentPath {
 		return ArtifactUploadReceipt{}, errDependency
 	}
 
-	// Step 2: PUT content to exact verified content_path
-	req2, err := http.NewRequestWithContext(ctx, http.MethodPut, c.baseURL+created.ContentPath, bytes.NewReader(data))
-	if err != nil {
-		return ArtifactUploadReceipt{}, errDependency
-	}
-	req2.Header.Set("Content-Type", "application/octet-stream")
-	req2.ContentLength = int64(len(data))
-	c.applyHeaders(req2, auth)
-	resp2, err := c.client.Do(req2)
-	if err != nil {
-		return ArtifactUploadReceipt{}, errDependency
-	}
-	defer resp2.Body.Close()
-	if resp2.StatusCode != http.StatusOK && resp2.StatusCode != http.StatusNoContent {
-		return ArtifactUploadReceipt{}, mapArtifactStatus(resp2.StatusCode)
+	// Step 2: PUT content to exact verified content_path when prepared
+	if created.State != "committed" {
+		req2, err := http.NewRequestWithContext(ctx, http.MethodPut, c.baseURL+created.ContentPath, bytes.NewReader(data))
+		if err != nil {
+			return ArtifactUploadReceipt{}, errDependency
+		}
+		req2.Header.Set("Content-Type", "application/octet-stream")
+		req2.ContentLength = int64(len(data))
+		c.applyHeaders(req2, auth)
+		resp2, err := c.client.Do(req2)
+		if err != nil {
+			return ArtifactUploadReceipt{}, errDependency
+		}
+		defer resp2.Body.Close()
+		if resp2.StatusCode != http.StatusOK && resp2.StatusCode != http.StatusNoContent {
+			return ArtifactUploadReceipt{}, mapArtifactStatus(resp2.StatusCode)
+		}
 	}
 
-	// Step 3: Commit upload
+	// Step 3: Commit upload (station-artifact requires an empty body)
 	commitPath := "/v2/artifacts/uploads/" + url.PathEscape(created.UploadID) + "/commit"
-	req3, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+commitPath, bytes.NewReader([]byte(`{}`)))
+	req3, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+commitPath, nil)
 	if err != nil {
 		return ArtifactUploadReceipt{}, errDependency
 	}
-	req3.Header.Set("Content-Type", "application/json")
 	c.applyHeaders(req3, auth)
 	resp3, err := c.client.Do(req3)
 	if err != nil {
@@ -384,19 +418,23 @@ func (c *HTTPArtifactClient) UploadImmutable(ctx context.Context, auth Authority
 		return ArtifactUploadReceipt{}, mapArtifactStatus(resp3.StatusCode)
 	}
 	var committed struct {
-		VersionID string `json:"version_id"`
-		SHA256    string `json:"sha256"`
-		SizeBytes int64  `json:"size_bytes"`
+		StoreID    string `json:"store_id"`
+		ArtifactID string `json:"artifact_id"`
+		VersionID  string `json:"version_id"`
+		SHA256     string `json:"sha256"`
+		Size       int64  `json:"size"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp3.Body, 1<<20)).Decode(&committed); err != nil {
 		return ArtifactUploadReceipt{}, errDependency
 	}
-	if committed.VersionID == "" || (committed.SHA256 != "" && committed.SHA256 != expectedSHA) {
+	if !validUUID(committed.StoreID) || !validUUID(committed.ArtifactID) || !validUUID(committed.VersionID) || (committed.SHA256 != "" && committed.SHA256 != expectedSHA) {
 		return ArtifactUploadReceipt{}, errDependency
 	}
 	return ArtifactUploadReceipt{
 		UploadID:    created.UploadID,
 		ContentPath: created.ContentPath,
+		StoreID:     committed.StoreID,
+		ArtifactID:  committed.ArtifactID,
 		VersionID:   committed.VersionID,
 		SizeBytes:   int64(len(data)),
 		SHA256:      expectedSHA,
