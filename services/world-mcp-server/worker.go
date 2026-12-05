@@ -98,14 +98,20 @@ func (c *GPUSchedulerClient) Release(ctx context.Context, lease GPUSchedulerLeas
 	if c == nil || lease.LeaseID == "" {
 		return nil
 	}
+	reclaimMode := "epoch_unload"
+	if len(proof) == 0 {
+		reclaimMode = "abort_unstarted"
+	}
 	payload := map[string]any{
 		"idempotency_key":  "world-mcp-release-" + lease.LeaseID,
 		"fencing_token":    lease.FencingToken,
 		"expected_version": lease.Version,
-		"worker_settled":   true,
+		"worker_settled":   len(proof) > 0,
 		"gpu_epoch":        gpuEpoch,
-		"reclaim_mode":     "epoch_unload",
-		"reclaim_proof":    proof,
+		"reclaim_mode":     reclaimMode,
+	}
+	if len(proof) > 0 {
+		payload["reclaim_proof"] = proof
 	}
 	for _, k := range []string{"pod_uid", "container_id", "boot_id", "supervisor_pid", "supervisor_starttime_ticks"} {
 		if v, ok := identity[k]; ok {
