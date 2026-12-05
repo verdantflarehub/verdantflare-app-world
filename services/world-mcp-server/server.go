@@ -442,7 +442,7 @@ func (s *Server) handleJobAction(ctx context.Context, auth Authority, action, jo
 			default:
 				return nil, errInvalid
 			}
-			meta, err := s.artifacts.GetMetadata(ctx, frozenAuth, f.ContentRef, reserved.ProjectID, "")
+			meta, err := s.artifacts.GetMetadata(ctx, frozenAuth, f.ContentRef, "", "")
 			if err != nil {
 				return nil, err
 			}
@@ -450,7 +450,7 @@ func (s *Server) handleJobAction(ctx context.Context, auth Authority, action, jo
 				return nil, errInvalid
 			}
 			h := sha256.New()
-			n, err := s.artifacts.DownloadContent(ctx, frozenAuth, f.ContentRef, reserved.ProjectID, "", h, f.Size)
+			n, err := s.artifacts.DownloadContent(ctx, frozenAuth, f.ContentRef, "", "", h, f.Size)
 			if err != nil {
 				return nil, err
 			}

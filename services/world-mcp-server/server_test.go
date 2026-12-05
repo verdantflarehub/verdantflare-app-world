@@ -365,7 +365,9 @@ func TestWorldMCPToolsLifecycleRealWireContractsFrozenAuthorityAndMigration(t *t
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v2/artifacts/") && strings.HasSuffix(r.URL.Path, "/content"):
 			vid := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v2/artifacts/"), "/content")
 			ref, ok := metaByVer[vid]
-			if !ok || r.URL.Query().Get("store_id") != ref.StoreID || r.URL.Query().Get("artifact_id") != ref.ArtifactID || r.URL.Query().Get("project_id") != projID {
+			pid, prid := r.URL.Query().Get("project_id"), r.URL.Query().Get("project_revision_id")
+			// Enforce real station-artifact Access.Valid(): project_id and project_revision_id must be paired or both absent.
+			if !ok || r.URL.Query().Get("store_id") != ref.StoreID || r.URL.Query().Get("artifact_id") != ref.ArtifactID || (pid == "") != (prid == "") {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
@@ -373,7 +375,8 @@ func TestWorldMCPToolsLifecycleRealWireContractsFrozenAuthorityAndMigration(t *t
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v2/artifacts/"):
 			vid := strings.TrimPrefix(r.URL.Path, "/v2/artifacts/")
 			ref, ok := metaByVer[vid]
-			if !ok || r.URL.Query().Get("store_id") != ref.StoreID || r.URL.Query().Get("artifact_id") != ref.ArtifactID || r.URL.Query().Get("project_id") != projID {
+			pid, prid := r.URL.Query().Get("project_id"), r.URL.Query().Get("project_revision_id")
+			if !ok || r.URL.Query().Get("store_id") != ref.StoreID || r.URL.Query().Get("artifact_id") != ref.ArtifactID || (pid == "") != (prid == "") {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
