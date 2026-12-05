@@ -172,8 +172,10 @@ func (c *HTTPProjectClient) postJSON(ctx context.Context, auth Authority, endpoi
 func (c *HTTPProjectClient) Open(ctx context.Context, auth Authority, projectID, revisionID string, requireWrite bool) (ProjectOpenResponse, error) {
 	var out ProjectOpenResponse
 	payload := map[string]any{
-		"project_id":    projectID,
-		"require_write": requireWrite,
+		"project_id": projectID,
+	}
+	if requireWrite {
+		payload["require_write"] = true
 	}
 	if revisionID != "" {
 		payload["revision_id"] = revisionID

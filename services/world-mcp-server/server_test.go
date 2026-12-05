@@ -235,12 +235,24 @@ func TestWorldMCPToolsLifecycleRealWireContractsFrozenAuthorityAndMigration(t *t
 		seenRoutes = append(seenRoutes, "project:"+r.Method+" "+r.URL.Path)
 		switch r.URL.Path {
 		case "/internal/v1/project/open":
+			rawBody, _ := io.ReadAll(r.Body)
+			// Mirror real app-project strictjson enforcement: omitempty zero bool "require_write":false is rejected with 400.
+			var rawMap map[string]any
+			if err := json.Unmarshal(rawBody, &rawMap); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if rw, has := rawMap["require_write"]; has && rw == false {
+				t.Errorf("app-project strictjson rejects require_write=false; must omit when false")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			var req struct {
 				ProjectID    string `json:"project_id"`
 				RevisionID   string `json:"revision_id"`
 				RequireWrite bool   `json:"require_write"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ProjectID != projID {
+			if err := json.Unmarshal(rawBody, &req); err != nil || req.ProjectID != projID {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
