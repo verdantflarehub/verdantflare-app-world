@@ -4,3 +4,4 @@
 *.exe
 coverage*
 /.go-cache
+__pycache__
