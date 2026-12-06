@@ -221,10 +221,14 @@ def create_app(
     dlss_runner: Callable | None = None,
     require_lease: bool | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="world-reconstruct", version="0.1.0")
+    app = FastAPI(title="world-reconstruct", version="0.1.1")
     ws_root = Path(workspace_root or os.environ.get("WORLD_RECONSTRUCT_WORKSPACE", "/workspace"))
     ws_root.mkdir(parents=True, exist_ok=True)
     exec_runner = runner or _default_worldmirror_runner
+    default_cycles = cycles_runner if cycles_runner is not None else cycles.run_cycles_dual_layer
+    default_dlss = dlss_runner if dlss_runner is not None else (
+        dlss.run_dlss5_sim2real if os.environ.get("DLSS5_DAEMON_HOST", "").strip() else None
+    )
     enforce_lease = require_lease if require_lease is not None else (os.environ.get("REQUIRE_STATION_LEASE", "1") != "0")
     tasks: dict[str, dict[str, Any]] = {}
     idem_index: dict[tuple[str, str], str] = {}
@@ -288,10 +292,13 @@ def create_app(
                             else dlss.DLSSManifest.model_validate(req.source_manifest))
             except ValidationError:
                 raise HTTPException(422, detail={"code": "INVALID_SOURCE_MANIFEST"})
-            engine = cycles_runner if req.route == "route_b" else dlss_runner
+            engine = default_cycles if req.route == "route_b" else default_dlss
             if engine is None:
                 raise HTTPException(503, detail={"code": "ROUTE_RUNTIME_UNAVAILABLE"})
-            result = engine(manifest, out_dir)
+            try:
+                result = engine(manifest, out_dir)
+            except (ConnectionError, OSError) as exc:
+                raise HTTPException(503, detail={"code": "ROUTE_RUNTIME_UNAVAILABLE", "message": str(exc)})
             result["source_manifest"] = manifest.model_dump()
             if req.route == "route_b":
                 result["declared_deliverables"] = cycles.DELIVERABLES
@@ -348,12 +355,19 @@ def create_app(
             raise HTTPException(status_code=404, detail={"code": "TASK_NOT_FOUND"})
         if rec["project_id"] != x_project_id:
             raise HTTPException(status_code=403, detail={"code": "PERMISSION_DENIED"})
-        if Path(filename).name != filename or Path(filename).suffix.lower() != ".spz":
+        allowed_mimes = {
+            ".spz": "model/spz",
+            ".glb": "model/gltf-binary",
+            ".png": "image/png",
+            ".json": "application/json",
+        }
+        suffix = Path(filename).suffix.lower()
+        if Path(filename).name != filename or suffix not in allowed_mimes:
             raise HTTPException(status_code=400, detail={"code": "INVALID_DELIVERY_FILE"})
         fpath = Path(rec["out_dir"]) / filename
         if not fpath.is_file():
             raise HTTPException(status_code=404, detail={"code": "FILE_NOT_FOUND"})
-        return FileResponse(str(fpath), media_type="model/spz")
+        return FileResponse(str(fpath), media_type=allowed_mimes[suffix])
 
     return app
 

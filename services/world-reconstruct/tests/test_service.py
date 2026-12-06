@@ -11,6 +11,8 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 SVC_DIR = Path(__file__).resolve().parents[1]
+if str(SVC_DIR) not in sys.path:
+    sys.path.insert(0, str(SVC_DIR))
 spec = importlib.util.spec_from_file_location("vwr_main", SVC_DIR / "main.py")
 vwr_main = importlib.util.module_from_spec(spec)
 sys.modules["vwr_main"] = vwr_main
@@ -128,3 +130,65 @@ class TestRouteContracts(unittest.TestCase):
             DLSSManifest.model_validate(bev)
         bev["frames"] = [dict(self.dlss["frames"][0], camera_id=str(i)) for i in range(6)]
         DLSSManifest.model_validate(bev)
+
+    def test_dlss5_unavailable_without_daemon_returns_503(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = vwr_main.create_app(workspace_root=tmp, require_lease=False)
+            client = TestClient(app)
+            body = dict(project_id="proj", idempotency_key="dlss-no-daemon",
+                        route="route_c", source_manifest=self.dlss)
+            resp = client.post("/v1/reconstruct", json=body)
+            self.assertEqual(resp.status_code, 503)
+            self.assertEqual(resp.json()["detail"]["code"], "ROUTE_RUNTIME_UNAVAILABLE")
+
+    def test_cycles_runner_verifies_frame_hashes_and_glb(self):
+        from routes.cycles import CyclesManifest, run_cycles_dual_layer
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            f1 = tmp_p / "cam1.png"
+            f2 = tmp_p / "cam2.png"
+            glb = tmp_p / "scene.glb"
+            f1.write_bytes(b"FRAME_ONE")
+            f2.write_bytes(b"FRAME_TWO")
+            glb.write_bytes(b"glTF_DUAL_UV_MOCK")
+            out_dir = tmp_p / "out"
+            out_dir.mkdir()
+            manifest = CyclesManifest.model_validate({
+                "route": "route_b",
+                "scene_sha256": hashlib.sha256(glb.read_bytes()).hexdigest(),
+                "frozen_camera_table_sha256": "c" * 64,
+                "units": "meters",
+                "scene_glb_path": str(glb),
+                "frames": [
+                    {**self.camera, "camera_id": "CAM_FRONT", "route": "route_b",
+                     "source": "cycles_native_path_traced",
+                     "sha256": hashlib.sha256(f1.read_bytes()).hexdigest(), "path": str(f1)},
+                    {**self.camera, "camera_id": "CAM_REAR", "route": "route_b",
+                     "source": "cycles_native_path_traced",
+                     "sha256": hashlib.sha256(f2.read_bytes()).hexdigest(), "path": str(f2)},
+                ],
+            })
+            # Inject fake worldmirror runner via monkeypatch on main module
+            orig_runner = vwr_main._default_worldmirror_runner
+            sys.modules["main"] = vwr_main
+            try:
+                def _fake_wm(_req, od: Path):
+                    spz = od / "scene.spz"
+                    spz.write_bytes(b"SPZ_BYTES")
+                    return {
+                        "engine_version": "HY-WorldMirror-2.0",
+                        "spz_bytes": 9,
+                        "spz_sha256": hashlib.sha256(b"SPZ_BYTES").hexdigest(),
+                        "exported_gaussians": 1234,
+                        "output_preview": "",
+                    }
+                vwr_main._default_worldmirror_runner = _fake_wm
+                res = run_cycles_dual_layer(manifest, out_dir)
+                self.assertEqual(res["frame_count"], 2)
+                self.assertEqual(res["glb_bytes"], len(b"glTF_DUAL_UV_MOCK"))
+                self.assertEqual(res["spz_bytes"], 9)
+                self.assertTrue((out_dir / "scene.glb").is_file())
+                self.assertTrue((out_dir / "scene.spz").is_file())
+                self.assertTrue((out_dir / "dual_layer_manifest.json").is_file())
+            finally:
+                vwr_main._default_worldmirror_runner = orig_runner

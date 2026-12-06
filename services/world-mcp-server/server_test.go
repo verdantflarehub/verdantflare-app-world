@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -15,6 +17,53 @@ import (
 
 	"github.com/google/uuid"
 )
+
+func makeValidSPZv2(n int) []byte {
+	raw := make([]byte, 16+19*n)
+	binary.LittleEndian.PutUint32(raw[0:4], 0x5053474e)
+	binary.LittleEndian.PutUint32(raw[4:8], 2)
+	binary.LittleEndian.PutUint32(raw[8:12], uint32(n))
+	raw[12] = 0  // sh_degree = 0
+	raw[13] = 12 // fractional_bits = 12
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	_, _ = gw.Write(raw)
+	_ = gw.Close()
+	return buf.Bytes()
+}
+
+func makeValidGLB(withUV1 bool) []byte {
+	attrs := map[string]int{"POSITION": 0, "TEXCOORD_0": 1}
+	if withUV1 {
+		attrs["TEXCOORD_1"] = 2
+	}
+	doc := map[string]any{
+		"asset":     map[string]any{"version": "2.0"},
+		"materials": []any{map[string]any{"name": "mat0"}},
+		"meshes": []any{
+			map[string]any{
+				"primitives": []any{
+					map[string]any{"attributes": attrs},
+				},
+			},
+		},
+	}
+	jb, _ := json.Marshal(doc)
+	for len(jb)%4 != 0 {
+		jb = append(jb, ' ')
+	}
+	totalLen := uint32(12 + 8 + len(jb))
+	out := make([]byte, 0, totalLen)
+	hdr := make([]byte, 20)
+	binary.LittleEndian.PutUint32(hdr[0:4], 0x46546C67)
+	binary.LittleEndian.PutUint32(hdr[4:8], 2)
+	binary.LittleEndian.PutUint32(hdr[8:12], totalLen)
+	binary.LittleEndian.PutUint32(hdr[12:16], uint32(len(jb)))
+	binary.LittleEndian.PutUint32(hdr[16:20], 0x4E4F534A)
+	out = append(out, hdr...)
+	out = append(out, jb...)
+	return out
+}
 
 // realAppProjectOpenSample matches the exact desensitized wire response from
 // verdantflare-app-project POST /internal/v1/project/open (internal/project.OpenResult).
@@ -458,7 +507,7 @@ func TestWorldMCPToolsLifecycleRealWireContractsFrozenAuthorityAndMigration(t *t
 		projects:  projCli,
 		artifacts: artCli,
 		scheduler: schedCli,
-		mirror:    &fakeWorldMirror{spz: []byte("fake-spz-payload")},
+		mirror:    &fakeWorldMirror{spz: makeValidSPZv2(16)},
 		scaler:    scaler,
 	}
 	tok := strings.Repeat("s", 40)
@@ -658,5 +707,245 @@ func TestWorldMCPToolsLifecycleRealWireContractsFrozenAuthorityAndMigration(t *t
 	_ = time.Now()
 	if len(seenRoutes) < 7 {
 		t.Fatalf("expected all 7 section-7.1 routes exercised, got %v", seenRoutes)
+	}
+}
+
+func TestVerifySPZv2AndGLBDualUV(t *testing.T) {
+	validSPZ := makeValidSPZv2(32)
+	if !verifySPZv2Bytes(validSPZ) {
+		t.Fatal("expected valid SPZ v2 accepted")
+	}
+	// Truncated SPZ (16 + 9*N instead of 16 + 19*N) must be rejected.
+	truncRaw := make([]byte, 16+9*32)
+	binary.LittleEndian.PutUint32(truncRaw[0:4], 0x5053474e)
+	binary.LittleEndian.PutUint32(truncRaw[4:8], 2)
+	binary.LittleEndian.PutUint32(truncRaw[8:12], 32)
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	_, _ = gw.Write(truncRaw)
+	_ = gw.Close()
+	if verifySPZv2Bytes(gzBuf.Bytes()) {
+		t.Fatal("expected truncated SPZ v2 (16+9*N) rejected")
+	}
+	if verifySPZv2Bytes([]byte("not-gzip")) {
+		t.Fatal("expected non-gzip bytes rejected")
+	}
+
+	g, m, uv0, uv1 := verifyGLBDualUVBytes(makeValidGLB(true))
+	if !g || !m || !uv0 || !uv1 {
+		t.Fatalf("expected valid Dual-UV GLB all true, got g=%v m=%v uv0=%v uv1=%v", g, m, uv0, uv1)
+	}
+	g2, m2, uv02, uv12 := verifyGLBDualUVBytes(makeValidGLB(false))
+	if !g2 || !m2 || !uv02 || uv12 {
+		t.Fatalf("expected single-UV GLB uv1=false, got g=%v m=%v uv0=%v uv1=%v", g2, m2, uv02, uv12)
+	}
+}
+
+type orderRecordingScaler struct {
+	events *[]string
+}
+
+func (s *orderRecordingScaler) Scale(_ context.Context, replicas int) error {
+	if replicas > 0 {
+		*s.events = append(*s.events, "scale_up")
+	} else {
+		*s.events = append(*s.events, "scale_down")
+	}
+	return nil
+}
+
+func TestRouteBMultiFileAndScaleDownBeforeRelease(t *testing.T) {
+	spzData := makeValidSPZv2(24)
+	glbData := makeValidGLB(true)
+	spzSum := sha256.Sum256(spzData)
+	glbSum := sha256.Sum256(glbData)
+
+	var events []string
+	var seenInputPaths []string
+
+	// Fake world-3dgs HTTP server matching services/world-3dgs/main.py contract.
+	engineSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/health":
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "service": "world-3dgs"})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/reconstruct":
+			var req struct {
+				TaskID        string            `json:"task_id"`
+				ProjectID     string            `json:"project_id"`
+				InputFilesB64 map[string]string `json:"input_files_b64"`
+				SourceGLBPath string            `json:"source_glb_path"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			for k := range req.InputFilesB64 {
+				seenInputPaths = append(seenInputPaths, k)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"task_id":        "w3dgs_test_1",
+				"status":         "completed",
+				"worker_settled": true,
+				"gpu_epoch":      1,
+				"reclaim_proof":  map[string]any{"vram_after_mib": 64.0},
+				"result": map[string]any{
+					"engine_version":     "world-3dgs-0.1.0",
+					"elapsed_sec":        4.5,
+					"peak_vram_mib":      11200.0,
+					"spz_bytes":          len(spzData),
+					"spz_sha256":         hex.EncodeToString(spzSum[:]),
+					"exported_gaussians": 24,
+					"mean_held_out_psnr": 31.4,
+					"files": []map[string]any{
+						{"path": "scene.spz", "role": "world_splat", "mime": "application/octet-stream", "size": len(spzData), "sha256": hex.EncodeToString(spzSum[:])},
+						{"path": "scene.glb", "role": "world_mesh", "mime": "model/gltf-binary", "size": len(glbData), "sha256": hex.EncodeToString(glbSum[:])},
+					},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/w3dgs_test_1/files/scene.spz":
+			_, _ = w.Write(spzData)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/w3dgs_test_1/files/scene.glb":
+			_, _ = w.Write(glbData)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer engineSrv.Close()
+
+	schedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/internal/v1/gpu-scheduler/leases/acquire":
+			events = append(events, "acquire")
+			_ = json.NewEncoder(w).Encode(map[string]any{"lease_id": "lease-rb-1", "fencing_token": 1, "version": 1, "state": "granted"})
+		case r.URL.Path == "/internal/v1/gpu-scheduler/leases/lease-rb-1/release":
+			events = append(events, "release")
+			_ = json.NewEncoder(w).Encode(map[string]any{"lease_id": "lease-rb-1", "state": "released"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer schedSrv.Close()
+
+	orgID := uuid.Must(uuid.NewV7()).String()
+	userID := uuid.Must(uuid.NewV7()).String()
+	projID := uuid.Must(uuid.NewV7()).String()
+	revID := uuid.Must(uuid.NewV7()).String()
+	storeID := uuid.Must(uuid.NewV7()).String()
+	fileID1 := uuid.Must(uuid.NewV7()).String()
+	fileID2 := uuid.Must(uuid.NewV7()).String()
+	artID1 := uuid.Must(uuid.NewV7()).String()
+	verID1 := uuid.Must(uuid.NewV7()).String()
+	artID2 := uuid.Must(uuid.NewV7()).String()
+	verID2 := uuid.Must(uuid.NewV7()).String()
+
+	manifestJSON := []byte(`{"source_glb_path":"assets/scene.glb","camera_convention":"opengl","cameras":[{"id":"cam01","image_path":"views/cam01.png","width":64,"height":64,"fx":50,"fy":50,"cx":32,"cy":32,"c2w":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}]}`)
+	blobs := map[string][]byte{
+		verID1: manifestJSON,
+		verID2: glbData,
+	}
+
+	projSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"project_id": projID, "revision_id": revID, "head_revision_id": revID, "can_write": true,
+			"manifest": map[string]any{
+				"schema_version": 1, "kind": "project", "project_id": projID,
+				"files": []map[string]any{
+					{"file_id": fileID1, "path": "route_b/manifest.json", "role": "manifest", "content_ref": map[string]any{"store_id": storeID, "artifact_id": artID1, "version_id": verID1}},
+					{"file_id": fileID2, "path": "assets/scene.glb", "role": "mesh", "content_ref": map[string]any{"store_id": storeID, "artifact_id": artID2, "version_id": verID2}},
+				},
+			},
+		})
+	}))
+	defer projSrv.Close()
+
+	rbUploads := map[string]struct {
+		artID, verID string
+		data         []byte
+	}{}
+	artSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/content"):
+			parts := strings.Split(r.URL.Path, "/")
+			aID := parts[len(parts)-2]
+			_, _ = w.Write(blobs[aID])
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/artifacts/uploads":
+			uID := uuid.Must(uuid.NewV7()).String()
+			aID := uuid.Must(uuid.NewV7()).String()
+			vID := uuid.Must(uuid.NewV7()).String()
+			rbUploads[uID] = struct {
+				artID, verID string
+				data         []byte
+			}{artID: aID, verID: vID}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"upload_id": uID, "artifact_id": aID, "version_id": vID,
+				"state": "prepared", "content_path": "/v2/artifacts/uploads/" + uID + "/content",
+			})
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/v2/artifacts/uploads/") && strings.HasSuffix(r.URL.Path, "/content"):
+			uID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v2/artifacts/uploads/"), "/content")
+			u := rbUploads[uID]
+			u.data, _ = io.ReadAll(r.Body)
+			rbUploads[uID] = u
+			_ = json.NewEncoder(w).Encode(map[string]any{"upload_id": uID, "state": "uploaded"})
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v2/artifacts/uploads/") && strings.HasSuffix(r.URL.Path, "/commit"):
+			uID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v2/artifacts/uploads/"), "/commit")
+			u := rbUploads[uID]
+			sum := sha256.Sum256(u.data)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"schema_version": 2, "store_id": storeID, "artifact_id": u.artID, "version_id": u.verID,
+				"size": len(u.data), "sha256": hex.EncodeToString(sum[:]), "mime": "application/octet-stream",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer artSrv.Close()
+
+	projCli, _ := NewHTTPProjectClient(projSrv.URL, strings.Repeat("p", 32), "")
+	artCli, _ := NewHTTPArtifactClient(artSrv.URL, strings.Repeat("a", 32), "")
+	schedCli, _ := NewGPUSchedulerClient(schedSrv.URL, strings.Repeat("g", 32), "")
+	routeBCli, _ := NewHTTPWorldMirrorClient(engineSrv.URL, "")
+
+	store := NewMemoryJobStore()
+	worker := &Worker{
+		store:      store,
+		projects:   projCli,
+		artifacts:  artCli,
+		scheduler:  schedCli,
+		cycles:       routeBCli,
+		cyclesScaler: &orderRecordingScaler{events: &events},
+	}
+	jobRec, err := store.CreateOrGet(context.Background(), JobRecord{
+		OrganizationID: orgID, AuthorityUserID: userID, ProjectID: projID,
+		Route: "route_b", InputFileIDs: []string{fileID1, fileID2}, PriorRevisionID: revID,
+		IdempotencyKey: "rb-e2e-1", InputDigest: strings.Repeat("d", 64),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.ExecuteJob(context.Background(), jobRec); err != nil {
+		t.Fatalf("route_b execute failed: %v", err)
+	}
+	// Verify scaleDown happened strictly BEFORE GPU lease Release.
+	wantOrder := []string{"acquire", "scale_up", "scale_down", "release"}
+	if strings.Join(events, ",") != strings.Join(wantOrder, ",") {
+		t.Fatalf("expected event order %v, got %v", wantOrder, events)
+	}
+	// Verify relative path preserved for Route B input files.
+	if len(seenInputPaths) != 1 || seenInputPaths[0] != "assets/scene.glb" {
+		t.Fatalf("expected relative path assets/scene.glb, got %v", seenInputPaths)
+	}
+	done, _ := store.Get(context.Background(), orgID, jobRec.JobID)
+	var res struct {
+		Files []map[string]any `json:"files"`
+		Audit map[string]bool  `json:"audit"`
+	}
+	_ = json.Unmarshal(done.ResultJSON, &res)
+	if len(res.Files) != 2 {
+		t.Fatalf("expected 2 uploaded files (spz+glb), got %d", len(res.Files))
+	}
+	for _, k := range []string{"spz_decodable", "glb_geometry", "glb_materials", "uv0", "uv1", "camera_registration"} {
+		if !res.Audit[k] {
+			t.Fatalf("expected audit[%s]=true, got %+v", k, res.Audit)
+		}
 	}
 }

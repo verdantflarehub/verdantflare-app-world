@@ -206,7 +206,11 @@ func (s *Server) handleReconstruct(ctx context.Context, auth Authority, req reco
 	}
 	if s.autoDispatch && s.worker != nil && rec.State == "queued" {
 		go func(j JobRecord) {
-			runCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			timeout := 10 * time.Minute
+			if j.Route == "route_b" {
+				timeout = 35 * time.Minute
+			}
+			runCtx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
 			_ = s.worker.ExecuteJob(runCtx, j)
 		}(rec)
@@ -415,8 +419,23 @@ func (s *Server) handleJobAction(ctx context.Context, auth Authority, action, jo
 		if json.Unmarshal(reserved.ResultJSON, &cand) != nil || cand.Schema != "1.2" || len(cand.Files) == 0 || len(cand.Files) > 32 {
 			return nil, errInvalid
 		}
-		if !cand.Audit.SPZ || !cand.Audit.Geometry || !cand.Audit.Materials || !cand.Audit.UV0 || !cand.Audit.UV1 || !cand.Audit.Cameras {
-			return nil, errInvalid
+		switch reserved.Route {
+		case "route_a":
+			if !cand.Audit.SPZ {
+				return nil, errInvalid
+			}
+		case "route_b":
+			if !cand.Audit.SPZ || !cand.Audit.Geometry || !cand.Audit.Materials || !cand.Audit.UV0 || !cand.Audit.UV1 || !cand.Audit.Cameras {
+				return nil, errInvalid
+			}
+		case "route_c":
+			if len(cand.Files) == 0 {
+				return nil, errInvalid
+			}
+		default:
+			if !cand.Audit.SPZ {
+				return nil, errInvalid
+			}
 		}
 		// Use frozen job authority when verifying candidate artifacts & committing (design §7.1).
 		frozenAuth := Authority{

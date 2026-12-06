@@ -237,6 +237,14 @@ func runServe(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	cyclesClient, err := NewHTTPWorldMirrorClient(os.Getenv("WORLD_3DGS_URL"), os.Getenv("WORLD_3DGS_CA_FILE"))
+	if err != nil {
+		return err
+	}
+	dlssClient, err := NewHTTPWorldMirrorClient(os.Getenv("WORLD_DLSS5_URL"), os.Getenv("WORLD_DLSS5_CA_FILE"))
+	if err != nil {
+		return err
+	}
 
 	dashDir := strings.TrimSpace(os.Getenv("WORLD_MCP_DASHBOARD_DIR"))
 	if dashDir == "" {
@@ -250,13 +258,18 @@ func runServe(ctx context.Context) error {
 		}
 	}
 
+	ns := strings.TrimSpace(os.Getenv("WORLD_MIRROR_NAMESPACE"))
 	worker := &Worker{
-		store:     store,
-		projects:  projects,
-		artifacts: artifacts,
-		scheduler: sched,
-		mirror:    mirror,
-		scaler:    NewK8sDeploymentScaler(strings.TrimSpace(os.Getenv("WORLD_MIRROR_NAMESPACE")), "world-mirror"),
+		store:        store,
+		projects:     projects,
+		artifacts:    artifacts,
+		scheduler:    sched,
+		mirror:       mirror,
+		scaler:       NewK8sDeploymentScaler(ns, "world-mirror"),
+		cycles:       cyclesClient,
+		cyclesScaler: NewK8sDeploymentScaler(ns, "world-3dgs"),
+		dlss:         dlssClient,
+		dlssScaler:   NewK8sDeploymentScaler(ns, "world-dlss5"),
 	}
 	srv, err := NewServer(ServerConfig{
 		Store:             store,
@@ -266,7 +279,7 @@ func runServe(ctx context.Context) error {
 		Assets:            assets,
 		ServiceToken:      serviceToken,
 		FreezeSubmissions: strings.EqualFold(strings.TrimSpace(os.Getenv("WORLD_MCP_FREEZE_SUBMISSIONS")), "true") || os.Getenv("WORLD_MCP_FREEZE_SUBMISSIONS") == "1",
-		AutoDispatch:      mirror != nil,
+		AutoDispatch:      mirror != nil || cyclesClient != nil || dlssClient != nil,
 	})
 	if err != nil {
 		return err

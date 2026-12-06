@@ -1,0 +1,164 @@
+"""Unit tests for world-3dgs Route B service (SPZ v2 roundtrip, path sandbox, OpenGL->OpenCV, PSNR gate)."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import importlib.util
+import json
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+from fastapi.testclient import TestClient
+
+SVC_DIR = Path(__file__).resolve().parents[1]
+if str(SVC_DIR) not in sys.path:
+    sys.path.insert(0, str(SVC_DIR))
+spec = importlib.util.spec_from_file_location("w3dgs_main", SVC_DIR / "main.py")
+w3dgs_main = importlib.util.module_from_spec(spec)
+sys.modules["w3dgs_main"] = w3dgs_main
+spec.loader.exec_module(w3dgs_main)
+
+from spz_v2 import decode_and_verify_spz_v2, encode_gaussians_to_spz_v2
+
+
+def _make_valid_dual_uv_glb() -> bytes:
+    doc = json.dumps({
+        "asset": {"version": "2.0"},
+        "materials": [{"name": "Mat_Baked"}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1, "TEXCOORD_1": 2}, "material": 0}]}],
+    }).encode("utf-8")
+    while len(doc) % 4 != 0:
+        doc += b" "
+    total = 12 + 8 + len(doc)
+    return b"glTF" + struct.pack("<II", 2, total) + struct.pack("<I", len(doc)) + b"JSON" + doc
+
+
+def _sample_manifest(held_out_count: int = 3, source: str = "cycles_native_path_traced", glb_path: str = "scene.glb") -> dict:
+    frames = []
+    for i in range(5):
+        frames.append({
+            "camera_id": f"CAM_{i}",
+            "world_from_camera": [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0],
+            "intrinsics": [500.0, 0, 320.0, 0, 500.0, 180.0, 0, 0, 1.0],
+            "exposure_ev": 0.0,
+            "route": "route_b",
+            "source": source,
+            "sha256": "a" * 64,
+            "path": f"cam_{i}.png",
+            "held_out": i < held_out_count,
+        })
+    return {
+        "route": "route_b",
+        "scene_sha256": "b" * 64,
+        "frozen_camera_table_sha256": "c" * 64,
+        "units": "meters",
+        "camera_convention": "opengl",
+        "scene_glb_path": glb_path,
+        "frames": frames,
+    }
+
+
+class TestWorld3DGSService(unittest.TestCase):
+    def test_spz_v2_complete_16_plus_19n_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            spz_p = Path(td) / "scene.spz"
+            n = 128
+            meta = encode_gaussians_to_spz_v2(
+                xyz=np.random.randn(n, 3).astype(np.float32),
+                opacities_01=np.full((n,), 0.85, dtype=np.float32),
+                rgb_01=np.full((n, 3), 0.5, dtype=np.float32),
+                log_scales=np.full((n, 3), -2.5, dtype=np.float32),
+                quats_wxyz=np.tile(np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32), (n, 1)),
+                spz_path=spz_p,
+            )
+            self.assertEqual(meta["raw_bytes"], 16 + 19 * n)
+            decoded = decode_and_verify_spz_v2(spz_p)
+            self.assertTrue(decoded["decodable"])
+            self.assertEqual(decoded["gaussians"], n)
+            self.assertEqual(decoded["raw_bytes"], 16 + 19 * n)
+
+    def test_opengl_to_opencv_camera_reprojection(self) -> None:
+        # Camera at origin looking down -Z in OpenGL; a world point at (0, 0, -5) must have +Z = +5 in OpenCV camera space
+        w2c = w3dgs_main.world_from_camera_to_opencv_w2c(
+            [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+            "opengl",
+        )
+        pt_cam = w2c @ np.array([0.0, 0.0, -5.0, 1.0], dtype=np.float32)
+        self.assertAlmostEqual(float(pt_cam[2]), 5.0, places=4)
+
+    def test_sandbox_contamination_psnr_gate_and_dual_layer_files(self) -> None:
+        glb_bytes = _make_valid_dual_uv_glb()
+
+        def ok_runner(_manifest, _inputs_dir: Path, out_dir: Path):
+            spz_p = out_dir / "scene.spz"
+            spz_meta = encode_gaussians_to_spz_v2(
+                xyz=np.zeros((16, 3), dtype=np.float32),
+                opacities_01=np.ones((16,), dtype=np.float32),
+                rgb_01=np.full((16, 3), 0.6, dtype=np.float32),
+                log_scales=np.full((16, 3), -3.0, dtype=np.float32),
+                quats_wxyz=np.tile(np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32), (16, 1)),
+                spz_path=spz_p,
+            )
+            glb_p = out_dir / "scene.glb"
+            glb_p.write_bytes(glb_bytes)
+            glb_audit = w3dgs_main.inspect_glb_dual_uv(glb_p)
+            glb_sha = hashlib.sha256(glb_bytes).hexdigest()
+            return {
+                "engine_version": "gsplat-cycles-dualuv-5090",
+                "elapsed_sec": 12.4,
+                "peak_vram_mib": 9800.0,
+                "mean_held_out_psnr": 28.5,
+                "max_empty_pixel_ratio": 0.01,
+                "exported_gaussians": 16,
+                "spz_bytes": spz_meta["spz_bytes"],
+                "spz_sha256": spz_meta["sha256"],
+                "glb_bytes": len(glb_bytes),
+                "glb_sha256": glb_sha,
+                "audit": {
+                    "spz_decodable": decode_and_verify_spz_v2(spz_p)["decodable"],
+                    **{k: glb_audit[k] for k in ("glb_geometry", "glb_materials", "uv0", "uv1")},
+                    "camera_registration": True,
+                },
+                "files": [
+                    {"path": "scene.spz", "role": "world_splat", "mime": "model/spz", "size": spz_meta["spz_bytes"], "sha256": spz_meta["sha256"]},
+                    {"path": "scene.glb", "role": "geometry", "mime": "model/gltf-binary", "size": len(glb_bytes), "sha256": glb_sha},
+                ],
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            client = TestClient(w3dgs_main.create_app(workspace_root=td, runner=ok_runner))
+            hdrs = {"X-Vf-Gpu-Lease-Id": "lease-1", "X-Vf-Gpu-Fencing-Token": "9"}
+            body = {
+                "project_id": "proj-ad01",
+                "idempotency_key": "k1",
+                "route": "route_b",
+                "source_manifest": _sample_manifest(),
+                "input_files_b64": {"scene.glb": base64.b64encode(glb_bytes).decode("ascii")},
+            }
+            # Missing lease -> 403
+            self.assertEqual(client.post("/v1/reconstruct", json=body).status_code, 403)
+            # Absolute /models weight leak attempt -> 422
+            leak = {**body, "idempotency_key": "k-leak", "source_manifest": _sample_manifest(glb_path="/models/weights.safetensors")}
+            self.assertEqual(client.post("/v1/reconstruct", json=leak, headers=hdrs).status_code, 422)
+            # wdlss5 contamination path -> 422
+            dlss_path = {**body, "idempotency_key": "k-dlss", "source_manifest": _sample_manifest(glb_path="wdlss5_abc/scene.glb")}
+            self.assertEqual(client.post("/v1/reconstruct", json=dlss_path, headers=hdrs).status_code, 422)
+
+            # Happy path returns files[] manifest and verifiable SPZ + Dual-UV GLB
+            r1 = client.post("/v1/reconstruct", json=body, headers=hdrs)
+            self.assertEqual(r1.status_code, 200, r1.text)
+            res = r1.json()["result"]
+            self.assertEqual(len(res["files"]), 2)
+            self.assertTrue(res["audit"]["spz_decodable"])
+            self.assertTrue(res["audit"]["uv1"])
+            tid = r1.json()["task_id"]
+            self.assertEqual(client.get(f"/v1/tasks/{tid}/files/scene.glb", headers={"X-Project-Id": "proj-ad01"}).content, glb_bytes)
+            self.assertEqual(client.get(f"/v1/tasks/{tid}/files/gaussians.ply", headers={"X-Project-Id": "proj-ad01"}).status_code, 400)
+
+
+if __name__ == "__main__":
+    unittest.main()

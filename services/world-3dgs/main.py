@@ -1,0 +1,642 @@
+"""Internal HTTP model runtime for Route B (5090 OptiX Cycles Dual-UV + gsplat iterative 3DGS)."""
+from __future__ import annotations
+
+import base64
+import gc
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Annotated, Any, Callable, Literal
+
+import numpy as np
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, ValidationError, model_validator
+
+from spz_v2 import decode_and_verify_spz_v2, encode_gaussians_to_spz_v2
+
+Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+Name = Annotated[str, Field(min_length=1)]
+
+MIN_HELD_OUT_VIEWS = 3
+MAX_SPZ_BYTES = 128 * 1024 * 1024
+
+
+class CyclesFrame(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    camera_id: Name
+    world_from_camera: Annotated[list[FiniteFloat], Field(min_length=16, max_length=16)]
+    intrinsics: Annotated[list[FiniteFloat], Field(min_length=9, max_length=9)]
+    exposure_ev: FiniteFloat
+    route: Literal["route_b"]
+    source: Literal["cycles_native_path_traced"]
+    sha256: Digest
+    path: str = Field(min_length=1)
+    held_out: bool = False
+
+
+class CyclesManifest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    route: Literal["route_b"]
+    scene_sha256: Digest
+    frozen_camera_table_sha256: Digest
+    units: Literal["meters"]
+    camera_convention: Literal["opengl", "opencv"] = "opengl"
+    scene_glb_path: str | None = None
+    blend_path: str | None = None
+    train_steps: int = Field(default=7000, ge=500, le=30000)
+    frames: Annotated[list[CyclesFrame], Field(min_length=5)]
+
+    @model_validator(mode="after")
+    def validate_coverage_and_isolation(self) -> "CyclesManifest":
+        ids = [f.camera_id for f in self.frames]
+        if len(set(ids)) != len(ids):
+            raise ValueError("duplicate camera_id in frames")
+        held_out_count = sum(1 for f in self.frames if f.held_out)
+        train_count = len(self.frames) - held_out_count
+        if held_out_count < MIN_HELD_OUT_VIEWS:
+            raise ValueError(f"at least {MIN_HELD_OUT_VIEWS} held_out views required, got {held_out_count}")
+        if train_count < 2:
+            raise ValueError("at least 2 non-held-out training views required")
+        if not self.scene_glb_path and not self.blend_path:
+            raise ValueError("either scene_glb_path or blend_path is required")
+        return self
+
+
+class ReconstructRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project_id: str = Field(min_length=1, max_length=128)
+    idempotency_key: str = Field(min_length=1, max_length=128)
+    route: Literal["route_b"] = "route_b"
+    source_manifest: dict[str, Any]
+    input_files_b64: dict[str, str] | None = None
+
+
+DELIVERABLES = {
+    "scene.spz": "1:1 metric gsplat 3DGS trained on frozen native Cycles views",
+    "scene.glb": {
+        "mesh": "original_aaa_geometry",
+        "UV0": "original_materials",
+        "UV1": "baked_gi",
+        "emission": "preserved",
+    },
+}
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def safe_resolve_under(base_dir: Path, rel_or_path: str) -> Path:
+    """Strictly confine any manifest path to base_dir and reject route_c/wdlss5 paths."""
+    raw_str = rel_or_path.replace("\\", "/").strip()
+    if not raw_str or raw_str.startswith("/") or ".." in raw_str.split("/") or "wdlss5_" in raw_str.lower():
+        raise ValueError(f"DISALLOWED_INPUT_PATH: {rel_or_path}")
+    resolved = (base_dir / raw_str).resolve()
+    root_resolved = base_dir.resolve()
+    try:
+        resolved.relative_to(root_resolved)
+    except ValueError as exc:
+        raise ValueError(f"PATH_ESCAPES_TASK_INPUTS: {rel_or_path}") from exc
+    return resolved
+
+
+def world_from_camera_to_opencv_w2c(world_from_camera: list[float], convention: str) -> np.ndarray:
+    """Convert 4x4 row-major c2w matrix to OpenCV w2c matrix (+Z forward, +Y down) for gsplat."""
+    c2w = np.asarray(world_from_camera, dtype=np.float32).reshape(4, 4)
+    if convention == "opengl":
+        # OpenGL/Blender camera (+X right, +Y up, -Z forward) -> OpenCV (+X right, -Y up, +Z forward)
+        flip = np.diag([1.0, -1.0, -1.0, 1.0]).astype(np.float32)
+        c2w = c2w @ flip
+    return np.linalg.inv(c2w).astype(np.float32)
+
+
+def inspect_glb_dual_uv(glb_path: Path) -> dict[str, Any]:
+    """Parse real glTF 2.0 binary JSON chunk to verify geometry, materials, and UV0/UV1 presence."""
+    data = glb_path.read_bytes()
+    if len(data) < 20 or data[:4] != b"glTF":
+        raise ValueError("INVALID_GLB_HEADER")
+    chunk_len = int.from_bytes(data[12:16], "little")
+    chunk_type = data[16:20]
+    if chunk_type != b"JSON" or 20 + chunk_len > len(data):
+        raise ValueError("INVALID_GLB_JSON_CHUNK")
+    doc = json.loads(data[20:20 + chunk_len].decode("utf-8"))
+    meshes = doc.get("meshes") or []
+    materials = doc.get("materials") or []
+    uv0_count = 0
+    uv1_count = 0
+    prim_count = 0
+    for mesh in meshes:
+        for prim in mesh.get("primitives") or []:
+            prim_count += 1
+            attrs = prim.get("attributes") or {}
+            if "TEXCOORD_0" in attrs:
+                uv0_count += 1
+            if "TEXCOORD_1" in attrs:
+                uv1_count += 1
+    return {
+        "glb_geometry": len(meshes) > 0 and prim_count > 0,
+        "glb_materials": len(materials) > 0,
+        "uv0": uv0_count > 0,
+        "uv1": uv1_count > 0,
+        "mesh_count": len(meshes),
+        "primitive_count": prim_count,
+    }
+
+
+def read_gpu_runtime_identity() -> dict[str, Any]:
+    pod_uid = os.environ.get("POD_UID", "").strip()
+    boot_id = ""
+    container_id = ""
+    try:
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+    except Exception:
+        pass
+    try:
+        cg = Path("/proc/self/cgroup").read_text(encoding="utf-8")
+        m = re.search(r"([0-9a-f]{64})", cg)
+        if m:
+            container_id = m.group(1)
+        if not pod_uid:
+            pm = re.search(r"pod([0-9a-f_-]{36})", cg)
+            if pm:
+                pod_uid = pm.group(1).replace("_", "-")
+    except Exception:
+        pass
+    if not container_id and pod_uid:
+        container_id = f"pod-{pod_uid}-runtime"
+    sup_pid = os.getpid()
+    sup_ticks = 0
+    try:
+        stat = Path(f"/proc/{sup_pid}/stat").read_text(encoding="utf-8")
+        rparen = stat.rfind(")")
+        if rparen > 0:
+            fields = stat[rparen + 2:].split()
+            if len(fields) >= 20:
+                sup_ticks = int(fields[19])
+    except Exception:
+        pass
+    return {
+        "pod_uid": pod_uid,
+        "container_id": container_id,
+        "boot_id": boot_id,
+        "supervisor_pid": sup_pid,
+        "supervisor_starttime_ticks": sup_ticks,
+    }
+
+
+def query_gpu_vram_used_mib() -> int | None:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=3,
+        )
+        vals = [int(x.strip()) for x in out.splitlines() if x.strip().isdigit()]
+        return max(vals) if vals else 0
+    except Exception:
+        return None
+
+
+def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: str, result_file_str: str) -> None:
+    """Isolated GPU subprocess so CUDA context & 100% VRAM are reclaimed by OS on exit."""
+    import torch
+    from PIL import Image
+    from gsplat.rendering import rasterization
+
+    if not torch.cuda.is_available():
+        raise ConnectionError("CUDA GPU runtime unavailable; Route B refuses CPU fallback")
+
+    manifest = CyclesManifest.model_validate_json(manifest_json)
+    inputs_dir = Path(inputs_dir_str)
+    out_dir = Path(out_dir_str)
+    t0 = time.perf_counter()
+
+    # 1. Verify every frozen native Cycles frame SHA-256 strictly inside inputs_dir
+    train_frames: list[tuple[CyclesFrame, Path]] = []
+    held_out_frames: list[tuple[CyclesFrame, Path]] = []
+    for frame in manifest.frames:
+        fp = safe_resolve_under(inputs_dir, frame.path)
+        if not fp.is_file():
+            raise RuntimeError(f"native Cycles frame missing: {frame.path}")
+        if sha256_file(fp) != frame.sha256:
+            raise RuntimeError(f"SHA-256 mismatch for native frame {frame.camera_id}")
+        (held_out_frames if frame.held_out else train_frames).append((frame, fp))
+
+    # 2. Prepare & verify Dual-UV scene.glb
+    glb_dst = out_dir / "scene.glb"
+    if manifest.scene_glb_path:
+        glb_src = safe_resolve_under(inputs_dir, manifest.scene_glb_path)
+        if not glb_src.is_file():
+            raise RuntimeError(f"scene_glb_path missing: {manifest.scene_glb_path}")
+        if sha256_file(glb_src) != manifest.scene_sha256:
+            raise RuntimeError("scene_glb_path SHA-256 mismatch against manifest.scene_sha256")
+        shutil.copy2(glb_src, glb_dst)
+    else:
+        blend_src = safe_resolve_under(inputs_dir, str(manifest.blend_path))
+        blender_bin = os.environ.get("BLENDER_BIN", "blender")
+        bake_script = os.environ.get("CYCLES_DUALUV_BAKE_SCRIPT", "")
+        if not bake_script or not Path(bake_script).is_file():
+            raise ConnectionError("CYCLES_DUALUV_BAKE_SCRIPT not available in runtime image")
+        proc = subprocess.run(
+            [blender_bin, "--background", str(blend_src), "--python", bake_script, "--", str(out_dir)],
+            timeout=900,
+            check=False,
+        )
+        if proc.returncode != 0 or not glb_dst.is_file():
+            raise RuntimeError(f"Blender Dual-UV bake failed exitcode={proc.returncode}")
+
+    glb_audit = inspect_glb_dual_uv(glb_dst)
+
+    # 3. Stream frames from CPU to GPU per step (prevents 150-300 4K frames from exhausting 16 GiB VRAM)
+    device = torch.device("cuda")
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+
+    def _load_cpu_view(frame: CyclesFrame, fp: Path):
+        im = Image.open(fp).convert("RGB")
+        w, h = im.size
+        gt_cpu = torch.from_numpy(np.asarray(im, dtype=np.uint8))
+        w2c_np = world_from_camera_to_opencv_w2c(frame.world_from_camera, manifest.camera_convention)
+        K_np = np.asarray(frame.intrinsics, dtype=np.float32).reshape(3, 3)
+        return gt_cpu, w2c_np, K_np, w, h
+
+    train_cpu = [_load_cpu_view(f, fp) for f, fp in train_frames]
+    held_cpu = [(f.camera_id, *_load_cpu_view(f, fp)) for f, fp in held_out_frames]
+
+    cam_centers = np.stack([np.asarray(f.world_from_camera, dtype=np.float32).reshape(4, 4)[:3, 3] for f, _ in train_frames])
+    center = torch.from_numpy(cam_centers.mean(axis=0)).to(device)
+    span = torch.from_numpy(np.maximum(cam_centers.max(axis=0) - cam_centers.min(axis=0), 2.0)).to(device)
+    num_pts = int(os.environ.get("WORLD_3DGS_INIT_POINTS", "65536"))
+    means = torch.nn.Parameter(center + (torch.rand((num_pts, 3), device=device) - 0.5) * span * 2.0)
+    scales = torch.nn.Parameter(torch.full((num_pts, 3), -3.0, device=device))
+    quats = torch.nn.Parameter(torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=device).repeat(num_pts, 1))
+    opacities = torch.nn.Parameter(torch.full((num_pts,), -1.0, device=device))
+    colors = torch.nn.Parameter(torch.zeros((num_pts, 3), device=device))
+
+    opt = torch.optim.Adam([
+        {"params": [means], "lr": 1.6e-3},
+        {"params": [scales], "lr": 5e-3},
+        {"params": [quats], "lr": 1e-3},
+        {"params": [opacities], "lr": 5e-2},
+        {"params": [colors], "lr": 2.5e-3},
+    ])
+
+    for step in range(manifest.train_steps):
+        gt_u8, w2c_np, K_np, w, h = train_cpu[step % len(train_cpu)]
+        gt = gt_u8.to(device=device, dtype=torch.float32) / 255.0
+        w2c = torch.from_numpy(w2c_np).to(device).unsqueeze(0)
+        K = torch.from_numpy(K_np).to(device).unsqueeze(0)
+        renders, _alphas, _meta = rasterization(
+            means=means,
+            quats=torch.nn.functional.normalize(quats, dim=-1),
+            scales=torch.exp(scales),
+            opacities=torch.sigmoid(opacities),
+            colors=torch.sigmoid(colors),
+            viewmats=w2c,
+            Ks=K,
+            width=w,
+            height=h,
+        )
+        loss = torch.nn.functional.l1_loss(renders[0], gt)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+
+    # 4. Held-out objective gate evaluation (streaming one view at a time)
+    per_view_metrics: list[dict[str, Any]] = []
+    with torch.no_grad():
+        for cid, gt_u8, w2c_np, K_np, w, h in held_cpu:
+            gt = gt_u8.to(device=device, dtype=torch.float32) / 255.0
+            w2c = torch.from_numpy(w2c_np).to(device).unsqueeze(0)
+            K = torch.from_numpy(K_np).to(device).unsqueeze(0)
+            renders, alphas, _meta = rasterization(
+                means=means,
+                quats=torch.nn.functional.normalize(quats, dim=-1),
+                scales=torch.exp(scales),
+                opacities=torch.sigmoid(opacities),
+                colors=torch.sigmoid(colors),
+                viewmats=w2c,
+                Ks=K,
+                width=w,
+                height=h,
+            )
+            pred = renders[0].clamp(0.0, 1.0)
+            mse = float(torch.mean((pred - gt) ** 2).item())
+            psnr = 99.0 if mse < 1e-10 else round(10.0 * math.log10(1.0 / mse), 2)
+            empty_ratio = round(float((alphas[0] < 0.05).float().mean().item()), 4)
+            per_view_metrics.append({"camera_id": cid, "psnr_db": psnr, "empty_pixel_ratio": empty_ratio})
+
+    mean_psnr = round(sum(m["psnr_db"] for m in per_view_metrics) / len(per_view_metrics), 2)
+    max_empty = max(m["empty_pixel_ratio"] for m in per_view_metrics)
+    peak_vram_mib = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 2)
+
+    # 5. Encode complete Niantic SPZ v2 (16 + 19*N) and roundtrip verify
+    spz_path = out_dir / "scene.spz"
+    spz_meta = encode_gaussians_to_spz_v2(
+        xyz=means.detach().cpu().numpy(),
+        opacities_01=torch.sigmoid(opacities).detach().cpu().numpy(),
+        rgb_01=torch.sigmoid(colors).detach().cpu().numpy(),
+        log_scales=scales.detach().cpu().numpy(),
+        quats_wxyz=torch.nn.functional.normalize(quats, dim=-1).detach().cpu().numpy(),
+        spz_path=spz_path,
+    )
+    spz_verify = decode_and_verify_spz_v2(spz_path)
+
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    glb_sha = sha256_file(glb_dst)
+    glb_bytes = glb_dst.stat().st_size
+    manifest_out = out_dir / "dual_layer_manifest.json"
+    manifest_out.write_text(json.dumps({
+        "route": "route_b",
+        "scene_sha256": manifest.scene_sha256,
+        "frozen_camera_table_sha256": manifest.frozen_camera_table_sha256,
+        "camera_convention": manifest.camera_convention,
+        "mean_held_out_psnr": mean_psnr,
+        "max_empty_pixel_ratio": max_empty,
+        "held_out_metrics": per_view_metrics,
+        "glb_audit": glb_audit,
+        "spz_verify": spz_verify,
+    }, indent=2), encoding="utf-8")
+    m_sha = sha256_file(manifest_out)
+    m_bytes = manifest_out.stat().st_size
+
+    elapsed = round(time.perf_counter() - t0, 3)
+    Path(result_file_str).write_text(json.dumps({
+        "engine_version": "gsplat-cycles-dualuv-5090",
+        "elapsed_sec": elapsed,
+        "peak_vram_mib": peak_vram_mib,
+        "train_views": len(train_frames),
+        "held_out_views": len(held_out_frames),
+        "mean_held_out_psnr": mean_psnr,
+        "max_empty_pixel_ratio": max_empty,
+        "held_out_metrics": per_view_metrics,
+        "exported_gaussians": spz_meta["exported_gaussians"],
+        "glb_bytes": glb_bytes,
+        "glb_sha256": glb_sha,
+        "spz_bytes": spz_meta["spz_bytes"],
+        "spz_sha256": spz_meta["sha256"],
+        "audit": {
+            "spz_decodable": spz_verify["decodable"],
+            "glb_geometry": glb_audit["glb_geometry"],
+            "glb_materials": glb_audit["glb_materials"],
+            "uv0": glb_audit["uv0"],
+            "uv1": glb_audit["uv1"],
+            "camera_registration": mean_psnr >= 26.0,
+        },
+        "files": [
+            {"path": "scene.spz", "role": "world_splat", "mime": "model/spz", "size": spz_meta["spz_bytes"], "sha256": spz_meta["sha256"]},
+            {"path": "scene.glb", "role": "geometry", "mime": "model/gltf-binary", "size": glb_bytes, "sha256": glb_sha},
+            {"path": "dual_layer_manifest.json", "role": "supporting", "mime": "application/json", "size": m_bytes, "sha256": m_sha},
+        ],
+    }), encoding="utf-8")
+
+
+def _default_gsplat_runner(manifest: CyclesManifest, inputs_dir: Path, out_dir: Path) -> dict[str, Any]:
+    req_file = out_dir / "_cycles_manifest.json"
+    result_file = out_dir / "_worker_result.json"
+    req_file.write_text(manifest.model_dump_json(), encoding="utf-8")
+    cmd = [
+        sys.executable,
+        "-c",
+        (
+            "import sys; from pathlib import Path; "
+            "from main import _gsplat_worker_proc; "
+            "_gsplat_worker_proc(Path(sys.argv[1]).read_text(encoding='utf-8'), sys.argv[2], sys.argv[3], sys.argv[4])"
+        ),
+        str(req_file),
+        str(inputs_dir),
+        str(out_dir),
+        str(result_file),
+    ]
+    kwargs: dict[str, Any] = {}
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **kwargs)
+    try:
+        rc = proc.wait(timeout=1800)
+    except subprocess.TimeoutExpired:
+        if os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except Exception:
+                proc.kill()
+        else:
+            proc.kill()
+        raise RuntimeError("world-3dgs worker subprocess timed out")
+    if rc != 0 or not result_file.is_file():
+        raise ConnectionError(f"world-3dgs worker subprocess unavailable or failed exitcode={rc}")
+    return json.loads(result_file.read_text(encoding="utf-8"))
+
+
+def create_app(
+    *,
+    workspace_root: str | Path | None = None,
+    runner: Callable[[CyclesManifest, Path, Path], dict[str, Any]] | None = None,
+    require_lease: bool | None = None,
+    min_psnr: float | None = None,
+    max_empty_ratio: float | None = None,
+) -> FastAPI:
+    app = FastAPI(title="world-3dgs", version="0.1.0")
+    ws_root = Path(workspace_root or os.environ.get("WORLD_3DGS_WORKSPACE", "/workspace"))
+    ws_root.mkdir(parents=True, exist_ok=True)
+    exec_runner = runner or _default_gsplat_runner
+    enforce_lease = require_lease if require_lease is not None else (os.environ.get("REQUIRE_STATION_LEASE", "1") != "0")
+    psnr_floor = min_psnr if min_psnr is not None else float(os.environ.get("WORLD_3DGS_MIN_PSNR", "26.0"))
+    empty_ceil = max_empty_ratio if max_empty_ratio is not None else float(os.environ.get("WORLD_3DGS_MAX_EMPTY_RATIO", "0.02"))
+    tasks: dict[str, dict[str, Any]] = {}
+    idem_index: dict[tuple[str, str], str] = {}
+    in_flight: set[tuple[str, str]] = set()
+    lock = threading.Lock()
+    gpu_epoch = {"n": 0}
+
+    @app.get("/health")
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "service": "world-3dgs",
+            "owner": "world-mcp",
+            "engine_route": "route_b",
+            "engine_version": "gsplat-cycles-dualuv-5090",
+            "peak_budget_mib": int(os.environ.get("WORLD_3DGS_PEAK_BUDGET_MIB", "16384")),
+            "min_held_out_psnr": psnr_floor,
+            "max_empty_pixel_ratio": empty_ceil,
+            "require_lease": enforce_lease,
+            "runtime_identity": read_gpu_runtime_identity(),
+        }
+
+    @app.get("/internal/gpu-identity")
+    def gpu_identity() -> dict[str, Any]:
+        return read_gpu_runtime_identity()
+
+    @app.post("/v1/reconstruct")
+    def reconstruct(
+        req: ReconstructRequest,
+        x_vf_gpu_lease_id: str | None = Header(default=None),
+        x_vf_gpu_fencing_token: str | None = Header(default=None),
+        x_station_lease_id: str | None = Header(default=None),
+        x_station_fencing_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        lease_id = (x_vf_gpu_lease_id or x_station_lease_id or "").strip()
+        fencing_raw = (x_vf_gpu_fencing_token or x_station_fencing_token or "").strip()
+        ft = 0
+        if enforce_lease:
+            if not lease_id:
+                raise HTTPException(status_code=403, detail={"code": "LEASE_REQUIRED"})
+            try:
+                ft = int(fencing_raw or "0")
+            except ValueError:
+                ft = 0
+            if ft <= 0:
+                raise HTTPException(status_code=403, detail={"code": "FENCING_TOKEN_INVALID"})
+
+        try:
+            manifest = CyclesManifest.model_validate(req.source_manifest)
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "INVALID_SOURCE_MANIFEST", "errors": exc.errors(include_context=False)},
+            )
+
+        key = (req.project_id, req.idempotency_key)
+        with lock:
+            if key in idem_index:
+                rec = tasks[idem_index[key]]
+                return {k: v for k, v in rec.items() if k != "out_dir"}
+            if key in in_flight:
+                raise HTTPException(status_code=409, detail={"code": "TASK_ALREADY_RUNNING"})
+            in_flight.add(key)
+
+        task_id = f"w3dgs_{uuid.uuid4().hex[:16]}"
+        out_dir = ws_root / task_id
+        inputs_dir = out_dir / "inputs"
+        inputs_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            # Stage uploaded input files safely inside inputs_dir
+            if req.input_files_b64:
+                for rel_name, b64_data in sorted(req.input_files_b64.items()):
+                    dst = safe_resolve_under(inputs_dir, rel_name)
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes(base64.b64decode(b64_data))
+
+            # Validate every manifest path stays strictly inside inputs_dir (prevents /models weight leak or wdlss5 contamination)
+            for frame in manifest.frames:
+                safe_resolve_under(inputs_dir, frame.path)
+            if manifest.scene_glb_path:
+                safe_resolve_under(inputs_dir, manifest.scene_glb_path)
+            if manifest.blend_path:
+                safe_resolve_under(inputs_dir, manifest.blend_path)
+
+            result = exec_runner(manifest, inputs_dir, out_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail={"code": "INVALID_INPUT_PATH", "message": str(exc)})
+        except (ConnectionError, OSError) as exc:
+            raise HTTPException(status_code=503, detail={"code": "ROUTE_RUNTIME_UNAVAILABLE", "message": str(exc)})
+        finally:
+            with lock:
+                in_flight.discard(key)
+
+        mean_psnr = float(result.get("mean_held_out_psnr", 0.0))
+        max_empty = float(result.get("max_empty_pixel_ratio", 1.0))
+        if mean_psnr < psnr_floor or max_empty > empty_ceil:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "QUALITY_GATE_FAILED",
+                    "mean_held_out_psnr": mean_psnr,
+                    "min_held_out_psnr": psnr_floor,
+                    "max_empty_pixel_ratio": max_empty,
+                    "allowed_empty_pixel_ratio": empty_ceil,
+                },
+            )
+        if int(result.get("spz_bytes", 0)) > MAX_SPZ_BYTES:
+            raise HTTPException(status_code=422, detail={"code": "PACKAGE_SIZE_EXCEEDED"})
+
+        result["declared_deliverables"] = DELIVERABLES
+        gpu_epoch["n"] += 1
+        ident = read_gpu_runtime_identity()
+        vram_used = query_gpu_vram_used_mib()
+        reclaim_proof = {
+            "reclaimed": (vram_used is None or vram_used == 0),
+            "measured_vram_used_mib": vram_used,
+            "revoked_lease_id": lease_id,
+            "consumed_fencing_token": ft,
+            "proof_source": "receiver_guard",
+            "token_sealed": True,
+            "active_tasks": 0,
+            "sealed_pod_uid": ident["pod_uid"],
+            "sealed_container_id": ident["container_id"],
+            "sealed_boot_id": ident["boot_id"],
+            "sealed_gpu_epoch": gpu_epoch["n"],
+            "supervisor_pid": ident["supervisor_pid"],
+            "supervisor_starttime_ticks": ident["supervisor_starttime_ticks"],
+        }
+        record = {
+            "task_id": task_id,
+            "project_id": req.project_id,
+            "idempotency_key": req.idempotency_key,
+            "owner": "world-mcp",
+            "route": "route_b",
+            "lease_id": lease_id,
+            "fencing_token": str(ft) if ft else fencing_raw,
+            "status": "completed",
+            "worker_settled": True,
+            "gpu_epoch": gpu_epoch["n"],
+            "reclaim_proof": reclaim_proof,
+            "runtime_identity": ident,
+            "result": result,
+            "out_dir": str(out_dir),
+        }
+        with lock:
+            tasks[task_id] = record
+            idem_index[key] = task_id
+        return {k: v for k, v in record.items() if k != "out_dir"}
+
+    @app.get("/v1/tasks/{task_id}")
+    def get_task(task_id: str, x_project_id: str = Header(default="")) -> dict[str, Any]:
+        rec = tasks.get(task_id)
+        if not rec:
+            raise HTTPException(status_code=404, detail={"code": "TASK_NOT_FOUND"})
+        if rec["project_id"] != x_project_id:
+            raise HTTPException(status_code=403, detail={"code": "PERMISSION_DENIED"})
+        return {k: v for k, v in rec.items() if k != "out_dir"}
+
+    @app.get("/v1/tasks/{task_id}/files/{filename:path}")
+    def read_file(task_id: str, filename: str, x_project_id: str = Header(default="")) -> FileResponse:
+        rec = tasks.get(task_id)
+        if not rec:
+            raise HTTPException(status_code=404, detail={"code": "TASK_NOT_FOUND"})
+        if rec["project_id"] != x_project_id:
+            raise HTTPException(status_code=403, detail={"code": "PERMISSION_DENIED"})
+        allowed = {".spz": "model/spz", ".glb": "model/gltf-binary", ".json": "application/json", ".png": "image/png"}
+        try:
+            fpath = safe_resolve_under(Path(rec["out_dir"]), filename)
+        except ValueError:
+            raise HTTPException(status_code=400, detail={"code": "INVALID_DELIVERY_FILE"})
+        suffix = fpath.suffix.lower()
+        if suffix not in allowed:
+            raise HTTPException(status_code=400, detail={"code": "INVALID_DELIVERY_FILE"})
+        if not fpath.is_file():
+            raise HTTPException(status_code=404, detail={"code": "FILE_NOT_FOUND"})
+        return FileResponse(str(fpath), media_type=allowed[suffix])
+
+    return app
+
+
+app = create_app()

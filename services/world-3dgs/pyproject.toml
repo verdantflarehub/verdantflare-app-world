@@ -1,0 +1,12 @@
+[project]
+name = "world-3dgs"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn>=0.30",
+  "pydantic>=2.7",
+  "numpy>=1.26",
+  "pillow>=10.0",
+  "plyfile>=1.0",
+]

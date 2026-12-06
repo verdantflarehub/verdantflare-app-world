@@ -1,0 +1,11 @@
+[project]
+name = "world-dlss5"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn>=0.30",
+  "pydantic>=2.7",
+  "numpy>=1.26",
+  "opencv-python-headless>=4.10",
+]
