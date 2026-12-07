@@ -408,7 +408,7 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
     def _load_cpu_view(frame: CyclesFrame, fp: Path):
         im = Image.open(fp).convert("RGB")
         w, h = im.size
-        gt_cpu = torch.from_numpy(np.asarray(im, dtype=np.uint8))
+        gt_cpu = torch.from_numpy(np.array(im, dtype=np.uint8, copy=True))
         w2c_np = world_from_camera_to_opencv_w2c(frame.world_from_camera, manifest.camera_convention)
         K_np = np.asarray(frame.intrinsics, dtype=np.float32).reshape(3, 3)
         return gt_cpu, w2c_np, K_np, w, h
@@ -463,6 +463,7 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
         refine_every=150,
         verbose=False,
     )
+    strategy.check_sanity(params, optimizers)
     strategy_state = strategy.initialize_state(scene_scale=scene_scale)
 
     rng = np.random.default_rng(12345)
@@ -489,6 +490,7 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
             Ks=K,
             width=w,
             height=h,
+            packed=False,
         )
         strategy.step_pre_backward(params=params, optimizers=optimizers, state=strategy_state, step=step, info=info)
         pred = renders[0].clamp(0.0, 1.0)
@@ -498,7 +500,7 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
         loss.backward()
         for opt in optimizers.values():
             opt.step()
-        strategy.step_post_backward(params=params, optimizers=optimizers, state=strategy_state, step=step, info=info)
+        strategy.step_post_backward(params=params, optimizers=optimizers, state=strategy_state, step=step, info=info, packed=False)
 
     means = params["means"]
     scales = params["scales"].clamp(-10.0, 2.5)
