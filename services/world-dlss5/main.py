@@ -519,3 +519,7 @@ def create_app(
         return FileResponse(str(fpath), media_type="image/png")
 
     return app
+
+
+app = create_app()
+
