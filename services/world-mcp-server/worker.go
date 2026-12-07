@@ -676,9 +676,15 @@ func (w *Worker) ExecuteJob(ctx context.Context, job JobRecord) error {
 			case <-ctx.Done():
 				scaleDown()
 				_ = w.scheduler.Release(context.Background(), lease, nil, nil, 0)
-				_ = w.store.UpdateState(context.Background(), job.JobID, "failed", routeTag+"_wake_cancelled", lease.LeaseID, nil)
+				_ = w.store.UpdateState(context.Background(), job.JobID, "cancelled", routeTag+"_wake_cancelled", lease.LeaseID, nil)
 				return ctx.Err()
 			case <-time.After(3 * time.Second):
+				if cur, gErr := w.store.Get(context.Background(), job.OrganizationID, job.JobID); gErr == nil && cur.State == "cancelling" {
+					scaleDown()
+					_ = w.scheduler.Release(context.Background(), lease, nil, nil, 0)
+					_ = w.store.UpdateState(context.Background(), job.JobID, "cancelled", "cancelled_settled", lease.LeaseID, nil)
+					return nil
+				}
 			}
 		}
 		if !ready {
@@ -718,8 +724,18 @@ func (w *Worker) ExecuteJob(ctx context.Context, job JobRecord) error {
 		log.Printf("world-mcp worker job=%s stage=%s_failed err=%v", job.JobID, routeTag, err)
 		scaleDown()
 		_ = w.scheduler.Release(ctx, lease, nil, nil, 0)
+		if cur, gErr := w.store.Get(context.Background(), job.OrganizationID, job.JobID); gErr == nil && cur.State == "cancelling" {
+			_ = w.store.UpdateState(context.Background(), job.JobID, "cancelled", "cancelled_settled", lease.LeaseID, nil)
+			return nil
+		}
 		_ = w.store.UpdateState(ctx, job.JobID, "failed", routeTag+"_failed", lease.LeaseID, nil)
 		return err
+	}
+	if cur, gErr := w.store.Get(context.Background(), job.OrganizationID, job.JobID); gErr == nil && cur.State == "cancelling" {
+		scaleDown()
+		_ = w.scheduler.Release(context.Background(), lease, resp.ReclaimProof, resp.RuntimeIdentity, resp.GPUEpoch)
+		_ = w.store.UpdateState(context.Background(), job.JobID, "cancelled", "cancelled_settled", lease.LeaseID, nil)
+		return nil
 	}
 
 	// Download all declared deliverables BEFORE scaling down the ephemeral GPU pod
