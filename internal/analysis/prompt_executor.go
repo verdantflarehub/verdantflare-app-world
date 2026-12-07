@@ -93,6 +93,7 @@ func (e PromptExecutor) Advance(ctx context.Context, org, owner, task, key strin
 	case "failed", "rejected":
 		next.State = "failed"
 		next.ErrorCode = "native_" + call.State
+		next.Result = terminalCallReceipt(call)
 	}
 	r, err = e.save(ctx, r, next)
 	if err != nil || call.State != "completed" {
