@@ -46,17 +46,18 @@ type AnalysisBudget struct {
 	Reserved string `json:"reserved"`
 }
 type AnalysisTaskView struct {
-	TaskID        string                  `json:"task_id"`
-	Name          string                  `json:"name"`
-	State         string                  `json:"request_state"`
-	ErrorCode     string                  `json:"error_code,omitempty"`
-	Source        AnalysisSource          `json:"source"`
-	ModelID       string                  `json:"model_id"`
-	PromptTargets []analysis.PromptTarget `json:"prompt_targets"`
-	Budget        AnalysisBudget          `json:"budget"`
-	CreatedAt     time.Time               `json:"created_at"`
-	Progress      *analysis.Progress      `json:"progress,omitempty"`
-	Learning      *AnalysisLearningSave   `json:"learning,omitempty"`
+	FailureDiagnostics []analysis.FailureDiagnostic `json:"failure_diagnostics,omitempty"`
+	TaskID             string                       `json:"task_id"`
+	Name               string                       `json:"name"`
+	State              string                       `json:"request_state"`
+	ErrorCode          string                       `json:"error_code,omitempty"`
+	Source             AnalysisSource               `json:"source"`
+	ModelID            string                       `json:"model_id"`
+	PromptTargets      []analysis.PromptTarget      `json:"prompt_targets"`
+	Budget             AnalysisBudget               `json:"budget"`
+	CreatedAt          time.Time                    `json:"created_at"`
+	Progress           *analysis.Progress           `json:"progress,omitempty"`
+	Learning           *AnalysisLearningSave        `json:"learning,omitempty"`
 }
 type AnalysisAvailability struct {
 	Enabled       bool     `json:"enabled"`
@@ -259,6 +260,10 @@ func (s *Service) analysisTaskView(ctx context.Context, p Principal, id string, 
 		}
 		out.Progress = &progress
 		if full {
+			out.FailureDiagnostics, e = store.FailureDiagnostics(ctx, p.OrganizationID, p.SubjectID, id)
+			if e != nil {
+				return out, analysisAPIError(e)
+			}
 			saved, e := s.loadAnalysisLearningSave(ctx, p, id)
 			if e != nil && !errors.Is(e, ErrNotFound) {
 				return out, e

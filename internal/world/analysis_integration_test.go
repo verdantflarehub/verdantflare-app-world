@@ -145,9 +145,19 @@ func TestAnalysisPersistenceRestartIsolationAndConcurrentClaim(t *testing.T) {
 		t.Fatal("call rebind bypassed guard")
 	}
 	channel.call.State = "failed"
+	channel.call.ReasonCode = "output_schema_mismatch"
 	r, err = worker.Advance(ctx, p.OrganizationID, p.SubjectID, task.TaskID, f.Step.Key)
 	if err != nil || r.State != "failed" || channel.polls != 1 {
 		t.Fatal("terminal call not preserved", err)
+	}
+	diagnostics, err := store.FailureDiagnostics(ctx, p.OrganizationID, p.SubjectID, task.TaskID)
+	if err != nil || len(diagnostics) != 1 || diagnostics[0].NativeErrorCode != "output_schema_mismatch" || diagnostics[0].StepKey != f.Step.Key {
+		t.Fatal("failure diagnostic projection", diagnostics, err)
+	}
+	for _, identity := range [][2]string{{newID(), p.SubjectID}, {p.OrganizationID, newID()}} {
+		if _, err = store.FailureDiagnostics(ctx, identity[0], identity[1], task.TaskID); !errors.Is(err, analysis.ErrMissing) {
+			t.Fatal("leaked failure diagnostic", err)
+		}
 	}
 	if _, err = db.Exec(ctx, `UPDATE studio.world_analysis_steps SET revision=revision+1 WHERE task_id=$1`, task.TaskID); err == nil {
 		t.Fatal("terminal record mutable")

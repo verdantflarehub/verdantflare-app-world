@@ -148,3 +148,12 @@ func TestAnalysisAdmissionCapabilityProjection(t *testing.T) {
 		t.Fatal("anonymous admission")
 	}
 }
+
+func TestAnalyzeGetDiagnosticRejectsMissingIdentity(t *testing.T) {
+	svc := &Service{}
+	for _, p := range []Principal{{}, {OrganizationID: newID()}, {SubjectID: newID()}, {OrganizationID: newID(), SubjectID: newID()}} {
+		if _, err := svc.WorldAnalyze(t.Context(), p, AnalyzeRequest{Mode: "get", TaskID: newID()}); !errors.Is(err, ErrForbidden) {
+			t.Fatal("invalid principal admitted", err)
+		}
+	}
+}

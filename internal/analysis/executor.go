@@ -164,6 +164,11 @@ type StepStore interface {
 	CompareAndSwap(context.Context, StepRecord, StepRecord) (bool, error)
 }
 type Call struct {
+	ReasonCode string `json:"reason_code,omitempty"`
+	Settlement struct {
+		Amount *string `json:"amount"`
+		Source string  `json:"source"`
+	} `json:"settlement"`
 	SchemaVersion int `json:"schema_version"`
 	Binding
 	Media     string `json:"media"`
@@ -279,6 +284,7 @@ func (e Executor) Advance(ctx context.Context, org, owner, task, key string) (St
 	case "failed", "rejected":
 		next.State = "failed"
 		next.ErrorCode = "native_" + call.State
+		next.Result = terminalCallReceipt(call)
 	}
 	r, err = e.save(ctx, r, next)
 	if err != nil || call.State != "completed" {
