@@ -19,7 +19,12 @@ const root = document.querySelector<HTMLElement>('#app')!
 
 async function mount() {
   const { appSDK: sdk, dashboardHost: host } = connectHost('world')
-  const router = createRouter({ history: createMemoryHistory(), routes: [
+  const isWorldMCP = sdk.context.get().appId === 'world-mcp'
+  const router = createRouter({ history: createMemoryHistory(), routes: isWorldMCP ? [
+    { path: '/', component: ReconstructJobsPage },
+    { path: '/reconstruct-jobs', component: ReconstructJobsPage },
+    { path: '/:pathMatch(.*)*', redirect: '/' },
+  ] : [
     { path: '/', component: Browser },
     { path: '/scene/:assetId/versions/:assetVersionId/review', component: SetReviewPage },
     { path: '/item/:resultKey', component: Browser },
@@ -40,9 +45,8 @@ async function mount() {
   ] })
   const app = createApp({ render: () => h(RouterView) }).use(router)
   document.body.dataset.theme = sdk.theme.get()
-  const isWorldMCP = sdk.context.get().appId === 'world-mcp'
   const initialPath = canonicalRoute('world', sdk.navigation.get().path)
-  await router.replace(isWorldMCP && initialPath === '/' ? '/reconstruct-jobs' : initialPath)
+  await router.replace(isWorldMCP ? '/' : initialPath)
   await router.isReady()
   app.mount(root)
   let disposed = false, revision = sdk.navigation.get().revision
