@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import gc
 import hashlib
+import io
 import json
 import math
 import os
@@ -12,6 +13,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import uuid
@@ -99,6 +101,33 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def safe_extract_tar_bytes(raw_bytes: bytes, dest_dir: Path, *, max_members: int = 1024, max_total_bytes: int = 512 * 1024 * 1024) -> int:
+    """Safely extract a .tar/.tar.gz bundle strictly inside dest_dir (blocks symlinks, .., and tar bombs)."""
+    extracted = 0
+    total_bytes = 0
+    with tarfile.open(fileobj=io.BytesIO(raw_bytes), mode="r:*") as tf:
+        members = tf.getmembers()
+        if len(members) > max_members:
+            raise ValueError(f"TAR_TOO_MANY_MEMBERS: {len(members)} > {max_members}")
+        for m in members:
+            if m.isdir():
+                continue
+            if not m.isfile():
+                raise ValueError(f"DISALLOWED_TAR_MEMBER_TYPE: {m.name}")
+            if m.size < 0 or total_bytes + m.size > max_total_bytes:
+                raise ValueError("TAR_TOTAL_SIZE_EXCEEDED")
+            target = safe_resolve_under(dest_dir, m.name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            src = tf.extractfile(m)
+            if src is None:
+                continue
+            data = src.read()
+            total_bytes += len(data)
+            target.write_bytes(data)
+            extracted += 1
+    return extracted
 
 
 def safe_resolve_under(base_dir: Path, rel_or_path: str) -> Path:
@@ -769,12 +798,16 @@ def create_app(
         inputs_dir = out_dir / "inputs"
         inputs_dir.mkdir(parents=True, exist_ok=True)
         try:
-            # Stage uploaded input files safely inside inputs_dir
+            # Stage uploaded input files safely inside inputs_dir (auto-extracts .tar/.tar.gz capture bundles)
             if req.input_files_b64:
                 for rel_name, b64_data in sorted(req.input_files_b64.items()):
                     dst = safe_resolve_under(inputs_dir, rel_name)
                     dst.parent.mkdir(parents=True, exist_ok=True)
-                    dst.write_bytes(base64.b64decode(b64_data))
+                    raw_bytes = base64.b64decode(b64_data)
+                    if rel_name.lower().endswith((".tar", ".tar.gz", ".tgz")):
+                        safe_extract_tar_bytes(raw_bytes, dst.parent)
+                    else:
+                        dst.write_bytes(raw_bytes)
 
             # Validate every manifest path stays strictly inside inputs_dir (prevents /models weight leak or wdlss5 contamination)
             for frame in manifest.frames:
