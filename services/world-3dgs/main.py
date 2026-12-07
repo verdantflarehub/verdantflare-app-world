@@ -811,9 +811,13 @@ def create_app(
 
             # Validate every manifest path stays strictly inside inputs_dir (prevents /models weight leak or wdlss5 contamination)
             for frame in manifest.frames:
-                safe_resolve_under(inputs_dir, frame.path)
+                fp = safe_resolve_under(inputs_dir, frame.path)
+                if fp.is_file() and sha256_file(fp) != frame.sha256:
+                    raise ValueError(f"FRAME_SHA256_MISMATCH: {frame.camera_id}")
             if manifest.scene_glb_path:
-                safe_resolve_under(inputs_dir, manifest.scene_glb_path)
+                glb_p = safe_resolve_under(inputs_dir, manifest.scene_glb_path)
+                if glb_p.is_file() and sha256_file(glb_p) != manifest.scene_sha256:
+                    raise ValueError("SCENE_GLB_SHA256_MISMATCH")
             if manifest.blend_path:
                 safe_resolve_under(inputs_dir, manifest.blend_path)
 

@@ -328,8 +328,9 @@ type candidateFile struct {
 }
 
 type candidatePayload struct {
-	Schema string          `json:"schema_version"`
-	Files  []candidateFile `json:"files"`
+	Schema  string          `json:"schema_version"`
+	Purpose string          `json:"purpose"`
+	Files   []candidateFile `json:"files"`
 	Audit  struct {
 		SPZ       bool `json:"spz_decodable"`
 		Geometry  bool `json:"glb_geometry"`
@@ -429,8 +430,14 @@ func (s *Server) handleJobAction(ctx context.Context, auth Authority, action, jo
 				return nil, errInvalid
 			}
 		case "route_c":
-			if len(cand.Files) == 0 {
+			if len(cand.Files) == 0 || !strings.EqualFold(strings.TrimSpace(cand.Purpose), "display_only") {
 				return nil, errInvalid
+			}
+			for _, f := range cand.Files {
+				r := strings.ToLower(strings.TrimSpace(f.Role))
+				if r == "geometry" || r == "world_splat" || r == "splat" {
+					return nil, errInvalid
+				}
 			}
 		default:
 			if !cand.Audit.SPZ {

@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -936,10 +937,14 @@ func TestRouteBMultiFileAndScaleDownBeforeRelease(t *testing.T) {
 	}
 	done, _ := store.Get(context.Background(), orgID, jobRec.JobID)
 	var res struct {
-		Files []map[string]any `json:"files"`
-		Audit map[string]bool  `json:"audit"`
+		MeanHeldOutPSNR float64          `json:"mean_held_out_psnr"`
+		Files           []map[string]any `json:"files"`
+		Audit           map[string]bool  `json:"audit"`
 	}
 	_ = json.Unmarshal(done.ResultJSON, &res)
+	if res.MeanHeldOutPSNR < 26.0 {
+		t.Fatalf("expected persisted mean_held_out_psnr >= 26.0, got %v", res.MeanHeldOutPSNR)
+	}
 	if len(res.Files) != 2 {
 		t.Fatalf("expected 2 uploaded files (spz+glb), got %d", len(res.Files))
 	}
@@ -947,5 +952,77 @@ func TestRouteBMultiFileAndScaleDownBeforeRelease(t *testing.T) {
 		if !res.Audit[k] {
 			t.Fatalf("expected audit[%s]=true, got %+v", k, res.Audit)
 		}
+	}
+}
+
+func TestRouteCPublishGuard(t *testing.T) {
+	orgID := uuid.Must(uuid.NewV7()).String()
+	userID := uuid.Must(uuid.NewV7()).String()
+	projID := uuid.Must(uuid.NewV7()).String()
+	revID := uuid.Must(uuid.NewV7()).String()
+	storeID := uuid.Must(uuid.NewV7()).String()
+	artID := uuid.Must(uuid.NewV7()).String()
+	verID := uuid.Must(uuid.NewV7()).String()
+
+	projSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"role": "owner", "can_write": true, "head_revision_id": revID,
+			"manifest": map[string]any{"schema_version": 1, "kind": "project", "project_id": projID, "files": []map[string]any{}},
+		})
+	}))
+	defer projSrv.Close()
+	artSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer artSrv.Close()
+	projCli, _ := NewHTTPProjectClient(projSrv.URL, strings.Repeat("p", 32), "")
+	artCli, _ := NewHTTPArtifactClient(artSrv.URL, strings.Repeat("a", 32), "")
+
+	cases := []struct {
+		name    string
+		purpose string
+		role    string
+	}{
+		{name: "missing_display_only_purpose", purpose: "", role: "preview"},
+		{name: "geometry_role_rejected", purpose: "display_only", role: "geometry"},
+		{name: "splat_role_rejected", purpose: "display_only", role: "splat"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := NewMemoryJobStore()
+			srv, err := NewServer(ServerConfig{
+				Store: store, Projects: projCli, Artifacts: artCli, ServiceToken: strings.Repeat("t", 32),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, err := store.CreateOrGet(context.Background(), JobRecord{
+				OrganizationID: orgID, AuthorityUserID: userID, ProjectID: projID,
+				Route: "route_c", InputFileIDs: []string{uuid.Must(uuid.NewV7()).String()}, PriorRevisionID: revID,
+				IdempotencyKey: "rc-" + tc.name, InputDigest: strings.Repeat("c", 64),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, _ := json.Marshal(map[string]any{
+				"schema_version": "1.2",
+				"purpose":        tc.purpose,
+				"files": []map[string]any{{
+					"path": "world/reconstruct/x/preview.png",
+					"role": tc.role,
+					"content_ref": map[string]any{
+						"store_id": storeID, "artifact_id": artID, "version_id": verID,
+					},
+					"size":   128,
+					"sha256": strings.Repeat("a", 64),
+				}},
+			})
+			_ = store.UpdateState(context.Background(), rec.JobID, "succeeded", "completed", "", raw)
+			auth := Authority{OrganizationID: orgID, UserID: userID, RequestID: uuid.Must(uuid.NewV7()).String()}
+			_, pErr := srv.handleJobAction(context.Background(), auth, "publish", rec.JobID, revID, "pub-"+tc.name)
+			if !errors.Is(pErr, errInvalid) {
+				t.Fatalf("case %s: expected errInvalid, got %v", tc.name, pErr)
+			}
+		})
 	}
 }

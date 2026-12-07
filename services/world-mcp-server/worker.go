@@ -198,9 +198,10 @@ type WorldMirrorResponse struct {
 		SpzBytes          int64                    `json:"spz_bytes"`
 		SpzSHA256         string                   `json:"spz_sha256"`
 		ExportedGaussians int64                    `json:"exported_gaussians"`
-		OutputPreview     string                   `json:"output_preview"`
-		MeanHeldOutPSNR   float64                  `json:"mean_held_out_psnr"`
-		Files             []WorldMirrorDeliverable `json:"files"`
+		OutputPreview      string                   `json:"output_preview"`
+		MeanHeldOutPSNR    float64                  `json:"mean_held_out_psnr"`
+		MaxEmptyPixelRatio float64                  `json:"max_empty_pixel_ratio"`
+		Files              []WorldMirrorDeliverable `json:"files"`
 	} `json:"result"`
 }
 
@@ -830,22 +831,30 @@ func (w *Worker) ExecuteJob(ctx context.Context, job JobRecord) error {
 		})
 	}
 
+	minPSNR := 26.0
+	if rawFloor := strings.TrimSpace(os.Getenv("WORLD_3DGS_MIN_PSNR")); rawFloor != "" {
+		if parsed, pErr := strconv.ParseFloat(rawFloor, 64); pErr == nil && parsed > 0 {
+			minPSNR = parsed
+		}
+	}
 	auditMap := map[string]bool{
 		"spz_decodable":       spzDecodable,
 		"glb_geometry":        glbGeom,
 		"glb_materials":       glbMat,
 		"uv0":                 hasUV0,
 		"uv1":                 hasUV1,
-		"camera_registration": (job.Route == "route_b" && resp.Result.MeanHeldOutPSNR >= 26.0),
+		"camera_registration": (job.Route == "route_b" && resp.Result.MeanHeldOutPSNR >= minPSNR),
 	}
 	resultPayload := map[string]any{
-		"schema_version":     "1.2",
-		"route":              job.Route,
-		"purpose":            resp.Result.Purpose,
-		"engine_version":     resp.Result.EngineVersion,
-		"total_seconds":      resp.Result.ElapsedSec,
-		"peak_vram_mib":      resp.Result.PeakVRAMMiB,
-		"exported_gaussians": resp.Result.ExportedGaussians,
+		"schema_version":        "1.2",
+		"route":                 job.Route,
+		"purpose":               resp.Result.Purpose,
+		"engine_version":        resp.Result.EngineVersion,
+		"total_seconds":         resp.Result.ElapsedSec,
+		"peak_vram_mib":         resp.Result.PeakVRAMMiB,
+		"mean_held_out_psnr":    resp.Result.MeanHeldOutPSNR,
+		"max_empty_pixel_ratio": resp.Result.MaxEmptyPixelRatio,
+		"exported_gaussians":    resp.Result.ExportedGaussians,
 		"spz_bytes":          primaryReceipt.SizeBytes,
 		"spz_path":           primaryPath,
 		"spz_sha256":         primaryReceipt.SHA256,

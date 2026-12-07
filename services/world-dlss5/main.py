@@ -387,7 +387,7 @@ def create_app(
             "engine_route": "route_c",
             "engine_version": "DLSS5-honest_tench",
             "purpose": "display_only",
-            "sidecar_mode": True,
+            "sidecar_mode": os.environ.get("DLSS5_SIDECAR_ENABLED", "1") != "0",
             "daemon_host": host,
             "daemon_port": port,
             "daemon_reachable": reachable,

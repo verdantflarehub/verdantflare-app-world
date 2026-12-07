@@ -53,7 +53,7 @@ def _sample_manifest(held_out_count: int = 3, source: str = "cycles_native_path_
         })
     return {
         "route": "route_b",
-        "scene_sha256": "b" * 64,
+        "scene_sha256": hashlib.sha256(_make_valid_dual_uv_glb()).hexdigest(),
         "frozen_camera_table_sha256": "c" * 64,
         "units": "meters",
         "camera_convention": "opengl",
@@ -158,6 +158,78 @@ class TestWorld3DGSService(unittest.TestCase):
             tid = r1.json()["task_id"]
             self.assertEqual(client.get(f"/v1/tasks/{tid}/files/scene.glb", headers={"X-Project-Id": "proj-ad01"}).content, glb_bytes)
             self.assertEqual(client.get(f"/v1/tasks/{tid}/files/gaussians.ply", headers={"X-Project-Id": "proj-ad01"}).status_code, 400)
+
+    def test_low_psnr_quality_gate_rejected_422(self) -> None:
+        glb_bytes = _make_valid_dual_uv_glb()
+
+        def low_psnr_runner(_manifest, _inputs_dir: Path, _out_dir: Path):
+            return {
+                "engine_version": "gsplat-cycles-dualuv-5090",
+                "elapsed_sec": 3.0,
+                "peak_vram_mib": 1024.0,
+                "mean_held_out_psnr": 19.2,
+                "max_empty_pixel_ratio": 0.01,
+                "exported_gaussians": 16,
+                "spz_bytes": 512,
+                "files": [],
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            client = TestClient(w3dgs_main.create_app(workspace_root=td, runner=low_psnr_runner, min_psnr=26.0))
+            hdrs = {"X-Vf-Gpu-Lease-Id": "lease-low", "X-Vf-Gpu-Fencing-Token": "2"}
+            body = {
+                "project_id": "proj-low",
+                "idempotency_key": "k-low-psnr",
+                "route": "route_b",
+                "source_manifest": _sample_manifest(),
+                "input_files_b64": {"scene.glb": base64.b64encode(glb_bytes).decode("ascii")},
+            }
+            resp = client.post("/v1/reconstruct", json=body, headers=hdrs)
+            self.assertEqual(resp.status_code, 422, resp.text)
+            self.assertEqual(resp.json()["detail"]["code"], "QUALITY_GATE_FAILED")
+
+    def test_safe_extract_tar_and_frame_sha256_mismatch_422(self) -> None:
+        import io
+        import tarfile
+
+        # 1. Tar path traversal & symlink must be rejected
+        buf_trav = io.BytesIO()
+        with tarfile.open(fileobj=buf_trav, mode="w") as tf:
+            info = tarfile.TarInfo(name="../escape.png")
+            info.size = 4
+            tf.addfile(info, io.BytesIO(b"evil"))
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(ValueError):
+                w3dgs_main.safe_extract_tar_bytes(buf_trav.getvalue(), Path(td))
+
+        buf_sym = io.BytesIO()
+        with tarfile.open(fileobj=buf_sym, mode="w") as tf:
+            info = tarfile.TarInfo(name="link.png")
+            info.type = tarfile.SYMTYPE
+            info.linkname = "/etc/passwd"
+            tf.addfile(info)
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(ValueError):
+                w3dgs_main.safe_extract_tar_bytes(buf_sym.getvalue(), Path(td))
+
+        # 2. Frame SHA-256 mismatch must return 422 (not 500)
+        glb_bytes = _make_valid_dual_uv_glb()
+        with tempfile.TemporaryDirectory() as td:
+            client = TestClient(w3dgs_main.create_app(workspace_root=td, runner=lambda *_: {}))
+            hdrs = {"X-Vf-Gpu-Lease-Id": "lease-sha", "X-Vf-Gpu-Fencing-Token": "3"}
+            body = {
+                "project_id": "proj-sha",
+                "idempotency_key": "k-sha-bad",
+                "route": "route_b",
+                "source_manifest": _sample_manifest(),
+                "input_files_b64": {
+                    "scene.glb": base64.b64encode(glb_bytes).decode("ascii"),
+                    "cam_0.png": base64.b64encode(b"tampered-frame-bytes").decode("ascii"),
+                },
+            }
+            resp = client.post("/v1/reconstruct", json=body, headers=hdrs)
+            self.assertEqual(resp.status_code, 422, resp.text)
+            self.assertIn("FRAME_SHA256_MISMATCH", resp.json()["detail"]["message"])
 
 
 if __name__ == "__main__":
