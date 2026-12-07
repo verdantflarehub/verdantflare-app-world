@@ -420,47 +420,67 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
     scene_scale = float(max(np.linalg.norm(cam_centers - cam_centers.mean(axis=0), axis=1).max() * 1.1, 2.0))
 
     init_pts_count = int(os.environ.get("WORLD_3DGS_INIT_POINTS", "180000"))
+    dome_pts_count = int(os.environ.get("WORLD_3DGS_DOME_POINTS", "24000"))
     sampled_pts = sample_points_from_glb(glb_dst, num_points=init_pts_count)
+    rng_init = np.random.default_rng(42)
     if sampled_pts is not None and len(sampled_pts) >= 1024:
-        init_means = torch.from_numpy(sampled_pts).to(device)
-        # Estimate initial scale from scene surface extent / sqrt(N)
-        pt_span = float(np.linalg.norm(sampled_pts.max(axis=0) - sampled_pts.min(axis=0)))
-        init_scale_val = math.log(max(min(pt_span / math.sqrt(len(sampled_pts)) * 1.5, 0.35), 0.02))
+        pt_min, pt_max = sampled_pts.min(axis=0), sampled_pts.max(axis=0)
+        pt_center = 0.5 * (pt_min + pt_max)
+        pt_span = float(np.linalg.norm(pt_max - pt_min))
+        dome_r = max(pt_span * 0.85, scene_scale * 2.0)
+        u = rng_init.normal(size=(dome_pts_count, 3)).astype(np.float32)
+        u /= np.linalg.norm(u, axis=1, keepdims=True) + 1e-8
+        u[:, 1] = np.abs(u[:, 1])  # upper sky dome shell
+        dome_pts = pt_center.astype(np.float32) + u * dome_r
+        all_pts = np.concatenate([sampled_pts, dome_pts], axis=0)
+        n_surf, n_pts = len(sampled_pts), len(all_pts)
+        surf_scale = math.log(max(min(pt_span / math.sqrt(n_surf) * 1.3, 0.22), 0.02))
+        dome_scale = math.log(max(dome_r * 0.04, 1.5))
+        init_scales_np = np.empty((n_pts, 3), dtype=np.float32)
+        init_scales_np[:n_surf] = surf_scale
+        init_scales_np[n_surf:] = dome_scale
+        init_means = torch.from_numpy(all_pts).to(device)
+        init_scales = torch.from_numpy(init_scales_np).to(device)
     else:
         center = torch.from_numpy(cam_centers.mean(axis=0)).to(device)
         span = torch.from_numpy(np.maximum(cam_centers.max(axis=0) - cam_centers.min(axis=0), 2.0)).to(device)
         init_means = center + (torch.rand((init_pts_count, 3), device=device) - 0.5) * span * 2.0
-        init_scale_val = -2.2
+        n_pts = init_means.shape[0]
+        init_scales = torch.full((n_pts, 3), -2.2, device=device)
 
-    n_pts = init_means.shape[0]
+    # Spherical Harmonics degree=2 (1 DC + 8 AC bands) for view-dependent wet-road / car-paint reflections
+    sh_degree = 2
+    sh_c0 = 0.28209479177387814
     params = torch.nn.ParameterDict({
         "means": torch.nn.Parameter(init_means),
-        "scales": torch.nn.Parameter(torch.full((n_pts, 3), init_scale_val, device=device)),
+        "scales": torch.nn.Parameter(init_scales),
         "quats": torch.nn.Parameter(torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=device).repeat(n_pts, 1)),
-        "opacities": torch.nn.Parameter(torch.full((n_pts,), -1.2, device=device)),
-        "colors": torch.nn.Parameter(torch.zeros((n_pts, 3), device=device)),
+        "opacities": torch.nn.Parameter(torch.full((n_pts,), -0.4, device=device)),
+        "sh0": torch.nn.Parameter(torch.zeros((n_pts, 1, 3), device=device)),
+        "shN": torch.nn.Parameter(torch.zeros((n_pts, (sh_degree + 1) ** 2 - 1, 3), device=device)),
     })
 
     lr_means_init = 1.6e-4 * scene_scale
     lr_means_final = 1.6e-6 * scene_scale
     optimizers = {
         "means": torch.optim.Adam([params["means"]], lr=lr_means_init, eps=1e-15),
-        "scales": torch.optim.Adam([params["scales"]], lr=5e-3, eps=1e-15),
-        "quats": torch.optim.Adam([params["quats"]], lr=1e-3, eps=1e-15),
+        "scales": torch.optim.Adam([params["scales"]], lr=6e-3, eps=1e-15),
+        "quats": torch.optim.Adam([params["quats"]], lr=1.5e-3, eps=1e-15),
         "opacities": torch.optim.Adam([params["opacities"]], lr=5e-2, eps=1e-15),
-        "colors": torch.optim.Adam([params["colors"]], lr=5e-3, eps=1e-15),
+        "sh0": torch.optim.Adam([params["sh0"]], lr=8e-3, eps=1e-15),
+        "shN": torch.optim.Adam([params["shN"]], lr=8e-3 / 20.0, eps=1e-15),
     }
 
-    steps = max(manifest.train_steps, 6000)
+    steps = max(manifest.train_steps, 10000)
     strategy = DefaultStrategy(
         prune_opa=0.005,
         grow_grad2d=0.0002,
-        grow_scale3d=0.01,
-        prune_scale3d=0.1,
-        refine_start_iter=400,
+        grow_scale3d=0.015,
+        prune_scale3d=0.2,
+        refine_start_iter=500,
         refine_stop_iter=int(steps * 0.75),
-        reset_every=2500,
-        refine_every=150,
+        reset_every=100000,  # Preserve exact GLB surface opacities without mid-run reset collapse
+        refine_every=200,
         verbose=False,
     )
     strategy.check_sanity(params, optimizers)
@@ -471,21 +491,24 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
     for step in range(steps):
         if step % len(train_cpu) == 0:
             order = rng.permutation(len(train_cpu))
-        # Exponential LR decay on means
+        # Exponential LR decay on means + progressive SH degree activation
         frac = step / max(steps - 1, 1)
         lr_now = math.exp(math.log(lr_means_init) * (1.0 - frac) + math.log(lr_means_final) * frac)
         optimizers["means"].param_groups[0]["lr"] = lr_now
+        sh_deg_now = min(step // 1000, sh_degree)
 
         gt_u8, w2c_np, K_np, w, h = train_cpu[int(order[step % len(train_cpu)])]
         gt = gt_u8.to(device=device, dtype=torch.float32) / 255.0
         w2c = torch.from_numpy(w2c_np).to(device).unsqueeze(0)
         K = torch.from_numpy(K_np).to(device).unsqueeze(0)
+        sh_all = torch.cat([params["sh0"], params["shN"]], dim=1)
         renders, _alphas, info = rasterization(
             means=params["means"],
             quats=torch.nn.functional.normalize(params["quats"], dim=-1),
-            scales=torch.exp(params["scales"].clamp(-10.0, 2.5)),
+            scales=torch.exp(params["scales"].clamp(-9.0, 3.0)),
             opacities=torch.sigmoid(params["opacities"]),
-            colors=torch.sigmoid(params["colors"]),
+            colors=sh_all,
+            sh_degree=sh_deg_now,
             viewmats=w2c,
             Ks=K,
             width=w,
@@ -493,8 +516,8 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
             packed=False,
         )
         strategy.step_pre_backward(params=params, optimizers=optimizers, state=strategy_state, step=step, info=info)
-        pred = renders[0].clamp(0.0, 1.0)
-        loss = 0.8 * torch.nn.functional.l1_loss(pred, gt) + 0.2 * _ssim_loss_torch(pred, gt)
+        pred = renders[0]
+        loss = 0.85 * torch.nn.functional.l1_loss(pred, gt) + 0.15 * torch.nn.functional.mse_loss(pred, gt)
         for opt in optimizers.values():
             opt.zero_grad(set_to_none=True)
         loss.backward()
@@ -503,10 +526,11 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
         strategy.step_post_backward(params=params, optimizers=optimizers, state=strategy_state, step=step, info=info, packed=False)
 
     means = params["means"]
-    scales = params["scales"].clamp(-10.0, 2.5)
+    scales = params["scales"].clamp(-9.0, 3.0)
     quats = params["quats"]
     opacities = params["opacities"]
-    colors = params["colors"]
+    sh0 = params["sh0"]
+    shN = params["shN"]
 
     # Prune near-transparent floaters and cap exported gaussians for smooth 60 FPS WebGL2 playback
     with torch.no_grad():
@@ -517,7 +541,8 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
             scales = scales[keep]
             quats = quats[keep]
             opacities = opacities[keep]
-            colors = colors[keep]
+            sh0 = sh0[keep]
+            shN = shN[keep]
             opa_01 = opa_01[keep]
         max_export = int(os.environ.get("WORLD_3DGS_MAX_GAUSSIANS", "450000"))
         if means.shape[0] > max_export:
@@ -526,11 +551,13 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
             scales = scales[top_idx]
             quats = quats[top_idx]
             opacities = opacities[top_idx]
-            colors = colors[top_idx]
+            sh0 = sh0[top_idx]
+            shN = shN[top_idx]
 
     # 4. Held-out objective gate evaluation (streaming one view at a time)
     per_view_metrics: list[dict[str, Any]] = []
     with torch.no_grad():
+        sh_eval = torch.cat([sh0, shN], dim=1)
         for cid, gt_u8, w2c_np, K_np, w, h in held_cpu:
             gt = gt_u8.to(device=device, dtype=torch.float32) / 255.0
             w2c = torch.from_numpy(w2c_np).to(device).unsqueeze(0)
@@ -540,11 +567,13 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
                 quats=torch.nn.functional.normalize(quats, dim=-1),
                 scales=torch.exp(scales),
                 opacities=torch.sigmoid(opacities),
-                colors=torch.sigmoid(colors),
+                colors=sh_eval,
+                sh_degree=sh_degree,
                 viewmats=w2c,
                 Ks=K,
                 width=w,
                 height=h,
+                packed=False,
             )
             pred = renders[0].clamp(0.0, 1.0)
             mse = float(torch.mean((pred - gt) ** 2).item())
@@ -556,12 +585,13 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
     max_empty = max(m["empty_pixel_ratio"] for m in per_view_metrics)
     peak_vram_mib = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 2)
 
-    # 5. Encode complete Niantic SPZ v2 (16 + 19*N) and roundtrip verify
+    # 5. Encode complete Niantic SPZ v2 (16 + 19*N) using SH0 DC color and roundtrip verify
+    rgb_dc_01 = (sh0[:, 0, :] * sh_c0 + 0.5).clamp(0.0, 1.0)
     spz_path = out_dir / "scene.spz"
     spz_meta = encode_gaussians_to_spz_v2(
         xyz=means.detach().cpu().numpy(),
         opacities_01=torch.sigmoid(opacities).detach().cpu().numpy(),
-        rgb_01=torch.sigmoid(colors).detach().cpu().numpy(),
+        rgb_01=rgb_dc_01.detach().cpu().numpy(),
         log_scales=scales.detach().cpu().numpy(),
         quats_wxyz=torch.nn.functional.normalize(quats, dim=-1).detach().cpu().numpy(),
         spz_path=spz_path,
