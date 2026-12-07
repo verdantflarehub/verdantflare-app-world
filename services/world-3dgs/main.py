@@ -212,11 +212,149 @@ def query_gpu_vram_used_mib() -> int | None:
         return None
 
 
+def _node_local_matrix(node: dict[str, Any]) -> np.ndarray:
+    """Compute 4x4 float64 local transform matrix from a glTF 2.0 node."""
+    if "matrix" in node and len(node["matrix"]) == 16:
+        # glTF matrix is column-major
+        return np.asarray(node["matrix"], dtype=np.float64).reshape(4, 4).T
+    t = np.asarray(node.get("translation", [0.0, 0.0, 0.0]), dtype=np.float64)
+    s = np.asarray(node.get("scale", [1.0, 1.0, 1.0]), dtype=np.float64)
+    q = np.asarray(node.get("rotation", [0.0, 0.0, 0.0, 1.0]), dtype=np.float64)  # xyzw
+    x, y, z, w = q / max(float(np.linalg.norm(q)), 1e-12)
+    rot = np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+    ], dtype=np.float64)
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, :3] = rot * s[None, :]
+    mat[:3, 3] = t
+    return mat
+
+
+def _read_accessor_np(doc: dict[str, Any], bin_blob: bytes, acc_idx: int) -> np.ndarray:
+    acc = doc["accessors"][acc_idx]
+    bv = doc["bufferViews"][acc["bufferView"]]
+    offset = int(bv.get("byteOffset", 0)) + int(acc.get("byteOffset", 0))
+    count = int(acc["count"])
+    comp_map = {5120: np.int8, 5121: np.uint8, 5122: np.int16, 5123: np.uint16, 5125: np.uint32, 5126: np.float32}
+    ncomp_map = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}
+    dtype = np.dtype(comp_map[acc["componentType"]]).newbyteorder("<")
+    ncomp = ncomp_map[acc["type"]]
+    stride = int(bv.get("byteStride", 0))
+    elem_bytes = dtype.itemsize * ncomp
+    if stride and stride != elem_bytes:
+        arr = np.empty((count, ncomp), dtype=dtype)
+        for i in range(count):
+            pos = offset + i * stride
+            arr[i] = np.frombuffer(bin_blob, dtype=dtype, count=ncomp, offset=pos)
+        return arr if ncomp > 1 else arr.reshape(count)
+    arr = np.frombuffer(bin_blob, dtype=dtype, count=count * ncomp, offset=offset)
+    return arr.reshape(count, ncomp) if ncomp > 1 else arr
+
+
+def sample_points_from_glb(glb_path: Path, num_points: int = 200000, seed: int = 42) -> np.ndarray | None:
+    """Sample surface-area-weighted 3D points directly from a glTF 2.0 GLB mesh hierarchy (Y-up meters)."""
+    data = glb_path.read_bytes()
+    if len(data) < 28 or data[:4] != b"glTF":
+        return None
+    jlen = int.from_bytes(data[12:16], "little")
+    if data[16:20] != b"JSON" or 20 + jlen > len(data):
+        return None
+    doc = json.loads(data[20 : 20 + jlen].decode("utf-8"))
+    bin_offset = 20 + jlen
+    bin_blob = b""
+    if bin_offset + 8 <= len(data) and data[bin_offset + 4 : bin_offset + 8] == b"BIN\x00":
+        blen = int.from_bytes(data[bin_offset : bin_offset + 4], "little")
+        bin_blob = data[bin_offset + 8 : bin_offset + 8 + blen]
+    if not bin_blob:
+        return None
+
+    nodes = doc.get("nodes") or []
+    meshes = doc.get("meshes") or []
+    scenes = doc.get("scenes") or []
+    roots = scenes[doc.get("scene", 0)].get("nodes", []) if scenes else list(range(len(nodes)))
+
+    tris_v0: list[np.ndarray] = []
+    tris_v1: list[np.ndarray] = []
+    tris_v2: list[np.ndarray] = []
+
+    def _visit(node_idx: int, parent_mat: np.ndarray) -> None:
+        node = nodes[node_idx]
+        world_mat = parent_mat @ _node_local_matrix(node)
+        if "mesh" in node:
+            mesh = meshes[node["mesh"]]
+            for prim in mesh.get("primitives") or []:
+                if prim.get("mode", 4) != 4:
+                    continue
+                attrs = prim.get("attributes") or {}
+                if "POSITION" not in attrs:
+                    continue
+                pos = _read_accessor_np(doc, bin_blob, attrs["POSITION"]).astype(np.float64)
+                pos_h = np.concatenate([pos, np.ones((pos.shape[0], 1), dtype=np.float64)], axis=1)
+                pos_w = (pos_h @ world_mat.T)[:, :3]
+                if "indices" in prim:
+                    idx = _read_accessor_np(doc, bin_blob, prim["indices"]).astype(np.int64)
+                    n_tri = (idx.shape[0] // 3) * 3
+                    tri_idx = idx[:n_tri].reshape(-1, 3)
+                    tris_v0.append(pos_w[tri_idx[:, 0]])
+                    tris_v1.append(pos_w[tri_idx[:, 1]])
+                    tris_v2.append(pos_w[tri_idx[:, 2]])
+                else:
+                    n_tri = (pos_w.shape[0] // 3) * 3
+                    tri_pts = pos_w[:n_tri].reshape(-1, 3, 3)
+                    tris_v0.append(tri_pts[:, 0])
+                    tris_v1.append(tri_pts[:, 1])
+                    tris_v2.append(tri_pts[:, 2])
+        for ch in node.get("children") or []:
+            _visit(ch, world_mat)
+
+    eye4 = np.eye(4, dtype=np.float64)
+    for r_idx in roots:
+        if 0 <= r_idx < len(nodes):
+            _visit(r_idx, eye4)
+
+    if not tris_v0:
+        return None
+    v0 = np.concatenate(tris_v0, axis=0)
+    v1 = np.concatenate(tris_v1, axis=0)
+    v2 = np.concatenate(tris_v2, axis=0)
+    areas = 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
+    total_area = float(areas.sum())
+    if not math.isfinite(total_area) or total_area <= 1e-8:
+        return None
+    probs = areas / total_area
+    rng = np.random.default_rng(seed)
+    chosen = rng.choice(len(areas), size=num_points, replace=True, p=probs)
+    r1 = np.sqrt(rng.random(num_points))[:, None]
+    r2 = rng.random(num_points)[:, None]
+    pts = (1.0 - r1) * v0[chosen] + (r1 * (1.0 - r2)) * v1[chosen] + (r1 * r2) * v2[chosen]
+    return pts.astype(np.float32)
+
+
+def _ssim_loss_torch(pred_hwc, gt_hwc):
+    """Fast pure-PyTorch 11x11 box/avg SSIM loss on [H, W, 3] tensors in [0, 1]."""
+    import torch.nn.functional as F
+    x = pred_hwc.permute(2, 0, 1).unsqueeze(0)
+    y = gt_hwc.permute(2, 0, 1).unsqueeze(0)
+    mu_x = F.avg_pool2d(x, 7, 1, 3)
+    mu_y = F.avg_pool2d(y, 7, 1, 3)
+    sigma_x = F.avg_pool2d(x * x, 7, 1, 3) - mu_x * mu_x
+    sigma_y = F.avg_pool2d(y * y, 7, 1, 3) - mu_y * mu_y
+    sigma_xy = F.avg_pool2d(x * y, 7, 1, 3) - mu_x * mu_y
+    c1, c2 = 0.01 ** 2, 0.03 ** 2
+    ssim = ((2.0 * mu_x * mu_y + c1) * (2.0 * sigma_xy + c2)) / (
+        (mu_x * mu_x + mu_y * mu_y + c1) * (sigma_x + sigma_y + c2) + 1e-8
+    )
+    return 1.0 - ssim.clamp(0.0, 1.0).mean()
+
+
 def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: str, result_file_str: str) -> None:
     """Isolated GPU subprocess so CUDA context & 100% VRAM are reclaimed by OS on exit."""
     import torch
     from PIL import Image
     from gsplat.rendering import rasterization
+    from gsplat.strategy import DefaultStrategy
 
     if not torch.cuda.is_available():
         raise ConnectionError("CUDA GPU runtime unavailable; Route B refuses CPU fallback")
@@ -262,7 +400,7 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
 
     glb_audit = inspect_glb_dual_uv(glb_dst)
 
-    # 3. Stream frames from CPU to GPU per step (prevents 150-300 4K frames from exhausting 16 GiB VRAM)
+    # 3. Stream frames from CPU to GPU per step + GLB surface-prior initialization + gsplat DefaultStrategy
     device = torch.device("cuda")
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
@@ -279,43 +417,114 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
     held_cpu = [(f.camera_id, *_load_cpu_view(f, fp)) for f, fp in held_out_frames]
 
     cam_centers = np.stack([np.asarray(f.world_from_camera, dtype=np.float32).reshape(4, 4)[:3, 3] for f, _ in train_frames])
-    center = torch.from_numpy(cam_centers.mean(axis=0)).to(device)
-    span = torch.from_numpy(np.maximum(cam_centers.max(axis=0) - cam_centers.min(axis=0), 2.0)).to(device)
-    num_pts = int(os.environ.get("WORLD_3DGS_INIT_POINTS", "65536"))
-    means = torch.nn.Parameter(center + (torch.rand((num_pts, 3), device=device) - 0.5) * span * 2.0)
-    scales = torch.nn.Parameter(torch.full((num_pts, 3), -3.0, device=device))
-    quats = torch.nn.Parameter(torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=device).repeat(num_pts, 1))
-    opacities = torch.nn.Parameter(torch.full((num_pts,), -1.0, device=device))
-    colors = torch.nn.Parameter(torch.zeros((num_pts, 3), device=device))
+    scene_scale = float(max(np.linalg.norm(cam_centers - cam_centers.mean(axis=0), axis=1).max() * 1.1, 2.0))
 
-    opt = torch.optim.Adam([
-        {"params": [means], "lr": 1.6e-3},
-        {"params": [scales], "lr": 5e-3},
-        {"params": [quats], "lr": 1e-3},
-        {"params": [opacities], "lr": 5e-2},
-        {"params": [colors], "lr": 2.5e-3},
-    ])
+    init_pts_count = int(os.environ.get("WORLD_3DGS_INIT_POINTS", "180000"))
+    sampled_pts = sample_points_from_glb(glb_dst, num_points=init_pts_count)
+    if sampled_pts is not None and len(sampled_pts) >= 1024:
+        init_means = torch.from_numpy(sampled_pts).to(device)
+        # Estimate initial scale from scene surface extent / sqrt(N)
+        pt_span = float(np.linalg.norm(sampled_pts.max(axis=0) - sampled_pts.min(axis=0)))
+        init_scale_val = math.log(max(min(pt_span / math.sqrt(len(sampled_pts)) * 1.5, 0.35), 0.02))
+    else:
+        center = torch.from_numpy(cam_centers.mean(axis=0)).to(device)
+        span = torch.from_numpy(np.maximum(cam_centers.max(axis=0) - cam_centers.min(axis=0), 2.0)).to(device)
+        init_means = center + (torch.rand((init_pts_count, 3), device=device) - 0.5) * span * 2.0
+        init_scale_val = -2.2
 
-    for step in range(manifest.train_steps):
-        gt_u8, w2c_np, K_np, w, h = train_cpu[step % len(train_cpu)]
+    n_pts = init_means.shape[0]
+    params = torch.nn.ParameterDict({
+        "means": torch.nn.Parameter(init_means),
+        "scales": torch.nn.Parameter(torch.full((n_pts, 3), init_scale_val, device=device)),
+        "quats": torch.nn.Parameter(torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=device).repeat(n_pts, 1)),
+        "opacities": torch.nn.Parameter(torch.full((n_pts,), -1.2, device=device)),
+        "colors": torch.nn.Parameter(torch.zeros((n_pts, 3), device=device)),
+    })
+
+    lr_means_init = 1.6e-4 * scene_scale
+    lr_means_final = 1.6e-6 * scene_scale
+    optimizers = {
+        "means": torch.optim.Adam([params["means"]], lr=lr_means_init, eps=1e-15),
+        "scales": torch.optim.Adam([params["scales"]], lr=5e-3, eps=1e-15),
+        "quats": torch.optim.Adam([params["quats"]], lr=1e-3, eps=1e-15),
+        "opacities": torch.optim.Adam([params["opacities"]], lr=5e-2, eps=1e-15),
+        "colors": torch.optim.Adam([params["colors"]], lr=5e-3, eps=1e-15),
+    }
+
+    steps = max(manifest.train_steps, 6000)
+    strategy = DefaultStrategy(
+        prune_opa=0.005,
+        grow_grad2d=0.0002,
+        grow_scale3d=0.01,
+        prune_scale3d=0.1,
+        refine_start_iter=400,
+        refine_stop_iter=int(steps * 0.75),
+        reset_every=2500,
+        refine_every=150,
+        verbose=False,
+    )
+    strategy_state = strategy.initialize_state(scene_scale=scene_scale)
+
+    rng = np.random.default_rng(12345)
+    order: np.ndarray = rng.permutation(len(train_cpu))
+    for step in range(steps):
+        if step % len(train_cpu) == 0:
+            order = rng.permutation(len(train_cpu))
+        # Exponential LR decay on means
+        frac = step / max(steps - 1, 1)
+        lr_now = math.exp(math.log(lr_means_init) * (1.0 - frac) + math.log(lr_means_final) * frac)
+        optimizers["means"].param_groups[0]["lr"] = lr_now
+
+        gt_u8, w2c_np, K_np, w, h = train_cpu[int(order[step % len(train_cpu)])]
         gt = gt_u8.to(device=device, dtype=torch.float32) / 255.0
         w2c = torch.from_numpy(w2c_np).to(device).unsqueeze(0)
         K = torch.from_numpy(K_np).to(device).unsqueeze(0)
-        renders, _alphas, _meta = rasterization(
-            means=means,
-            quats=torch.nn.functional.normalize(quats, dim=-1),
-            scales=torch.exp(scales),
-            opacities=torch.sigmoid(opacities),
-            colors=torch.sigmoid(colors),
+        renders, _alphas, info = rasterization(
+            means=params["means"],
+            quats=torch.nn.functional.normalize(params["quats"], dim=-1),
+            scales=torch.exp(params["scales"].clamp(-10.0, 2.5)),
+            opacities=torch.sigmoid(params["opacities"]),
+            colors=torch.sigmoid(params["colors"]),
             viewmats=w2c,
             Ks=K,
             width=w,
             height=h,
         )
-        loss = torch.nn.functional.l1_loss(renders[0], gt)
-        opt.zero_grad()
+        strategy.step_pre_backward(params=params, optimizers=optimizers, state=strategy_state, step=step, info=info)
+        pred = renders[0].clamp(0.0, 1.0)
+        loss = 0.8 * torch.nn.functional.l1_loss(pred, gt) + 0.2 * _ssim_loss_torch(pred, gt)
+        for opt in optimizers.values():
+            opt.zero_grad(set_to_none=True)
         loss.backward()
-        opt.step()
+        for opt in optimizers.values():
+            opt.step()
+        strategy.step_post_backward(params=params, optimizers=optimizers, state=strategy_state, step=step, info=info)
+
+    means = params["means"]
+    scales = params["scales"].clamp(-10.0, 2.5)
+    quats = params["quats"]
+    opacities = params["opacities"]
+    colors = params["colors"]
+
+    # Prune near-transparent floaters and cap exported gaussians for smooth 60 FPS WebGL2 playback
+    with torch.no_grad():
+        opa_01 = torch.sigmoid(opacities)
+        keep = opa_01 >= 0.01
+        if int(keep.sum().item()) >= 1024:
+            means = means[keep]
+            scales = scales[keep]
+            quats = quats[keep]
+            opacities = opacities[keep]
+            colors = colors[keep]
+            opa_01 = opa_01[keep]
+        max_export = int(os.environ.get("WORLD_3DGS_MAX_GAUSSIANS", "450000"))
+        if means.shape[0] > max_export:
+            top_idx = torch.topk(opa_01, k=max_export, largest=True).indices
+            means = means[top_idx]
+            scales = scales[top_idx]
+            quats = quats[top_idx]
+            opacities = opacities[top_idx]
+            colors = colors[top_idx]
 
     # 4. Held-out objective gate evaluation (streaming one view at a time)
     per_view_metrics: list[dict[str, Any]] = []
