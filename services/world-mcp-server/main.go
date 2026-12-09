@@ -259,17 +259,35 @@ func runServe(ctx context.Context) error {
 	}
 
 	ns := strings.TrimSpace(os.Getenv("WORLD_MIRROR_NAMESPACE"))
+	opMirrorURL := strings.TrimSpace(os.Getenv("WORLDMIRROR_OPERATOR_MCP_URL"))
+	op3dgsURL := strings.TrimSpace(os.Getenv("WORLD3DGS_OPERATOR_MCP_URL"))
+	opDlss5URL := strings.TrimSpace(os.Getenv("WORLDDLSS5_OPERATOR_MCP_URL"))
+
+	var mirrorScaler, cyclesScaler, dlssScaler WorldMirrorScaler
+	if opMirrorURL == "" {
+		mirrorScaler = NewK8sDeploymentScaler(ns, "world-mirror")
+	}
+	if op3dgsURL == "" {
+		cyclesScaler = NewK8sDeploymentScaler(ns, "world-3dgs")
+	}
+	if opDlss5URL == "" {
+		dlssScaler = NewK8sDeploymentScaler(ns, "world-dlss5")
+	}
+	if opMirrorURL != "" && op3dgsURL != "" && opDlss5URL != "" {
+		sched = nil
+	}
+
 	worker := &Worker{
 		store:        store,
 		projects:     projects,
 		artifacts:    artifacts,
 		scheduler:    sched,
 		mirror:       mirror,
-		scaler:       NewK8sDeploymentScaler(ns, "world-mirror"),
+		scaler:       mirrorScaler,
 		cycles:       cyclesClient,
-		cyclesScaler: NewK8sDeploymentScaler(ns, "world-3dgs"),
+		cyclesScaler: cyclesScaler,
 		dlss:         dlssClient,
-		dlssScaler:   NewK8sDeploymentScaler(ns, "world-dlss5"),
+		dlssScaler:   dlssScaler,
 	}
 	srv, err := NewServer(ServerConfig{
 		Store:             store,
@@ -280,6 +298,11 @@ func runServe(ctx context.Context) error {
 		ServiceToken:      serviceToken,
 		FreezeSubmissions: strings.EqualFold(strings.TrimSpace(os.Getenv("WORLD_MCP_FREEZE_SUBMISSIONS")), "true") || os.Getenv("WORLD_MCP_FREEZE_SUBMISSIONS") == "1",
 		AutoDispatch:      mirror != nil || cyclesClient != nil || dlssClient != nil,
+		OperatorMCPURLs: map[string]string{
+			"route_a": opMirrorURL,
+			"route_b": op3dgsURL,
+			"route_c": opDlss5URL,
+		},
 	})
 	if err != nil {
 		return err

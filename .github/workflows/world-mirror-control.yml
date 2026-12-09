@@ -1,0 +1,63 @@
+name: World Mirror Control
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [release]
+    paths:
+      - internal/operatorcontrol/**
+      - services/world-mirror-control/**
+      - .github/workflows/world-mirror-control.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: world-mirror-control-release
+  cancel-in-progress: false
+
+env:
+  REGISTRY_ENDPOINT: ${{ secrets.REGISTRY_ENDPOINT_ALIYUN }}
+  IMAGE_NAME: wod/verdantflare-app
+  IMAGE_VERSION: world-mirror-control-v0.2.0
+
+jobs:
+  image:
+    name: Build and publish world-mirror-control
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Configure release destination
+        id: image
+        shell: bash
+        run: |
+          set -euo pipefail
+          endpoint="${REGISTRY_ENDPOINT%/}"
+          [[ "$endpoint" =~ ^[a-zA-Z0-9.-]+(:[0-9]+)?$ ]] || exit 1
+          echo "endpoint=$endpoint" >> "$GITHUB_OUTPUT"
+          echo "tag=$endpoint/$IMAGE_NAME:$IMAGE_VERSION" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ steps.image.outputs.endpoint }}
+          username: ${{ secrets.REGISTRY_USER_ALIYUN }}
+          password: ${{ secrets.REGISTRY_PASSWORD_ALIYUN }}
+      - name: Refuse an existing release tag
+        env:
+          IMAGE: ${{ steps.image.outputs.tag }}
+        run: bash scripts/check-image-absent.sh
+      - name: Build and publish versioned image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: services/world-mirror-control/Dockerfile
+          push: true
+          platforms: linux/amd64
+          tags: ${{ steps.image.outputs.tag }}
+          cache-from: type=gha,scope=world-mirror-control
+          cache-to: type=gha,mode=max,scope=world-mirror-control
+          provenance: false
+          sbom: false

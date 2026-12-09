@@ -11,6 +11,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"os"
 	"path"
 	"strings"
 	"sync/atomic"
@@ -36,6 +37,7 @@ type Server struct {
 	serviceToken      string
 	freezeSubmissions atomic.Bool
 	autoDispatch      bool
+	operatorMCPURLs   map[string]string
 }
 
 type ServerConfig struct {
@@ -47,7 +49,17 @@ type ServerConfig struct {
 	ServiceToken      string
 	FreezeSubmissions bool
 	AutoDispatch      bool
+	OperatorMCPURLs   map[string]string
 }
+
+type operatorForwardError struct {
+	Status        int
+	Code          string
+	Message       string
+	CanonicalTool string
+}
+
+func (e *operatorForwardError) Error() string { return e.Code }
 
 func NewServer(cfg ServerConfig) (*Server, error) {
 	if len(cfg.ServiceToken) < 32 || strings.ContainsAny(cfg.ServiceToken, " \r\n\t") {
@@ -65,6 +77,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		serviceTokenHash: sha256.Sum256([]byte("Bearer " + cfg.ServiceToken)),
 		serviceToken:     cfg.ServiceToken,
 		autoDispatch:     cfg.AutoDispatch,
+		operatorMCPURLs:  cfg.OperatorMCPURLs,
 	}
 	s.freezeSubmissions.Store(cfg.FreezeSubmissions)
 	return s, nil
@@ -125,6 +138,21 @@ func writeError(w http.ResponseWriter, auth Authority, status int, code, msg str
 }
 
 func mapServiceErr(w http.ResponseWriter, auth Authority, err error) {
+	var opErr *operatorForwardError
+	if errors.As(err, &opErr) {
+		if auth.RequestID != "" {
+			w.Header().Set("X-Request-Id", auth.RequestID)
+		}
+		writeJSON(w, opErr.Status, map[string]any{
+			"error": map[string]any{
+				"code":    opErr.Code,
+				"message": opErr.Message,
+			},
+			"deprecated_alias": true,
+			"canonical_tool":   opErr.CanonicalTool,
+		})
+		return
+	}
 	switch {
 	case errors.Is(err, errForbidden):
 		writeError(w, auth, http.StatusForbidden, "FORBIDDEN", "Access denied")
@@ -189,6 +217,9 @@ func (s *Server) handleReconstruct(ctx context.Context, auth Authority, req reco
 			return nil, errNotFound
 		}
 	}
+	if opURL, canonicalTool, opAppID := s.resolveOperatorRoute(req.Route); opURL != "" {
+		return s.forwardReconstructToOperator(ctx, auth, opURL, canonicalTool, opAppID, req)
+	}
 	raw, _ := json.Marshal(req)
 	sum := sha256.Sum256(raw)
 	rec, err := s.store.CreateOrGet(ctx, JobRecord{
@@ -222,6 +253,110 @@ func (s *Server) handleReconstruct(ctx context.Context, auth Authority, req reco
 		"attempt":    rec.Attempt,
 		"updated_at": rec.UpdatedAt,
 	}, nil
+}
+
+func (s *Server) resolveOperatorRoute(route string) (mcpURL, canonicalTool, appID string) {
+	var envKey string
+	switch route {
+	case "route_a":
+		canonicalTool, appID, envKey = "worldmirror.reconstruct", "world-mirror", "WORLDMIRROR_OPERATOR_MCP_URL"
+	case "route_b":
+		canonicalTool, appID, envKey = "world3dgs.reconstruct", "world-3dgs", "WORLD3DGS_OPERATOR_MCP_URL"
+	case "route_c":
+		canonicalTool, appID, envKey = "worlddlss5.enhance", "world-dlss5", "WORLDDLSS5_OPERATOR_MCP_URL"
+	default:
+		return "", "", ""
+	}
+	if s.operatorMCPURLs != nil {
+		if u := strings.TrimSpace(s.operatorMCPURLs[route]); u != "" {
+			return u, canonicalTool, appID
+		}
+	}
+	if u := strings.TrimSpace(os.Getenv(envKey)); u != "" {
+		return u, canonicalTool, appID
+	}
+	return "", "", ""
+}
+
+func (s *Server) forwardReconstructToOperator(ctx context.Context, auth Authority, opURL, canonicalTool, opAppID string, req reconstructInput) (any, error) {
+	rpcBody, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      auth.RequestID,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": canonicalTool,
+			"arguments": map[string]any{
+				"project_id":        req.ProjectID,
+				"prior_revision_id": req.PriorRevisionID,
+				"route":             req.Route,
+				"input_file_ids":    req.InputFileIDs,
+				"idempotency_key":   req.IdempotencyKey,
+			},
+		},
+	})
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, opURL, bytes.NewReader(rpcBody))
+	if err != nil {
+		return nil, errDependency
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("X-User-Id", auth.UserID)
+	httpReq.Header.Set("X-Organization-Id", auth.OrganizationID)
+	httpReq.Header.Set("X-Project-Id", req.ProjectID)
+	httpReq.Header.Set("X-Request-Id", auth.RequestID)
+
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return nil, errDependency
+	}
+	defer resp.Body.Close()
+	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+
+	var rpcResp struct {
+		Result map[string]any `json:"result"`
+		Error  *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(respBytes, &rpcResp)
+	if resp.StatusCode >= 400 || rpcResp.Error != nil {
+		msg := "operator error"
+		if rpcResp.Error != nil && rpcResp.Error.Message != "" {
+			msg = rpcResp.Error.Message
+		}
+		code := "DEPENDENCY_UNAVAILABLE"
+		status := resp.StatusCode
+		if status < 400 {
+			status = http.StatusConflict
+		}
+		if strings.Contains(msg, "APP_STOPPED") {
+			code = "APP_STOPPED"
+			status = http.StatusConflict
+		} else if strings.Contains(msg, "IDEMPOTENCY_CONFLICT") {
+			code = "CONFLICT"
+			status = http.StatusConflict
+		}
+		return nil, &operatorForwardError{
+			Status:        status,
+			Code:          code,
+			Message:       msg,
+			CanonicalTool: canonicalTool,
+		}
+	}
+	out := make(map[string]any, len(rpcResp.Result)+4)
+	for k, v := range rpcResp.Result {
+		out[k] = v
+	}
+	if _, ok := out["job_id"]; !ok {
+		if tid, hasTID := out["task_id"]; hasTID {
+			out["job_id"] = tid
+		}
+	}
+	out["deprecated_alias"] = true
+	out["canonical_tool"] = canonicalTool
+	out["operator_app_id"] = opAppID
+	return out, nil
 }
 
 type jobListInput struct {

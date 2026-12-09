@@ -1,7 +1,14 @@
 name: World App
 on:
+  workflow_dispatch:
   push:
     branches: [release]
+    paths:
+      - VERSION
+      - Dockerfile
+      - cmd/world/**
+      - internal/world/**
+      - migrations/**
 permissions:
   contents: read
 concurrency:
