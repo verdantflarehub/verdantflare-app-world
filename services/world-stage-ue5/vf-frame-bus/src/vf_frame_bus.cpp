@@ -1,0 +1,140 @@
+// Native Linux C++ Frame Bus bridge library (libvf_frame_bus.so).
+// Implements lock-free/acquire-release 3-slot ring coordination, CPU fallback coaxial split_x
+// composition (paired with cuda_split_x.cu on GPU), and strict late-write rejection by
+// (session_generation, slot_generation, worker_generation, frame_id, param_revision).
+
+#include "../include/frame_bus_protocol.h"
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <time.h>
+
+namespace
+{
+    uint64_t monotonic_ns()
+    {
+        struct timespec ts {};
+        clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+        return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+    }
+}
+
+extern "C" {
+
+int vf_bus_init_ring(void* shm_base, size_t total_bytes, uint64_t session_generation)
+{
+    if (shm_base == nullptr || total_bytes < VF_FRAME_BUS_TOTAL_BYTES)
+    {
+        return -1;
+    }
+    if ((reinterpret_cast<uintptr_t>(shm_base) % VF_FRAME_BUS_PAGE_ALIGN) != 0u)
+    {
+        return -2;
+    }
+    uint8_t* base = static_cast<uint8_t*>(shm_base);
+    for (uint32_t i = 0; i < VF_FRAME_BUS_RING_SLOTS; ++i)
+    {
+        auto* hdr = reinterpret_cast<VFFrameBusSlotHeader*>(base + static_cast<size_t>(i) * VF_FRAME_BUS_SLOT_BYTES);
+        std::memset(hdr, 0, sizeof(VFFrameBusSlotHeader));
+        hdr->magic = VF_FRAME_BUS_MAGIC;
+        hdr->proto_version = VF_FRAME_BUS_PROTO_VERSION;
+        hdr->session_generation = session_generation;
+        hdr->width = VF_FRAME_BUS_WIDTH;
+        hdr->height = VF_FRAME_BUS_HEIGHT;
+        hdr->depth_inverted = 1u;
+        hdr->color_offset = VF_FRAME_BUS_HEADER_STRIDE;
+        hdr->color_stride = VF_FRAME_BUS_WIDTH * 4u;
+        hdr->depth_offset = VF_FRAME_BUS_HEADER_STRIDE + VF_FRAME_BUS_PLANE_BYTES;
+        hdr->depth_stride = VF_FRAME_BUS_WIDTH * 4u;
+        hdr->mv_offset = VF_FRAME_BUS_HEADER_STRIDE + 2u * VF_FRAME_BUS_PLANE_BYTES;
+        hdr->mv_stride = VF_FRAME_BUS_WIDTH * 4u;
+        hdr->out_offset = VF_FRAME_BUS_HEADER_STRIDE + 3u * VF_FRAME_BUS_PLANE_BYTES;
+        hdr->out_stride = VF_FRAME_BUS_WIDTH * 4u;
+        __atomic_store_n(&hdr->slot_state, VF_SLOT_FREE, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+
+int vf_bus_validate_late_output(
+    const VFFrameBusSlotHeader* hdr,
+    uint64_t expected_session_gen,
+    uint64_t expected_slot_gen,
+    uint64_t expected_worker_gen,
+    uint64_t expected_frame_id,
+    uint64_t expected_param_rev
+)
+{
+    if (hdr == nullptr || hdr->magic != VF_FRAME_BUS_MAGIC || hdr->proto_version != VF_FRAME_BUS_PROTO_VERSION)
+    {
+        return 0;
+    }
+    const uint32_t state = __atomic_load_n(&hdr->slot_state, __ATOMIC_ACQUIRE);
+    if (state != VF_SLOT_OUTPUT_READY || hdr->ngx_eval_status != 0u)
+    {
+        return 0;
+    }
+    if (hdr->session_generation != expected_session_gen ||
+        hdr->slot_generation != expected_slot_gen ||
+        hdr->worker_generation != expected_worker_gen ||
+        hdr->frame_id != expected_frame_id ||
+        hdr->param_revision != expected_param_rev)
+    {
+        return 0;
+    }
+    return 1;
+}
+
+void vf_bus_compose_split_x_cpu(
+    const uint8_t* raw_rgba,
+    const uint8_t* enhanced_rgba,
+    uint8_t* out_rgba,
+    uint32_t width,
+    uint32_t height,
+    float split_x,
+    uint32_t mode
+)
+{
+    const size_t row_bytes = static_cast<size_t>(width) * 4u;
+    if (mode == VF_ENHANCER_OFF || enhanced_rgba == nullptr)
+    {
+        std::memcpy(out_rgba, raw_rgba, row_bytes * height);
+        return;
+    }
+    if (mode == VF_ENHANCER_ON)
+    {
+        std::memcpy(out_rgba, enhanced_rgba, row_bytes * height);
+        return;
+    }
+
+    const float clamped = std::max(0.0f, std::min(1.0f, split_x));
+    const int32_t split_col = static_cast<int32_t>(clamped * static_cast<float>(width));
+    for (uint32_t y = 0; y < height; ++y)
+    {
+        const uint32_t* raw_row = reinterpret_cast<const uint32_t*>(raw_rgba + y * row_bytes);
+        const uint32_t* enh_row = reinterpret_cast<const uint32_t*>(enhanced_rgba + y * row_bytes);
+        uint32_t* out_row = reinterpret_cast<uint32_t*>(out_rgba + y * row_bytes);
+        for (uint32_t x = 0; x < width; ++x)
+        {
+            const int32_t dx = static_cast<int32_t>(x) - split_col;
+            if (dx >= -1 && dx <= 1)
+            {
+                out_row[x] = (dx == 0) ? 0xFFFFFFFFu : 0xFF51C4F5u;
+            }
+            else if (dx < -1)
+            {
+                out_row[x] = raw_row[x];
+            }
+            else
+            {
+                out_row[x] = enh_row[x];
+            }
+        }
+    }
+}
+
+uint64_t vf_bus_now_ns()
+{
+    return monotonic_ns();
+}
+
+}  // extern "C"

@@ -1,0 +1,52 @@
+// Full-screen Velocity Combine Compute Shader for DLSS 5 (nvngx_dlssnr.dll 310.9.16.0).
+// Decodes dynamic movable actor velocity from GBufferVelocity where written (> 0), and
+// reconstructs exact camera-motion pixel displacement for static Nanite geometry via
+// Reversed-Z SceneDepthZ +ClipToPrevClipMatrix, negated to match NGX polarity:
+//   mv_ngx_px = -(cur_px - prev_px) = prev_px - cur_px.
+
+#include "/Engine/Private/Common.ush"
+
+Texture2D<float>  SceneDepthTexture;
+Texture2D<float4> GBufferVelocityTexture;
+RWTexture2D<float2> OutNGXMotionVectorsPx;
+
+float4x4 ClipToPrevClipMatrix;
+float2   ViewSizeAndInvSize_xy;
+float2   ViewSizeAndInvSize_zw;
+
+[numthreads(8, 8, 1)]
+void VelocityCombineMainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 PixelPos = DispatchThreadId.xy;
+    if (PixelPos.x >= (uint)ViewSizeAndInvSize_xy.x || PixelPos.y >= (uint)ViewSizeAndInvSize_xy.y)
+    {
+        return;
+    }
+
+    float2 UV = (float2(PixelPos) + 0.5f) * ViewSizeAndInvSize_zw;
+    float4 EncodedVel = GBufferVelocityTexture.Load(int3(PixelPos, 0));
+
+    float2 CurScreenNDC = float2(UV.x * 2.0f - 1.0f, 1.0f - UV.y * 2.0f);
+    float2 PrevScreenNDC;
+
+    if (EncodedVel.x > 0.0f)
+    {
+        // Dynamic rigid-body / skeletal actor velocity encoded in UE GBuffer
+        float2 VelNDC = DecodeVelocityFromTexture(EncodedVel).xy;
+        PrevScreenNDC = CurScreenNDC - VelNDC;
+    }
+    else
+    {
+        // Static Nanite world geometry: reproject Reversed-Z depth using ClipToPrevClip
+        float DeviceZ = SceneDepthTexture.Load(int3(PixelPos, 0));
+        float4 CurClip = float4(CurScreenNDC, DeviceZ, 1.0f);
+        float4 PrevClip = mul(CurClip, ClipToPrevClipMatrix);
+        PrevScreenNDC = (abs(PrevClip.w) > 1e-7f) ? (PrevClip.xy / PrevClip.w) : CurScreenNDC;
+    }
+
+    float2 CurPx  = float2((CurScreenNDC.x * 0.5f + 0.5f), (0.5f - CurScreenNDC.y * 0.5f)) * ViewSizeAndInvSize_xy;
+    float2 PrevPx = float2((PrevScreenNDC.x * 0.5f + 0.5f), (0.5f - PrevScreenNDC.y * 0.5f)) * ViewSizeAndInvSize_xy;
+
+    // NGX honest_tench polarity: vector pointing from current pixel back to previous frame pixel
+    OutNGXMotionVectorsPx[PixelPos] = PrevPx - CurPx;
+}

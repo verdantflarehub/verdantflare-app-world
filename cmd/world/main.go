@@ -109,6 +109,11 @@ func run(ctx context.Context, args []string) error {
 		}
 		svc.ConfigureProducer(reader)
 	}
+	stageDelegate, err := world.NewStageDelegate(os.Getenv("WORLD_MCP_INTERNAL_URL"), os.Getenv("WORLD_MCP_INTERNAL_TOKEN"), os.Getenv("WORLD_MCP_INTERNAL_CA_FILE"))
+	if err != nil {
+		return err
+	}
+	svc.SetStageDelegate(stageDelegate)
 	engine := svc.Coordination()
 	if err = engine.Store.Check(startup, map[string]int64{"project": pf, "world": wf}); err != nil {
 		return err

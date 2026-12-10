@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import re
 import socket
@@ -28,6 +29,10 @@ Name = Annotated[str, Field(min_length=1, max_length=128)]
 DLSS5_WIDTH = 1344
 DLSS5_HEIGHT = 768
 DLSS5_FRAME_BYTES = DLSS5_WIDTH * DLSS5_HEIGHT * 4
+DLSS5_STAGE_WIDTH = 1920
+DLSS5_STAGE_HEIGHT = 1080
+DLSS5_STAGE_FRAME_BYTES = DLSS5_STAGE_WIDTH * DLSS5_STAGE_HEIGHT * 4
+DLSS5_V2_MAGIC = 0x35444656  # b"VFD5"
 
 CANONICAL_6CAM_ORDER = (
     "CAM_FRONT_LEFT",
@@ -85,6 +90,26 @@ class EnhancedFrameInput(BaseModel):
     parent_sha256: Digest
     native_buffers: dict[Name, Digest] = Field(min_length=1)
     input_path: str = Field(min_length=1)
+    frame_id: int | None = Field(default=None, ge=0)
+    enabled: bool = True
+    preset: Literal["honest_tench"] = "honest_tench"
+    passes: int | None = Field(default=None, ge=1, le=2)
+    intensity: FiniteFloat = Field(default=2.0, ge=0.0, le=4.0)
+    local_tone: FiniteFloat = Field(default=2.0, ge=0.0, le=4.0)
+    local_structure: FiniteFloat = Field(default=2.0, ge=0.0, le=4.0)
+    history_reset: int = Field(default=0, ge=0, le=1)
+
+
+class EnhancerTrackEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    frame_id: int = Field(ge=0)
+    enabled: bool = True
+    preset: Literal["honest_tench"] = "honest_tench"
+    passes: int = Field(default=1, ge=1, le=2)
+    intensity: FiniteFloat = Field(default=1.0, ge=0.0, le=4.0)
+    local_tone: FiniteFloat = Field(default=0.0, ge=0.0, le=4.0)
+    local_structure: FiniteFloat = Field(default=0.0, ge=0.0, le=4.0)
+    history_reset: int = Field(default=0, ge=0, le=1)
 
 
 class DLSSManifest(BaseModel):
@@ -92,13 +117,59 @@ class DLSSManifest(BaseModel):
     route: Literal["route_c"]
     runtime_version: Name
     capability: Literal["dlss5_sim2real"]
-    mode: Literal["still", "6_cam_bev"]
+    mode: Literal["still", "6_cam_bev", "take_sequence"]
     purpose: Literal["display_only"]
     passes: int = Field(default=2, ge=1, le=2)
+    width: int | None = Field(default=None, ge=64, le=4096)
+    height: int | None = Field(default=None, ge=64, le=4096)
+    take_id: Name | None = None
+    enhancer_track: list[EnhancerTrackEntry] | None = None
     frames: list[EnhancedFrameInput]
 
     @model_validator(mode="after")
     def check_camera_coverage(self) -> "DLSSManifest":
+        if self.mode == "take_sequence":
+            resolved_w = DLSS5_STAGE_WIDTH if self.width is None else self.width
+            resolved_h = DLSS5_STAGE_HEIGHT if self.height is None else self.height
+            if (resolved_w, resolved_h) != (DLSS5_STAGE_WIDTH, DLSS5_STAGE_HEIGHT):
+                raise ValueError("mode=take_sequence requires locked 1920x1080 native resolution")
+            self.width = resolved_w
+            self.height = resolved_h
+            if not self.frames:
+                raise ValueError("mode=take_sequence requires at least 1 frame")
+            if len({f.camera_id for f in self.frames}) != len(self.frames):
+                raise ValueError("mode=take_sequence requires unique camera_id per sequence frame")
+            for idx, f in enumerate(self.frames):
+                if not re.fullmatch(r"[A-Za-z0-9._-]+", f.camera_id):
+                    raise ValueError(f"invalid camera_id: {f.camera_id!r}")
+                if f.frame_id is None:
+                    f.frame_id = idx
+                elif f.frame_id != idx:
+                    raise ValueError(f"mode=take_sequence requires contiguous frame_id 0..N-1 (got {f.frame_id} at {idx})")
+            if self.enhancer_track is not None:
+                if len(self.enhancer_track) != len(self.frames):
+                    raise ValueError("enhancer_track length must match frames length")
+                for idx, entry in enumerate(self.enhancer_track):
+                    if entry.frame_id != idx:
+                        raise ValueError(f"enhancer_track frame_id mismatch at {idx}: got {entry.frame_id}")
+                    target = self.frames[idx]
+                    target.enabled = entry.enabled
+                    target.preset = entry.preset
+                    target.passes = entry.passes
+                    target.intensity = entry.intensity
+                    target.local_tone = entry.local_tone
+                    target.local_structure = entry.local_structure
+                    target.history_reset = entry.history_reset
+            return self
+
+        resolved_w = DLSS5_WIDTH if self.width is None else self.width
+        resolved_h = DLSS5_HEIGHT if self.height is None else self.height
+        if (resolved_w, resolved_h) != (DLSS5_WIDTH, DLSS5_HEIGHT):
+            raise ValueError(f"mode={self.mode} requires {DLSS5_WIDTH}x{DLSS5_HEIGHT} resolution")
+        self.width = resolved_w
+        self.height = resolved_h
+        if self.enhancer_track is not None:
+            raise ValueError(f"enhancer_track is only supported for mode=take_sequence (got {self.mode})")
         expected = 6 if self.mode == "6_cam_bev" else 1
         if len(self.frames) != expected or len({f.camera_id for f in self.frames}) != expected:
             raise ValueError(f"mode={self.mode} requires exactly {expected} distinct camera views")
@@ -174,21 +245,43 @@ def _eval_dlss5_daemon(
     port: int,
     rgba_bytes: bytes,
     *,
+    width: int = DLSS5_WIDTH,
+    height: int = DLSS5_HEIGHT,
     passes: int = 2,
     intensity: float = 2.0,
     tone: float = 2.0,
     structure: float = 2.0,
+    history_reset: int = 0,
+    protocol: Literal["v1", "v2"] = "v1",
     timeout: float = 30.0,
 ) -> tuple[bytes, float]:
     """Invoke same-Pod RTX 5090 dlss5-nr sidecar daemon on loopback.
 
     Strictly fails when real DLSS 5 runtime is absent; never substitutes proxy filters.
+    In v2 (1920x1080 take_sequence), passes explicit dimensions, history_reset, and
+    pass2_zero_tone=1 so 2-Pass enforces dual NGX history handles with Pass-2 LocalTone=0.0.
     """
-    if len(rgba_bytes) != DLSS5_FRAME_BYTES:
-        raise ValueError(f"expected {DLSS5_FRAME_BYTES} RGBA bytes, got {len(rgba_bytes)}")
+    frame_bytes = width * height * 4
+    if len(rgba_bytes) != frame_bytes:
+        raise ValueError(f"expected {frame_bytes} RGBA bytes ({width}x{height}), got {len(rgba_bytes)}")
     with socket.create_connection((host, port), timeout=timeout) as sock:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        req = struct.pack("<IIfff", passes, 1, intensity, tone, structure)
+        if protocol == "v2":
+            req = struct.pack(
+                "<IIIIIfffII",
+                DLSS5_V2_MAGIC,
+                width,
+                height,
+                passes,
+                1,
+                float(intensity),
+                float(tone),
+                float(structure),
+                int(history_reset),
+                1 if passes == 2 else 0,
+            )
+        else:
+            req = struct.pack("<IIfff", passes, 1, intensity, tone, structure)
         sock.sendall(req)
         sock.sendall(rgba_bytes)
         hdr = b""
@@ -200,10 +293,10 @@ def _eval_dlss5_daemon(
         gpu_ms, status = struct.unpack("<fI", hdr)
         if status != 0:
             raise ConnectionError(f"dlss5 sidecar returned status={status}")
-        buf = bytearray(DLSS5_FRAME_BYTES)
+        buf = bytearray(frame_bytes)
         mv = memoryview(buf)
         got = 0
-        while got < DLSS5_FRAME_BYTES:
+        while got < frame_bytes:
             n = sock.recv_into(mv[got:])
             if n <= 0:
                 raise ConnectionError("dlss5 sidecar closed mid-frame")
@@ -259,8 +352,13 @@ def _default_dlss5_runner(
 
     host = os.environ.get("DLSS5_DAEMON_HOST", "127.0.0.1").strip()
     port = int(os.environ.get("DLSS5_DAEMON_PORT", "19502"))
-    if not host:
+    is_seq = manifest.mode == "take_sequence"
+    any_enabled = any(f.enabled for f in manifest.frames) if is_seq else True
+    if any_enabled and not host:
         raise ConnectionError("DLSS5_DAEMON_HOST is not configured; real 5090 DLSS 5 sidecar required")
+
+    target_w = manifest.width or (DLSS5_STAGE_WIDTH if is_seq else DLSS5_WIDTH)
+    target_h = manifest.height or (DLSS5_STAGE_HEIGHT if is_seq else DLSS5_HEIGHT)
 
     t0 = time.perf_counter()
     enh_dir = out_dir / "enhanced"
@@ -270,25 +368,55 @@ def _default_dlss5_runner(
     enhanced_imgs: dict[str, Any] = {}
 
     ordered_frames = _order_bev_frames(manifest.frames) if manifest.mode == "6_cam_bev" else manifest.frames
+    prev_disabled = False
 
-    for frame in ordered_frames:
+    for idx, frame in enumerate(ordered_frames):
         in_path = frame_paths[frame.camera_id]
         bgr = cv2.imread(str(in_path))
         if bgr is None:
             raise ValueError(f"cannot decode input frame: {frame.input_path}")
-        if bgr.shape[1] != DLSS5_WIDTH or bgr.shape[0] != DLSS5_HEIGHT:
-            bgr = cv2.resize(bgr, (DLSS5_WIDTH, DLSS5_HEIGHT), interpolation=cv2.INTER_LINEAR)
-        rgba = np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGBA))
-        out_rgba_bytes, gpu_ms = _eval_dlss5_daemon(host, port, rgba.tobytes(), passes=manifest.passes)
-        out_rgba = np.frombuffer(out_rgba_bytes, dtype=np.uint8).reshape((DLSS5_HEIGHT, DLSS5_WIDTH, 4))
-        out_bgr = cv2.cvtColor(out_rgba, cv2.COLOR_RGBA2BGR)
-        delta_px = float(np.mean(np.abs(out_bgr.astype(np.int16) - bgr.astype(np.int16))))
+        if bgr.shape[1] != target_w or bgr.shape[0] != target_h:
+            if is_seq:
+                raise ValueError(
+                    f"take_sequence requires native {target_w}x{target_h} input frame, got {bgr.shape[1]}x{bgr.shape[0]}"
+                )
+            bgr = cv2.resize(bgr, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+
+        frame_enabled = frame.enabled if is_seq else True
+        frame_passes = int(frame.passes or manifest.passes)
+        eff_reset = int(frame.history_reset or (1 if prev_disabled else 0)) if is_seq else 0
+
+        if frame_enabled:
+            rgba = np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGBA))
+            out_rgba_bytes, gpu_ms = _eval_dlss5_daemon(
+                host,
+                port,
+                rgba.tobytes(),
+                width=target_w,
+                height=target_h,
+                passes=frame_passes,
+                intensity=float(frame.intensity),
+                tone=float(frame.local_tone),
+                structure=float(frame.local_structure),
+                history_reset=eff_reset,
+                protocol="v2" if is_seq else "v1",
+            )
+            out_rgba = np.frombuffer(out_rgba_bytes, dtype=np.uint8).reshape((target_h, target_w, 4))
+            out_bgr = cv2.cvtColor(out_rgba, cv2.COLOR_RGBA2BGR)
+            delta_px = float(np.mean(np.abs(out_bgr.astype(np.int16) - bgr.astype(np.int16))))
+            prev_disabled = False
+        else:
+            out_bgr = bgr.copy()
+            gpu_ms = 0.0
+            delta_px = 0.0
+            prev_disabled = True
+
         rel_out = f"enhanced/{frame.camera_id}_dlss5.png"
         out_file = out_dir / rel_out
         cv2.imwrite(str(out_file), out_bgr)
         raw = out_file.read_bytes()
         sha = hashlib.sha256(raw).hexdigest()
-        outputs.append({
+        item: dict[str, Any] = {
             "camera_id": frame.camera_id,
             "parent_sha256": frame.parent_sha256,
             "purpose": "display_only",
@@ -297,7 +425,21 @@ def _default_dlss5_runner(
             "sha256": sha,
             "gpu_ms": round(gpu_ms, 2),
             "delta_pixel": round(delta_px, 2),
-        })
+        }
+        if is_seq:
+            item.update({
+                "frame_id": frame.frame_id if frame.frame_id is not None else idx,
+                "width": target_w,
+                "height": target_h,
+                "applied_enhancer": frame_enabled,
+                "applied_passes": frame_passes if frame_enabled else 0,
+                "intensity": float(frame.intensity) if frame_enabled else 0.0,
+                "local_tone": float(frame.local_tone) if frame_enabled else 0.0,
+                "pass2_local_tone": 0.0 if (frame_enabled and frame_passes == 2) else None,
+                "local_structure": float(frame.local_structure) if frame_enabled else 0.0,
+                "history_reset": eff_reset if frame_enabled else 0,
+            })
+        outputs.append(item)
         files_manifest.append({
             "path": rel_out,
             "role": "display_frame",
@@ -327,16 +469,46 @@ def _default_dlss5_runner(
             "sha256": hashlib.sha256(grid_raw).hexdigest(),
         })
 
-    return {
+    receipt_file = ""
+    if is_seq:
+        receipt_payload = {
+            "schema_version": "dlss5-take-sequence-receipt/v1",
+            "take_id": manifest.take_id or "",
+            "engine_version": f"DLSS5-honest_tench-{manifest.runtime_version}",
+            "purpose": "display_only",
+            "width": target_w,
+            "height": target_h,
+            "frame_count": len(outputs),
+            "enhanced_frame_count": sum(1 for item in outputs if item.get("applied_enhancer")),
+            "frames": outputs,
+        }
+        receipt_bytes = json.dumps(receipt_payload, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8")
+        receipt_path = out_dir / "take_sequence_receipt.json"
+        receipt_path.write_bytes(receipt_bytes)
+        receipt_file = receipt_path.name
+        files_manifest.append({
+            "path": receipt_file,
+            "role": "enhancer_receipt",
+            "mime": "application/json",
+            "size": len(receipt_bytes),
+            "sha256": hashlib.sha256(receipt_bytes).hexdigest(),
+        })
+
+    res_payload: dict[str, Any] = {
         "engine_version": f"DLSS5-honest_tench-{manifest.runtime_version}",
         "purpose": "display_only",
         "mode": manifest.mode,
+        "width": target_w,
+        "height": target_h,
         "elapsed_sec": round(time.perf_counter() - t0, 3),
         "peak_vram_mib": round(_query_gpu_vram_mib(), 1),
         "frames": outputs,
         "bev_grid_file": bev_grid,
         "files": files_manifest,
     }
+    if is_seq:
+        res_payload["receipt_file"] = receipt_file
+    return res_payload
 
 
 def create_app(
@@ -346,7 +518,7 @@ def create_app(
     require_lease: bool | None = None,
     daemon_probe: Callable[[str, int], bool] | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="world-dlss5", version="0.1.0")
+    app = FastAPI(title="world-dlss5", version="0.1.3")
     ws_root = Path(workspace_root or os.environ.get("WORLD_DLSS5_WORKSPACE", "/workspace"))
     ws_root.mkdir(parents=True, exist_ok=True)
     exec_runner = runner or _default_dlss5_runner
@@ -510,13 +682,15 @@ def create_app(
             fpath = safe_resolve_under(out_dir, filename)
         except ValueError:
             raise HTTPException(status_code=400, detail={"code": "INVALID_DELIVERY_FILE"})
-        # Never expose staged inputs; only allow delivered .png outputs
+        # Never expose staged inputs; only allow delivered .png / .json outputs
         rel_parts = fpath.relative_to(out_dir.resolve()).parts
-        if not rel_parts or rel_parts[0] == "inputs" or fpath.suffix.lower() != ".png":
+        suffix = fpath.suffix.lower()
+        if not rel_parts or rel_parts[0] == "inputs" or suffix not in (".png", ".json"):
             raise HTTPException(status_code=400, detail={"code": "INVALID_DELIVERY_FILE"})
         if not fpath.is_file():
             raise HTTPException(status_code=404, detail={"code": "FILE_NOT_FOUND"})
-        return FileResponse(str(fpath), media_type="image/png")
+        media_type = "application/json" if suffix == ".json" else "image/png"
+        return FileResponse(str(fpath), media_type=media_type)
 
     return app
 

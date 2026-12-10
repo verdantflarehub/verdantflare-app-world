@@ -18,7 +18,7 @@ import { isID, readAsset, readAssetList, type AssetItem, type AssetOpen } from '
 import AssetCardArt from '../components/AssetCardArt.vue'
 import ReferenceAssetDetail from '../components/ReferenceAssetDetail.vue'
 import { isReferenceAsset } from '../platform/reference-assets'
-import { projectTarget, useAssetTarget, resultRouteBase } from '../platform/route-links'
+import { liveStagePath, projectTarget, useAssetTarget, resultRouteBase } from '../platform/route-links'
 import {
   buildWorldViewerOpenTarget,
   classifyViewerOpenError,
@@ -90,6 +90,20 @@ function openSetReview() {
   if (!asset) return
   rememberReviewContext(reviewContextKey(appSDK.context.get(), asset.asset_id), route.fullPath, dashboardHost.getScroll())
   void router.push(reviewPath({ kind: 'world', asset_id: asset.asset_id, asset_version_id: asset.asset_version_id }))
+}
+function openLiveStageWorkbench() {
+  const asset = selectedAsset.value
+  if (!asset) return
+  const ctxProject = appSDK.context.get().projectId || undefined
+  const srcProject = asset.manifest.source.kind !== 'world_draft' ? asset.manifest.source.project_id : undefined
+  void router.push(
+    liveStagePath({
+      assetId: asset.asset_id,
+      versionId: asset.asset_version_id,
+      projectId: ctxProject || srcProject,
+      setId: detectedSetPackage.value?.setId,
+    })
+  )
 }
 const { appSDK, dashboardHost } = useHost()
 const identity = publicationIdentity(appSDK.context.get())
@@ -211,7 +225,7 @@ if(rememberedShotList){assets.value=rememberedShotList.items;cursor.value=rememb
     <template v-else>
       <div v-if="detailLoading" class="state" role="status">正在读取固定版本…</div>
       <template v-else-if="selectedAsset">
-        <component :is="isReferenceAsset(selectedAsset.manifest.asset_type)?ReferenceAssetDetail:AssetResults" :key="selectedAsset.asset_id+':'+selectedAsset.asset_version_id" :asset="selectedAsset" :parents="[{label:'数字世界',to:domain?'/':listRoute},...(domain?[{label:domain.label,to:listRoute}]:[])]" @new-project="newProject" @use-project="bringIntoProject"><div class="asset-actions"><span v-if="showSceneReferencePreview && assetDomain(selectedAsset.manifest.asset_type)?.key === 'scene' && selectedAsset.manifest.asset_type !== 'prop'" class="version-pill empty-set-pill">空景 · 无人物</span><button v-if="assetDomain(selectedAsset.manifest.asset_type)?.key === 'scene'" class="btn" @click="openSetReview">片场审阅 →</button><template v-if="detectedSetPackage"><button class="btn primary" :disabled="setViewerBusy" @click="openWorldSetViewer">在片场查看器中打开</button><button v-if="!setPackageDownloadUrl" class="btn" @click="prepareWorldSetPackageDownload">准备下载片场包</button><a v-else class="btn" :href="setPackageDownloadUrl" download>下载片场包</a></template><span class="version-pill">固定版本 {{shortID(selectedAsset.asset_version_id)}}</span><button class="btn" @click="bringIntoProject">选择项目并引用此版本</button></div><div v-if="setViewerState === 'not_installed'" class="state" role="status" style="margin-top:12px"><strong>当前工作站尚未安装「片场查看器 (viewer)」</strong><span>安装后可在浏览器内三维环绕、第一人称漫游与核对 Blender 实拍机位；您仍可直接下载片场包。</span><button class="btn" @click="openSetViewerAppCenter">前往应用中心安装</button></div><div v-else-if="setViewerState === 'forbidden'" class="state error-state" role="alert" style="margin-top:12px"><strong>无访问权限</strong><span>当前会话无权打开片场查看器或读取此固定资产版本。</span></div></component>
+        <component :is="isReferenceAsset(selectedAsset.manifest.asset_type)?ReferenceAssetDetail:AssetResults" :key="selectedAsset.asset_id+':'+selectedAsset.asset_version_id" :asset="selectedAsset" :parents="[{label:'数字世界',to:domain?'/':listRoute},...(domain?[{label:domain.label,to:listRoute}]:[])]" @new-project="newProject" @use-project="bringIntoProject"><div class="asset-actions"><span v-if="showSceneReferencePreview && assetDomain(selectedAsset.manifest.asset_type)?.key === 'scene' && selectedAsset.manifest.asset_type !== 'prop'" class="version-pill empty-set-pill">空景 · 无人物</span><button v-if="assetDomain(selectedAsset.manifest.asset_type)?.key === 'scene'" class="btn" @click="openSetReview">片场审阅 →</button><button v-if="assetDomain(selectedAsset.manifest.asset_type)?.key === 'scene'" class="btn primary" @click="openLiveStageWorkbench">L1 实时影棚 (UE5 + DLSS 5) →</button><template v-if="detectedSetPackage"><button class="btn primary" :disabled="setViewerBusy" @click="openWorldSetViewer">在片场查看器中打开</button><button v-if="!setPackageDownloadUrl" class="btn" @click="prepareWorldSetPackageDownload">准备下载片场包</button><a v-else class="btn" :href="setPackageDownloadUrl" download>下载片场包</a></template><span class="version-pill">固定版本 {{shortID(selectedAsset.asset_version_id)}}</span><button class="btn" @click="bringIntoProject">选择项目并引用此版本</button></div><div v-if="setViewerState === 'not_installed'" class="state" role="status" style="margin-top:12px"><strong>当前工作站尚未安装「片场查看器 (viewer)」</strong><span>安装后可在浏览器内三维环绕、第一人称漫游与核对 Blender 实拍机位；您仍可直接下载片场包。</span><button class="btn" @click="openSetViewerAppCenter">前往应用中心安装</button></div><div v-else-if="setViewerState === 'forbidden'" class="state error-state" role="alert" style="margin-top:12px"><strong>无访问权限</strong><span>当前会话无权打开片场查看器或读取此固定资产版本。</span></div></component>
         <section v-if="showSceneReferencePreview && assetDomain(selectedAsset.manifest.asset_type)?.key === 'scene' && selectedAsset.manifest.asset_type !== 'prop'" class="detail-panel world-project-refs" aria-label="被项目引用">
           <div class="section-title">
             <div>

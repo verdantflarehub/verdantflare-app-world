@@ -537,7 +537,7 @@ func TestWorldMCPToolsLifecycleRealWireContractsFrozenAuthorityAndMigration(t *t
 		return rec
 	}
 
-	// 1. tools/list returns exactly the 5 job tools.
+	// 1. tools/list returns exactly the 5 job tools plus the 9 world.stage.* tools.
 	rec := callMCP(creatorUserID, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("tools/list status=%d body=%s", rec.Code, rec.Body.String())
@@ -549,8 +549,8 @@ func TestWorldMCPToolsLifecycleRealWireContractsFrozenAuthorityAndMigration(t *t
 			} `json:"tools"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil || len(listResp.Result.Tools) != 5 {
-		t.Fatalf("expected 5 tools, got %d (%s)", len(listResp.Result.Tools), rec.Body.String())
+	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil || len(listResp.Result.Tools) != 14 {
+		t.Fatalf("expected 14 tools, got %d (%s)", len(listResp.Result.Tools), rec.Body.String())
 	}
 
 	// 2. Read-only project (can_write=false) must be rejected with 404.

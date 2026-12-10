@@ -1712,5 +1712,673 @@
         }
       }
     }
+  },
+  {
+    "name": "world.stage.open",
+    "description": "Open or idempotently reuse an L1 live-stage session on the 5090 stage runtime; returns session, seat and negotiated capabilities.enhancer.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "project_id",
+        "set_revision_id",
+        "idempotency_key"
+      ],
+      "properties": {
+        "project_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "set_revision_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "initial_enhancer": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "passes",
+            "intensity",
+            "local_tone",
+            "local_structure",
+            "split_x"
+          ],
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "off",
+                "on",
+                "split"
+              ]
+            },
+            "passes": {
+              "type": "integer",
+              "enum": [
+                1,
+                2
+              ]
+            },
+            "intensity": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "local_tone": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "local_structure": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "split_x": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "transport": {
+              "type": "string",
+              "enum": [
+                "e0",
+                "e1"
+              ],
+              "description": "e2 is reserved_pending_wine_upgrade."
+            },
+            "preset": {
+              "type": "string",
+              "enum": [
+                "honest_tench"
+              ]
+            }
+          }
+        },
+        "idle_timeout_sec": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400,
+          "description": "Defaults to 300; there is no hard session duration cap."
+        }
+      }
+    }
+  },
+  {
+    "name": "world.stage.status",
+    "description": "Read stage session state, lease and idle remaining, lights, camera, enhancer state and four-segment frame telemetry.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_id"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Stage session id returned by world.stage.open."
+        },
+        "project_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Optional project id; must match the session project when supplied."
+        },
+        "keepalive": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  {
+    "name": "world.stage.control_light",
+    "description": "Patch one Stage Rig light (metric pose, azimuth/elevation, kelvin, tint, photometric intensity, enabled).",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_id",
+        "light_id",
+        "patch"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Stage session id returned by world.stage.open."
+        },
+        "project_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Optional project id; must match the session project when supplied."
+        },
+        "light_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "patch": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "position_m": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "rotation_xyzw": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 4,
+              "maxItems": 4
+            },
+            "azimuth_deg": {
+              "type": "number",
+              "minimum": -360,
+              "maximum": 360
+            },
+            "elevation_deg": {
+              "type": "number",
+              "minimum": -90,
+              "maximum": 90
+            },
+            "kelvin": {
+              "type": "number",
+              "minimum": 1800,
+              "maximum": 12000
+            },
+            "tint_rgb": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "intensity": {
+              "type": "number",
+              "minimum": 0
+            },
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      }
+    }
+  },
+  {
+    "name": "world.stage.sequence_lights",
+    "description": "Schedule deterministic multi-light cues over frames; locked lights are guaranteed untouched.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_id",
+        "cues",
+        "duration_frames"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Stage session id returned by world.stage.open."
+        },
+        "project_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Optional project id; must match the session project when supplied."
+        },
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "cues": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 512,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "light_id",
+              "frame_offset",
+              "patch"
+            ],
+            "properties": {
+              "light_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "frame_offset": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "patch": {
+                "type": "object",
+                "additionalProperties": false,
+                "minProperties": 1,
+                "properties": {
+                  "position_m": {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    },
+                    "minItems": 3,
+                    "maxItems": 3
+                  },
+                  "rotation_xyzw": {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    },
+                    "minItems": 4,
+                    "maxItems": 4
+                  },
+                  "azimuth_deg": {
+                    "type": "number",
+                    "minimum": -360,
+                    "maximum": 360
+                  },
+                  "elevation_deg": {
+                    "type": "number",
+                    "minimum": -90,
+                    "maximum": 90
+                  },
+                  "kelvin": {
+                    "type": "number",
+                    "minimum": 1800,
+                    "maximum": 12000
+                  },
+                  "tint_rgb": {
+                    "type": "array",
+                    "items": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    },
+                    "minItems": 3,
+                    "maxItems": 3
+                  },
+                  "intensity": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "lock_lights": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "uniqueItems": true
+        },
+        "duration_frames": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400
+        },
+        "fps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 120,
+          "default": 24
+        }
+      }
+    }
+  },
+  {
+    "name": "world.stage.set_camera",
+    "description": "Switch to a rig camera or explicit metric pose; transition cut always resets enhancer history.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_id"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Stage session id returned by world.stage.open."
+        },
+        "project_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Optional project id; must match the session project when supplied."
+        },
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "camera_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "pose_m": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "position_m",
+            "rotation_xyzw",
+            "sensor_width_mm",
+            "sensor_height_mm",
+            "focal_length_mm",
+            "clip_near_m",
+            "clip_far_m"
+          ],
+          "properties": {
+            "position_m": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "rotation_xyzw": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 4,
+              "maxItems": 4
+            },
+            "sensor_width_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "sensor_height_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "focal_length_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "clip_near_m": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "clip_far_m": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            }
+          }
+        },
+        "transition": {
+          "type": "string",
+          "enum": [
+            "cut",
+            "spline"
+          ],
+          "default": "cut"
+        }
+      }
+    }
+  },
+  {
+    "name": "world.stage.enhancer.set",
+    "description": "Hot-update the real-time DLSS 5 enhancer spec (mode, 1|2 passes, three knobs, split_x) under expected_revision optimistic locking.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_id",
+        "spec"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Stage session id returned by world.stage.open."
+        },
+        "project_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Optional project id; must match the session project when supplied."
+        },
+        "spec": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "passes",
+            "intensity",
+            "local_tone",
+            "local_structure",
+            "split_x"
+          ],
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "off",
+                "on",
+                "split"
+              ]
+            },
+            "passes": {
+              "type": "integer",
+              "enum": [
+                1,
+                2
+              ]
+            },
+            "intensity": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "local_tone": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "local_structure": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "split_x": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "transport": {
+              "type": "string",
+              "enum": [
+                "e0",
+                "e1"
+              ],
+              "description": "e2 is reserved_pending_wine_upgrade."
+            },
+            "preset": {
+              "type": "string",
+              "enum": [
+                "honest_tench"
+              ]
+            }
+          }
+        },
+        "expected_revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      }
+    }
+  },
+  {
+    "name": "world.stage.record_take",
+    "description": "Seal the recorded window into an immutable engine-neutral metric Take Log Artifact and return take_id, artifact_id and sha256.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_id",
+        "idempotency_key"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Stage session id returned by world.stage.open."
+        },
+        "project_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Optional project id; must match the session project when supplied."
+        },
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "start_frame": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end_frame": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "look_reproducibility": {
+          "type": "string",
+          "enum": [
+            "l2_raw_cycles",
+            "l2_cycles_plus_dlss5"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "world.stage.close",
+    "description": "Idempotently close the session: fence into sealing and reclaim the GPU to 0 MiB.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_id"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Stage session id returned by world.stage.open."
+        },
+        "project_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Optional project id; must match the session project when supplied."
+        },
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      }
+    }
+  },
+  {
+    "name": "world.stage.replay_render",
+    "description": "Submit an L2 offline replay of a sealed Take (Cycles, plus world-dlss5 take_sequence when the take requires l2_cycles_plus_dlss5).",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "project_id",
+        "take_id",
+        "idempotency_key"
+      ],
+      "properties": {
+        "project_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "take_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "look_reproducibility": {
+          "type": "string",
+          "enum": [
+            "l2_raw_cycles",
+            "l2_cycles_plus_dlss5"
+          ]
+        },
+        "quality_profile": {
+          "type": "string",
+          "enum": [
+            "master"
+          ],
+          "default": "master"
+        }
+      }
+    }
   }
 ]

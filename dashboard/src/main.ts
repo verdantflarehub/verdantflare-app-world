@@ -4,6 +4,7 @@ import ReconstructJobsPage from './pages/ReconstructJobsPage.vue'
 import Browser from './pages/WorldBrowser.vue'
 import ShotDetailPage from './pages/ShotDetailPage.vue'
 import SetReviewPage from './pages/SetReviewPage.vue'
+import LiveStagePage from './pages/LiveStagePage.vue'
 import { worldDomains } from './platform/world-catalog'
 import CollectionsPage from './pages/CollectionsPage.vue'
 import LearnPage from './pages/LearnPage.vue'
@@ -27,6 +28,8 @@ async function mount() {
   ] : [
     { path: '/', component: Browser },
     { path: '/scene/:assetId/versions/:assetVersionId/review', component: SetReviewPage },
+    { path: '/scene/:assetId/versions/:assetVersionId/stage', component: LiveStagePage },
+    { path: '/live-stage', component: LiveStagePage },
     { path: '/item/:resultKey', component: Browser },
     { path: '/shot/asset/:assetId', component: ShotDetailPage },
     ...(['pose', 'costume'] as const).flatMap(kind => [

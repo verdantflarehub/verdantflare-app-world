@@ -24,6 +24,7 @@ type Service struct {
 	workers  chan struct{}
 	analysis *AnalysisRuntime
 	producer ProducerReader
+	stage    *StageDelegate
 }
 
 func NewService(ctx context.Context, db *pgxpool.Pool, content Artifact, projects ProjectReader, fence int64, peers map[string]coordination.Peer) (*Service, error) {

@@ -123,3 +123,51 @@ func TestDashboardNativeWorldMCPAndNoStringReplaceRoute(t *testing.T) {
 		t.Fatalf("expected 404 for absent world-mcp navigation, got %d", recNav.Code)
 	}
 }
+
+func TestStageToolsOwnedExclusivelyByWorldMCP(t *testing.T) {
+	want := []string{"world.stage.open", "world.stage.status", "world.stage.control_light", "world.stage.sequence_lights",
+		"world.stage.set_camera", "world.stage.enhancer.set", "world.stage.record_take", "world.stage.close", "world.stage.replay_render"}
+	stage := world.StageMCPTools()
+	if len(stage) != len(want) || len(world.StageToolRoutes) != len(want) {
+		t.Fatalf("expected %d stage tools, got %d (routes %d)", len(want), len(stage), len(world.StageToolRoutes))
+	}
+	got := map[string]bool{}
+	for _, tool := range stage {
+		got[tool.Name] = true
+		if tool.InputSchema["additionalProperties"] != false || tool.Description == "" {
+			t.Fatalf("stage tool %s must have a closed schema and description", tool.Name)
+		}
+	}
+	for _, name := range want {
+		if !got[name] {
+			t.Fatalf("missing stage tool %s", name)
+		}
+	}
+	if world.StageToolRoutes["world.stage.enhancer.set"] != "/internal/v1/world/stage/enhancer/set" {
+		t.Fatal("world.stage.enhancer.set must map explicitly to /internal/v1/world/stage/enhancer/set")
+	}
+	for name, route := range world.StageToolRoutes {
+		if !strings.HasPrefix(route, "/internal/v1/world/stage/") || strings.Contains(route, ".") {
+			t.Fatalf("stage route for %s is not explicit: %s", name, route)
+		}
+	}
+	for _, tool := range world.MCPTools() {
+		if strings.HasPrefix(tool.Name, "world.stage.") {
+			t.Fatalf("app-world MCPTools leaked stage tool %s", tool.Name)
+		}
+	}
+	all := world.WorldMCPTools()
+	if len(all) != 14 {
+		t.Fatalf("world-mcp must register 14 tools, got %d", len(all))
+	}
+	seen := map[string]bool{}
+	for _, tool := range all {
+		if seen[tool.Name] {
+			t.Fatalf("duplicate world-mcp tool %s", tool.Name)
+		}
+		seen[tool.Name] = true
+	}
+	if len(world.StageHTTPActions) != 12 {
+		t.Fatalf("expected 12 stage HTTP actions, got %d", len(world.StageHTTPActions))
+	}
+}

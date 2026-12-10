@@ -5,6 +5,7 @@ import { useHost } from '../platform/host'
 import { canonicalJSON, compareEvidence, createReviewClient, fullReviewEligible, mappedReviewOptions, parseReviewPath, readEvidence, resolveReviewScope, ReviewError, reviewGapMessage as labelGap, reviewMessage, reviewPath, reviewViewerTarget, type Evidence, type ReviewAppend, type ReviewOpen, type ReviewResult, type ReviewScope, type ReviewScopeChoice } from '../platform/set-review'
 import { reviewContext, reviewContextKey, rememberReviewContext } from '../platform/set-review-memory'
 import { loadReviewCandidates, type ReviewCandidate } from '../platform/set-review-candidates'
+import { liveStagePath } from '../platform/route-links'
 
 const route = useRoute(), router = useRouter(), { appSDK: sdk, dashboardHost: host } = useHost()
 const domain = sdk.context.get().appId === 'world' ? 'world' : 'project'
@@ -307,6 +308,11 @@ async function viewer(chosen?: Evidence) {
   } finally { if (live(generation)) viewerBusy.value = false }
 }
 async function openViewerCenter() { try { await sdk.navigation.request({ target:'appcenter', path:'/' }) } catch (cause) { message.value = reviewMessage(cause) } }
+function openLiveStageFromReview() {
+  const loc = page.value?.target_locator
+  if (!loc || loc.kind !== 'world') return
+  void router.push(liveStagePath({ assetId: loc.asset_id, versionId: loc.asset_version_id, projectId: sdk.context.get().projectId || undefined }))
+}
 
 function remember() { if (page.value) rememberReviewContext(memoryKey.value + ':' + route.fullPath, '', host.getScroll(), selectedEvidence.value?.evidence_id, camera.value) }
 watch(text, value => host.setDirty(!!value.trim()))
@@ -336,7 +342,7 @@ onBeforeUnmount(() => { alive = false; epoch++; clearMedia(); client?.dispose();
       <template v-if="!forbidden && page"><template v-if="domain === 'project'"><RouterLink to="/ai_short_drama">短剧制作</RouterLink><span>/</span><RouterLink v-if="parsed?.locator.kind === 'project'" :to="'/ai_short_drama/' + parsed.locator.project_id + '?revision=' + parsed.locator.content_revision_id">{{ workTitle }}</RouterLink><span>/</span></template><RouterLink :to="domain === 'project' && parsed?.locator.kind === 'project' ? '/ai_short_drama/' + parsed.locator.project_id + '/materials/location?revision=' + parsed.locator.content_revision_id : '/scene'">场景</RouterLink><span>/</span><RouterLink :to="parentPath">{{ title }}</RouterLink><span>/</span><template v-if="domain === 'world'"><RouterLink :to="parentPath">固定版本</RouterLink><span>/</span></template></template>
       <span aria-current="page">片场审阅</span>
     </nav>
-    <header class="heading"><div class="heading-left"><span class="review-eyebrow">{{ domain === 'project' ? 'PROJECT · LOCATION' : 'WORLD · FIXED ASSET' }}</span><h1>{{ page ? title + ' · ' : '' }}片场审阅</h1><p>阅读空间、机位与缺项，在固定版本上记录检查范围。</p></div><div v-if="page" class="review-actions"><span class="review-tag">{{ stateLabels[page.review_state] }}</span><label v-if="viewerCameraOptions.length" class="review-viewer-camera">查看器机位<select v-model="viewerCamera" :disabled="viewerBusy"><option value="">不指定机位</option><option v-for="id in viewerCameraOptions" :key="id" :value="id">{{ id }}</option></select></label><button class="btn" :disabled="viewerBusy" @click="viewer()">打开片场查看器</button></div></header>
+    <header class="heading"><div class="heading-left"><span class="review-eyebrow">{{ domain === 'project' ? 'PROJECT · LOCATION' : 'WORLD · FIXED ASSET' }}</span><h1>{{ page ? title + ' · ' : '' }}片场审阅</h1><p>阅读空间、机位与缺项，在固定版本上记录检查范围。</p></div><div v-if="page" class="review-actions"><span class="review-tag">{{ stateLabels[page.review_state] }}</span><label v-if="viewerCameraOptions.length" class="review-viewer-camera">查看器机位<select v-model="viewerCamera" :disabled="viewerBusy"><option value="">不指定机位</option><option v-for="id in viewerCameraOptions" :key="id" :value="id">{{ id }}</option></select></label><button class="btn" :disabled="viewerBusy" @click="viewer()">打开片场查看器</button><button v-if="domain === 'world' && page.target_locator.kind === 'world'" class="btn" @click="openLiveStageFromReview">L1 实时影棚 →</button></div></header>
     <p v-if="loading" class="review-state" role="status">正在读取固定目标与审阅记录…</p>
     <section v-else-if="error" class="review-state" role="alert"><h2>{{ forbidden ? '没有读取权限' : '固定目标暂不可读' }}</h2><p>{{ error }}</p><button class="btn" @click="load">重读固定目标</button></section>
     <template v-else-if="page">

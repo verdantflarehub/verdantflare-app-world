@@ -24,6 +24,16 @@ export function useAssetTarget(asset: string, version: string): AppTarget {
   if (!uuid.test(asset) || !uuid.test(version)) invalid()
   return { appId: 'project', path: '/use-asset?' + new URLSearchParams({ asset, version }) }
 }
+export function liveStagePath(params: { assetId: string; versionId: string; projectId?: string; setId?: string }): string {
+  if (!uuid.test(params.assetId) || !uuid.test(params.versionId)) invalid()
+  if (params.projectId && !uuid.test(params.projectId)) invalid()
+  if (params.setId && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(params.setId)) invalid()
+  const query = new URLSearchParams()
+  if (params.projectId) query.set('project', params.projectId)
+  if (params.setId && params.setId !== 'default') query.set('set', params.setId)
+  const suffix = query.toString()
+  return `/scene/${params.assetId}/versions/${params.versionId}/stage` + (suffix ? `?${suffix}` : '')
+}
 /** Compatibility consumes an application-relative path; the host selects installation. */
 export function canonicalRoute(domain: Domain, path: string): string {
   const url = parsed(path)
@@ -35,13 +45,15 @@ export function canonicalRoute(domain: Domain, path: string): string {
     else if (url.pathname === '/') url.pathname = '/projects'
   } else {
     const reviewDetail = /^\/scene\/[0-9a-f-]{36}\/versions\/[0-9a-f-]{36}\/review$/.test(url.pathname) && url.pathname.split('/').filter(Boolean).filter((_,i)=>i===1||i===3).every(v=>uuid.test(v))
+    const stageDetail = /^\/scene\/[0-9a-f-]{36}\/versions\/[0-9a-f-]{36}\/stage$/.test(url.pathname) && url.pathname.split('/').filter(Boolean).filter((_,i)=>i===1||i===3).every(v=>uuid.test(v))
+    const liveStageQuery = url.pathname === '/live-stage' && uuid.test(url.searchParams.get('asset') || '') && uuid.test(url.searchParams.get('version') || '')
     const collectionDetail = url.pathname.startsWith('/collections/') && uuid.test(url.pathname.slice('/collections/'.length))
     const resultDetail = resultPath.test(url.pathname)
     const referenceDetail = /^\/(pose|costume|shot)\/asset\/[0-9a-f-]{36}$/.test(url.pathname) && uuid.test(url.pathname.split('/')[3]) && uuid.test(url.searchParams.get('version') || '')
     const learningPage = url.pathname === '/learn' || resultDetail && resultRouteBase(url.pathname) === '/learn'
     if (learningPage && url.searchParams.has('learning') && (!uuid.test(url.searchParams.get('learning') || '') || !uuid.test(url.searchParams.get('revision') || '') || url.searchParams.has('task') || url.searchParams.has('draft'))) invalid()
     if (resultDetail && (resultRouteBase(url.pathname)==='/learn' ? !uuid.test(url.searchParams.get('task')||'') && !url.searchParams.has('learning') : !uuid.test(url.searchParams.get('asset')||'') || !uuid.test(url.searchParams.get('version')||''))) invalid()
-    if ((!['/', '/world', '/projects', '/publish', '/reconstruct-jobs', '/collections', '/learn', '/character', '/pose', '/costume', '/scene', '/sound', '/music', '/shot', '/script', '/knowledge'].includes(url.pathname) && !collectionDetail && !reviewDetail && !resultDetail && !referenceDetail) || (mode && mode !== 'world') || (url.pathname === '/projects' && mode !== 'world')) invalid()
+    if ((!['/', '/world', '/projects', '/publish', '/reconstruct-jobs', '/collections', '/learn', '/character', '/pose', '/costume', '/scene', '/sound', '/music', '/shot', '/script', '/knowledge'].includes(url.pathname) && !collectionDetail && !reviewDetail && !stageDetail && !liveStageQuery && !resultDetail && !referenceDetail) || (mode && mode !== 'world') || (url.pathname === '/projects' && mode !== 'world')) invalid()
     if (['/', '/world', '/projects'].includes(url.pathname)) url.pathname = '/'
   }
   url.searchParams.delete('mode')

@@ -186,10 +186,11 @@ func (s *Server) StudioBundle() (StudioBundle, error) {
 			"artifact.write",
 		},
 		Rules: defaultOperatorStudioRules(),
-		MCP: &StudioMCPSpec{
-			Service: svcName,
-			Tools:   toolNames,
-		},
+	}
+	if len(toolNames) > 0 {
+		// Operators without their own MCP tools (world-stage-ue5: tools live on
+		// world-mcp) register no MCP block.
+		reg.MCP = &StudioMCPSpec{Service: svcName, Tools: toolNames}
 	}
 	regBytes, err := json.MarshalIndent(reg, "", "  ")
 	if err != nil {

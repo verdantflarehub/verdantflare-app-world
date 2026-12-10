@@ -141,6 +141,104 @@ class TestRouteContracts(unittest.TestCase):
             self.assertEqual(resp.status_code, 503)
             self.assertEqual(resp.json()["detail"]["code"], "ROUTE_RUNTIME_UNAVAILABLE")
 
+    def test_take_sequence_1080p_manifest_and_fail_closed(self):
+        from routes.dlss import DLSSManifest
+        seq = {
+            "route": "route_c",
+            "mode": "take_sequence",
+            "purpose": "display_only",
+            "capability": "dlss5_sim2real",
+            "runtime_version": "5.0-honest_tench",
+            "take_id": "take_001",
+            "enhancer_track": [
+                {"frame_id": 0, "enabled": True, "passes": 1, "intensity": 1.0, "local_tone": 0.0, "local_structure": 0.2, "history_reset": 1},
+                {"frame_id": 1, "enabled": True, "passes": 2, "intensity": 0.85, "local_tone": 0.2, "local_structure": 0.65, "history_reset": 0},
+            ],
+            "frames": [
+                dict(self.dlss["frames"][0], camera_id="F0000"),
+                dict(self.dlss["frames"][0], camera_id="F0001"),
+            ],
+        }
+        parsed = DLSSManifest.model_validate(seq)
+        self.assertEqual((parsed.width, parsed.height), (1920, 1080))
+        self.assertEqual(parsed.frames[1].passes, 2)
+        self.assertAlmostEqual(parsed.frames[1].local_structure, 0.65)
+        with self.assertRaises(ValueError):
+            DLSSManifest.model_validate(dict(seq, width=1344, height=768))
+        with tempfile.TemporaryDirectory() as tmp:
+            app = vwr_main.create_app(workspace_root=tmp, require_lease=False)
+            client = TestClient(app)
+            resp = client.post("/v1/reconstruct", json={
+                "project_id": "proj",
+                "idempotency_key": "seq-no-daemon",
+                "route": "route_c",
+                "source_manifest": seq,
+            })
+            self.assertEqual(resp.status_code, 503)
+            self.assertEqual(resp.json()["detail"]["code"], "ROUTE_RUNTIME_UNAVAILABLE")
+
+    def test_stage_replay_l2_executor_endpoint_idempotency_and_fail_closed(self):
+        base_plan = {
+            "replay_job_id": "rpl_s6_test_001",
+            "organization_id": "org-a",
+            "project_id": "proj-a",
+            "requested_by": "user-a",
+            "take_id": "take-001",
+            "take_sha256": "a" * 64,
+            "take_artifact": {"store_id": "s1", "artifact_id": "art1", "version_id": "v1"},
+            "idempotency_key": "idem-rpl-1",
+            "request_digest": "b" * 64,
+            "look_reproducibility": "l2_raw_cycles",
+            "quality_profile": "master",
+            "runtime_slot": "default",
+            "await_l1_release": True,
+            "cycles": {"samples": 4096, "width": 1920, "height": 1080},
+            "set_revision_id": "rev-1",
+            "scene_glb_sha256": "c" * 64,
+            "stage_rig_sha256": "d" * 64,
+            "frame_count": 2,
+            "fps": 24,
+            "manual_ev100": 0.65,
+            "view_transform": "AgX_Base_sRGB",
+            "working_space": "Linear_Rec709",
+            "forbid_ue5_assets": True,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            client = TestClient(vwr_main.create_app(workspace_root=tmp, require_lease=False))
+            r1 = client.post("/internal/v1/world/stage-replay/jobs", json=base_plan, headers={"Idempotency-Key": "idem-rpl-1"})
+            self.assertEqual(r1.status_code, 200, r1.text)
+            self.assertEqual(r1.json()["replay_job_id"], "rpl_s6_test_001")
+            r_conflict = client.post(
+                "/internal/v1/world/stage-replay/jobs",
+                json=dict(base_plan, request_digest="e" * 64),
+                headers={"Idempotency-Key": "idem-rpl-1"},
+            )
+            self.assertEqual(r_conflict.status_code, 409)
+            plus_plan = dict(
+                base_plan,
+                replay_job_id="rpl_s6_plus_002",
+                idempotency_key="idem-rpl-plus",
+                look_reproducibility="l2_cycles_plus_dlss5",
+                dlss5_manifest={
+                    "route": "route_c",
+                    "runtime_version": "5.0-honest_tench",
+                    "capability": "dlss5_sim2real",
+                    "mode": "take_sequence",
+                    "purpose": "display_only",
+                    "passes": 2,
+                    "width": 1920,
+                    "height": 1080,
+                    "take_id": "take-001",
+                    "enhancer_track": [
+                        {"frame_id": 0, "enabled": True, "preset": "honest_tench", "passes": 1, "intensity": 0.85, "local_tone": 0.0, "local_structure": 0.25, "history_reset": 1},
+                        {"frame_id": 1, "enabled": True, "preset": "honest_tench", "passes": 2, "intensity": 0.85, "local_tone": 0.2, "local_structure": 0.65, "history_reset": 0},
+                    ],
+                },
+            )
+            r_plus_503 = client.post("/internal/v1/world/stage-replay/jobs", json=plus_plan, headers={"Idempotency-Key": "idem-rpl-plus"})
+            self.assertEqual(r_plus_503.status_code, 503)
+            self.assertEqual(r_plus_503.json()["detail"]["code"], "ROUTE_RUNTIME_UNAVAILABLE")
+
     def test_cycles_runner_verifies_frame_hashes_and_glb(self):
         from routes.cycles import CyclesManifest, run_cycles_dual_layer
         with tempfile.TemporaryDirectory() as tmp:

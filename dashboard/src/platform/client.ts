@@ -50,3 +50,5 @@ export function createReadClient(sdk: AppSDK, domain: 'project' | 'world') {
   }
   return { call, dispose }
 }
+
+export { createStageClient, StageRequestError, STAGE_ACTION_ROUTES } from './stage-client.ts'

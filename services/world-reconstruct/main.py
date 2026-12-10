@@ -34,6 +34,34 @@ class ReconstructRequest(BaseModel):
     max_points: int = 250_000
 
 
+class StageReplayPlanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    replay_job_id: str = Field(min_length=1, max_length=128)
+    organization_id: str = Field(min_length=1, max_length=128)
+    project_id: str = Field(min_length=1, max_length=128)
+    requested_by: str = Field(min_length=1, max_length=128)
+    take_id: str = Field(min_length=1, max_length=128)
+    take_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    take_artifact: dict[str, Any]
+    idempotency_key: str = Field(min_length=1, max_length=256)
+    request_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    look_reproducibility: str
+    quality_profile: str = "master"
+    runtime_slot: str = Field(min_length=1, max_length=64)
+    await_l1_release: bool = False
+    cycles: dict[str, Any]
+    dlss5_manifest: dict[str, Any] | None = None
+    set_revision_id: str = Field(min_length=1, max_length=128)
+    scene_glb_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    stage_rig_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    frame_count: int = Field(ge=1, le=3600)
+    fps: int = 24
+    manual_ev100: float = 0.0
+    view_transform: str = "AgX_Base_sRGB"
+    working_space: str = "Linear_Rec709"
+    forbid_ue5_assets: bool = True
+
+
 def read_gpu_runtime_identity() -> dict[str, Any]:
     """Read real container/pod/boot/supervisor identity for station-runtime 6-tuple fence proof."""
     pod_uid = os.environ.get("POD_UID", "").strip()
@@ -232,6 +260,8 @@ def create_app(
     enforce_lease = require_lease if require_lease is not None else (os.environ.get("REQUIRE_STATION_LEASE", "1") != "0")
     tasks: dict[str, dict[str, Any]] = {}
     idem_index: dict[tuple[str, str], str] = {}
+    replay_jobs: dict[str, dict[str, Any]] = {}
+    replay_idem: dict[tuple[str, str, str], dict[str, Any]] = {}
     gpu_epoch = {"n": 0}
 
     @app.get("/health")
@@ -250,6 +280,67 @@ def create_app(
     @app.get("/internal/gpu-identity")
     def gpu_identity() -> dict[str, Any]:
         return read_gpu_runtime_identity()
+
+    @app.post("/internal/v1/world/stage-replay/jobs")
+    def submit_stage_replay_job(
+        plan: StageReplayPlanRequest,
+        authorization: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        expected_tok = os.environ.get("WORLD_STAGE_REPLAY_TOKEN", "").strip()
+        if expected_tok and authorization != f"Bearer {expected_tok}":
+            raise HTTPException(status_code=403, detail={"code": "PERMISSION_DENIED"})
+        if idempotency_key and idempotency_key != plan.idempotency_key:
+            raise HTTPException(status_code=400, detail={"code": "IDEMPOTENCY_KEY_MISMATCH"})
+        if plan.look_reproducibility not in {"l2_raw_cycles", "l2_cycles_plus_dlss5"}:
+            raise HTTPException(status_code=422, detail={"code": "INVALID_LOOK_REPRODUCIBILITY"})
+        if not plan.forbid_ue5_assets or plan.cycles.get("width") != 1920 or plan.cycles.get("height") != 1080 or plan.cycles.get("samples") != 4096:
+            raise HTTPException(status_code=422, detail={"code": "INVALID_CYCLES_MASTER_SPEC"})
+
+        idem_key = (plan.organization_id, plan.project_id, plan.idempotency_key)
+        if idem_key in replay_idem:
+            existing = replay_idem[idem_key]
+            if existing["request_digest"] != plan.request_digest:
+                raise HTTPException(status_code=409, detail={"code": "IDEMPOTENCY_CONFLICT"})
+            return {"replay_job_id": existing["replay_job_id"], "status": existing["status"]}
+
+        if plan.look_reproducibility == "l2_cycles_plus_dlss5":
+            if not plan.dlss5_manifest or plan.dlss5_manifest.get("mode") != "take_sequence":
+                raise HTTPException(status_code=422, detail={"code": "MISSING_TAKE_SEQUENCE_MANIFEST"})
+            track = plan.dlss5_manifest.get("enhancer_track") or []
+            if len(track) != plan.frame_count:
+                raise HTTPException(status_code=422, detail={"code": "ENHANCER_TRACK_FRAME_MISMATCH"})
+            # Fail closed: never silently downgrade l2_cycles_plus_dlss5 to raw Cycles
+            dlss5_service_url = os.environ.get("WORLD_DLSS5_URL", "").strip()
+            if default_dlss is None and not dlss5_service_url:
+                raise HTTPException(
+                    status_code=503,
+                    detail={"code": "ROUTE_RUNTIME_UNAVAILABLE", "message": "offline DLSS 5 runtime is not available"},
+                )
+
+        status = "queued_awaiting_l1_release" if plan.await_l1_release else "queued"
+        job_dir = ws_root / "stage_replays" / plan.replay_job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        record = {
+            "replay_job_id": plan.replay_job_id,
+            "status": status,
+            "organization_id": plan.organization_id,
+            "project_id": plan.project_id,
+            "take_id": plan.take_id,
+            "take_sha256": plan.take_sha256,
+            "idempotency_key": plan.idempotency_key,
+            "request_digest": plan.request_digest,
+            "look_reproducibility": plan.look_reproducibility,
+            "await_l1_release": plan.await_l1_release,
+            "frame_count": plan.frame_count,
+            "fps": plan.fps,
+            "cycles": plan.cycles,
+            "dlss5_manifest": plan.dlss5_manifest,
+        }
+        (job_dir / "replay_plan.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        replay_jobs[plan.replay_job_id] = record
+        replay_idem[idem_key] = record
+        return {"replay_job_id": plan.replay_job_id, "status": status}
 
     @app.post("/v1/reconstruct")
     def reconstruct(

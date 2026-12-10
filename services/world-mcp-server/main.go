@@ -289,6 +289,19 @@ func runServe(ctx context.Context) error {
 		dlss:         dlssClient,
 		dlssScaler:   dlssScaler,
 	}
+	stage, err := stageFromEnv(pool, projects, artifacts)
+	if err != nil {
+		return err
+	}
+	replay, err := NewHTTPStageReplayExecutor(os.Getenv("WORLD_STAGE_REPLAY_URL"), os.Getenv("WORLD_STAGE_REPLAY_TOKEN"), os.Getenv("WORLD_STAGE_REPLAY_CA_FILE"),
+		opDlss5URL, os.Getenv("WORLD_DLSS5_URL"))
+	if err != nil {
+		return err
+	}
+	var replayExec StageReplayExecutor
+	if replay != nil {
+		replayExec = replay
+	}
 	srv, err := NewServer(ServerConfig{
 		Store:             store,
 		Projects:          projects,
@@ -303,6 +316,9 @@ func runServe(ctx context.Context) error {
 			"route_b": op3dgsURL,
 			"route_c": opDlss5URL,
 		},
+		Stage:         stage,
+		StageReplay:   replayExec,
+		StageOpenWait: defaultStageOpenWait,
 	})
 	if err != nil {
 		return err
@@ -402,8 +418,12 @@ func runServe(ctx context.Context) error {
 		defer mcpSrv.Close()
 	}
 
-	regTools := make([]mcpregistration.ToolDefinition, 0, 5)
-	for _, t := range world.ReconstructMCPTools() {
+	if stage != nil {
+		go stage.Run(ctx, time.Second)
+	}
+
+	regTools := make([]mcpregistration.ToolDefinition, 0, 14)
+	for _, t := range world.WorldMCPTools() {
 		regTools = append(regTools, mcpregistration.ToolDefinition{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema})
 	}
 	instID := strings.TrimSpace(os.Getenv("WORLD_MCP_INSTALLATION_ID"))

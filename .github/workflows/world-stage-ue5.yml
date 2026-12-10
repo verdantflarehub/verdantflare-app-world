@@ -1,0 +1,64 @@
+name: World Stage UE5
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [release]
+    paths:
+      - services/world-stage-ue5/**
+      - .github/workflows/world-stage-ue5.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: world-stage-ue5-release
+  cancel-in-progress: false
+
+env:
+  REGISTRY_ENDPOINT: ${{ secrets.REGISTRY_ENDPOINT_ALIYUN }}
+  IMAGE_NAME: wod/verdantflare-app
+
+jobs:
+  image:
+    name: Build and publish world-stage-ue5
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Configure release destination
+        id: image
+        shell: bash
+        run: |
+          set -euo pipefail
+          endpoint="${REGISTRY_ENDPOINT%/}"
+          version="$(tr -d '\r\n' < services/world-stage-ue5/VERSION)"
+          [[ "$endpoint" =~ ^[a-zA-Z0-9.-]+(:[0-9]+)?$ ]] || exit 1
+          [[ "$version" =~ ^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$ ]] || exit 1
+          echo "endpoint=$endpoint" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$endpoint/$IMAGE_NAME:world-stage-ue5-v$version" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ steps.image.outputs.endpoint }}
+          username: ${{ secrets.REGISTRY_USER_ALIYUN }}
+          password: ${{ secrets.REGISTRY_PASSWORD_ALIYUN }}
+      - name: Refuse an existing release tag
+        env:
+          IMAGE: ${{ steps.image.outputs.tag }}
+        run: bash scripts/check-image-absent.sh
+      - name: Build and publish versioned image
+        uses: docker/build-push-action@v6
+        with:
+          context: services/world-stage-ue5
+          push: true
+          platforms: linux/amd64
+          tags: ${{ steps.image.outputs.tag }}
+          build-args: APP_VERSION=${{ steps.image.outputs.version }}
+          cache-from: type=gha,scope=world-stage-ue5
+          cache-to: type=gha,mode=max,scope=world-stage-ue5
+          provenance: false
+          sbom: false

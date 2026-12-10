@@ -5,4 +5,5 @@
 coverage*
 /.go-cache
 __pycache__
+.pytest_cache
 *.pyc

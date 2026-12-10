@@ -32,6 +32,37 @@ var reconstructToolNames = map[string]bool{
 	"world.publish":     true,
 }
 
+// StageToolRoutes maps every L1 live-stage MCP tool to its explicit private
+// world-mcp-server route. The mapping is spelled out because
+// world.stage.enhancer.set contains three dots; no implicit dot-to-slash
+// conversion is allowed.
+var StageToolRoutes = map[string]string{
+	"world.stage.open":            "/internal/v1/world/stage/open",
+	"world.stage.status":          "/internal/v1/world/stage/status",
+	"world.stage.control_light":   "/internal/v1/world/stage/control_light",
+	"world.stage.sequence_lights": "/internal/v1/world/stage/sequence_lights",
+	"world.stage.set_camera":      "/internal/v1/world/stage/set_camera",
+	"world.stage.enhancer.set":    "/internal/v1/world/stage/enhancer/set",
+	"world.stage.record_take":     "/internal/v1/world/stage/record_take",
+	"world.stage.close":           "/internal/v1/world/stage/close",
+	"world.stage.replay_render":   "/internal/v1/world/stage/replay_render",
+}
+
+// StageHTTPActions are the twelve same-origin stage facade actions served by
+// app-world (POST /api/v1/world/stage/{action}) and executed by
+// world-mcp-server (POST /internal/v1/world/stage/{action}). The three WebRTC
+// signaling actions have no MCP tool.
+var StageHTTPActions = []string{
+	"open", "status", "control_light", "sequence_lights", "set_camera", "enhancer/set",
+	"webrtc/session", "webrtc/ice", "webrtc/close", "record_take", "close", "replay_render",
+}
+
+// worldMCPOwned reports whether a tool belongs exclusively to world-mcp.
+func worldMCPOwned(name string) bool {
+	_, stage := StageToolRoutes[name]
+	return reconstructToolNames[name] || stage
+}
+
 func allEmbeddedMCPTools() []MCPTool {
 	var tools []MCPTool
 	if json.Unmarshal(generatedTools, &tools) != nil {
@@ -41,12 +72,13 @@ func allEmbeddedMCPTools() []MCPTool {
 }
 
 // MCPTools returns only app-world's content and review tools. Reconstruction
-// job tools belong exclusively to the independent world-mcp application.
+// job tools and world.stage.* tools belong exclusively to the independent
+// world-mcp application.
 func MCPTools() []MCPTool {
 	all := allEmbeddedMCPTools()
 	out := make([]MCPTool, 0, len(all))
 	for _, tool := range all {
-		if !reconstructToolNames[tool.Name] {
+		if !worldMCPOwned(tool.Name) {
 			out = append(out, tool)
 		}
 	}
@@ -64,6 +96,24 @@ func ReconstructMCPTools() []MCPTool {
 		}
 	}
 	return out
+}
+
+// StageMCPTools returns the nine world.stage.* tools owned by world-mcp-server.
+func StageMCPTools() []MCPTool {
+	all := allEmbeddedMCPTools()
+	out := make([]MCPTool, 0, len(StageToolRoutes))
+	for _, tool := range all {
+		if _, ok := StageToolRoutes[tool.Name]; ok {
+			out = append(out, tool)
+		}
+	}
+	return out
+}
+
+// WorldMCPTools returns every tool registered by world-mcp-server: the five
+// reconstruction job tools followed by the nine stage tools.
+func WorldMCPTools() []MCPTool {
+	return append(ReconstructMCPTools(), StageMCPTools()...)
 }
 
 // MCPHandler shares HTTP parsing and persistent operations.

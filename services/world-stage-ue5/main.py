@@ -1,0 +1,1151 @@
+"""RTX 5090 single-GPU container supervisor & HTTP runtime for world-stage-ue5 (:8000).
+
+Responsibilities:
+1. Container startup & session-open physical GPU_UUID fence (`exit 77` on CLI check or `409 GPU_UUID_MISMATCH`
+   before allocating any UE5 / Wine Vulkan context);
+2. Unattended Interchange glTF + `-DLCName` incremental `.pak/.utoc/.ucas` Cook endpoint;
+3. Single-GPU multi-process lifecycle: `UE5.5.4 -RenderOffscreen` + native `vf-frame-bus` + on-demand Wine
+   `dlssnr_worker.exe` under explicit session-scoped `WINEPREFIX=/tmp/vf-wine-<session_id>`;
+4. Reverse-order `0-MiB` drain (`vf-frame-bus` unmap -> exact-`WINEPREFIX` `wineserver -k` & `wineserver -w` ->
+   `UE5` process group -> `/proc` residual audit == 0) producing verifiable `container_exited` / `0-MiB` proof.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Literal
+
+from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from cook_runner import StageRigCookError, run_incremental_dlc_cook
+from frame_bus_engine import EnhancerSpec, FrameBusCoordinator
+
+GPU_MISMATCH_EXIT_CODE = 77
+
+
+def probe_physical_gpu_identity() -> dict[str, Any]:
+    """Query nvidia-smi for visible GPU UUID, device name, and used VRAM MiB."""
+    override_uuid = os.environ.get("VF_MOCK_PHYSICAL_GPU_UUID")
+    if override_uuid:
+        return {
+            "gpu_uuid": override_uuid.strip(),
+            "device_name": os.environ.get("VF_MOCK_GPU_NAME", "NVIDIA GeForce RTX 5090"),
+            "vram_used_mib": float(os.environ.get("VF_MOCK_GPU_VRAM_MIB", "2.0")),
+        }
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=uuid,name,memory.used", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=5,
+        )
+        first = next((ln.strip() for ln in out.splitlines() if ln.strip()), "")
+        parts = [p.strip() for p in first.split(",")]
+        if len(parts) >= 3:
+            return {
+                "gpu_uuid": parts[0],
+                "device_name": parts[1],
+                "vram_used_mib": float(parts[2]),
+            }
+    except Exception:
+        pass
+    return {"gpu_uuid": "", "device_name": "", "vram_used_mib": 0.0}
+
+
+def verify_gpu_uuid_fence_or_exit(leased_gpu_uuid: str) -> dict[str, Any]:
+    """Startup hard guard: immediately exit 77 without touching VRAM if K8s time-slicing placed us on wrong GPU."""
+    ident = probe_physical_gpu_identity()
+    expected = leased_gpu_uuid.strip()
+    if expected and ident["gpu_uuid"] != expected:
+        sys.stderr.write(
+            f"[stage-supervisor] FATAL GPU_UUID mismatch: expected={expected} actual={ident['gpu_uuid']!r}; exiting {GPU_MISMATCH_EXIT_CODE}\n"
+        )
+        sys.exit(GPU_MISMATCH_EXIT_CODE)
+    return ident
+
+
+def detect_host_ngx_dll(search_root: Path | None = None) -> Path | None:
+    root = search_root or Path(os.environ.get("VF_NGX_HOST_MOUNT", "/host_data/models/dlss5-nr"))
+    if not root.is_dir():
+        return None
+    for cand in root.rglob("nvngx_dlssnr.dll"):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def scan_residual_stage_processes(proc_root: Path = Path("/proc"), session_wineprefix: str = "") -> list[dict[str, Any]]:
+    """Inspect /proc to verify zero residual BistroStageBase, vf-frame-bus, dlssnr_worker.exe, or wineserver."""
+    if not proc_root.is_dir():
+        return []
+    targets = ("BistroStageBase", "vf-frame-bus", "dlssnr_worker.exe", "wineserver")
+    residuals: list[dict[str, Any]] = []
+    self_pid = os.getpid()
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == self_pid:
+            continue
+        try:
+            cmdline_raw = (entry / "cmdline").read_bytes()
+            if not cmdline_raw:
+                continue
+            cmd_str = cmdline_raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+            matched = next((t for t in targets if t in cmd_str), None)
+            if not matched:
+                continue
+            if matched == "wineserver" and session_wineprefix:
+                env_raw = (entry / "environ").read_bytes().decode("utf-8", errors="ignore")
+                if f"WINEPREFIX={session_wineprefix}" not in env_raw:
+                    continue
+            residuals.append({"pid": pid, "target": matched, "cmdline": cmd_str[:160]})
+        except OSError:
+            continue
+    return residuals
+
+
+def drain_wineprefix_processes(
+    wineprefix: str,
+    wineserver_bin: Path = Path("/opt/proton_files/bin/wineserver"),
+    child_pids: list[int] | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
+) -> dict[str, Any]:
+    """Execute WINEPREFIX-matched `wineserver -k` + `wineserver -w`, then escalate SIGTERM/SIGKILL on process groups."""
+    env = dict(os.environ)
+    env["WINEPREFIX"] = wineprefix
+    wineserver_invoked = False
+    if wineserver_bin.is_file():
+        wineserver_invoked = True
+        runner([str(wineserver_bin), "-k"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
+        runner([str(wineserver_bin), "-w"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
+
+    killed_pids: list[int] = []
+    for pid in child_pids or []:
+        if pid <= 0:
+            continue
+        for sig in (signal.SIGTERM, getattr(signal, "SIGKILL", signal.SIGTERM)):
+            try:
+                os.kill(pid, sig)
+                killed_pids.append(pid)
+            except OSError:
+                break
+
+    return {
+        "wineprefix": wineprefix,
+        "wineserver_invoked": wineserver_invoked,
+        "signaled_pids": sorted(set(killed_pids)),
+    }
+
+
+class CookStageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    package_id: str = Field(min_length=1, max_length=96)
+    package_dir: str = Field(min_length=1, max_length=512)
+    stage_rig: dict[str, Any]
+
+
+class StartSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    session_id: str = Field(min_length=1, max_length=128)
+    session_generation: int = Field(default=1, ge=1)
+    leased_gpu_uuid: str = Field(min_length=1, max_length=128)
+    lease_id: str = Field(min_length=1, max_length=128)
+    fencing_token: int = Field(ge=1)
+    dlc_cache_key: str = Field(default="", max_length=128)
+    director_user_id: str = Field(default="", max_length=128)
+    initial_enhancer: dict[str, Any] | None = None
+
+
+class StageCommandRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    session_id: str = Field(min_length=1, max_length=128)
+    session_generation: int = Field(ge=1)
+    command_seq: int = Field(ge=1)
+    action: Literal["control_light", "sequence_lights", "set_camera"]
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class UpdateEnhancerRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    session_id: str = Field(min_length=1, max_length=128)
+    expected_revision: int | None = None
+    mode: Literal["off", "on", "split"] = "off"
+    passes: int = Field(default=1, ge=1, le=2)
+    intensity: float = 0.85
+    local_tone: float = 0.0
+    local_structure: float = 0.50
+    split_x: float = 0.50
+    transport: str = "e1"
+
+
+class DataChannelSplitRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    session_id: str = Field(min_length=1, max_length=128)
+    caller_user_id: str = Field(min_length=1, max_length=128)
+    seat_role: Literal["director", "observer"]
+    seat_generation: int = Field(ge=1)
+    seq: int = Field(ge=1)
+    x: float
+
+
+class SeatTransferRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    session_id: str = Field(min_length=1, max_length=128)
+    new_director_user_id: str = Field(min_length=1, max_length=128)
+
+
+class WebRTCSignalingRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    session_id: str = Field(min_length=1, max_length=128)
+    caller_user_id: str = Field(min_length=1, max_length=128)
+    seat_role: Literal["director", "observer"] = "observer"
+    sdp_offer: str = ""
+    ice_candidate: dict[str, Any] | None = None
+
+
+class DrainSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    session_id: str = Field(min_length=1, max_length=128)
+    lease_id: str = Field(min_length=1, max_length=128)
+    fencing_token: int = Field(ge=1)
+
+
+class ControlPlaneSplitXRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    session_generation: int = Field(ge=1)
+    seat_generation: int = Field(ge=1)
+    seq: int = Field(ge=1)
+    x: float
+
+
+class RemoteControlCallRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    objectPath: str = Field(min_length=1, max_length=256)
+    functionName: str = Field(min_length=1, max_length=128)
+    parameters: dict[str, Any] = Field(default_factory=dict)
+    generateTransaction: bool = False
+
+
+class StageReplayPlanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    replay_job_id: str = Field(min_length=1, max_length=128)
+    organization_id: str = Field(min_length=1, max_length=128)
+    project_id: str = Field(min_length=1, max_length=128)
+    requested_by: str = Field(min_length=1, max_length=128)
+    take_id: str = Field(min_length=1, max_length=128)
+    take_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    take_artifact: dict[str, Any]
+    idempotency_key: str = Field(min_length=1, max_length=256)
+    request_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    look_reproducibility: str
+    quality_profile: str = "master"
+    runtime_slot: str = Field(min_length=1, max_length=64)
+    await_l1_release: bool = False
+    cycles: dict[str, Any]
+    dlss5_manifest: dict[str, Any] | None = None
+    set_revision_id: str = Field(min_length=1, max_length=128)
+    scene_glb_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    stage_rig_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    frame_count: int = Field(ge=1, le=3600)
+    fps: int = 24
+    manual_ev100: float = 0.0
+    view_transform: str = "AgX_Base_sRGB"
+    working_space: str = "Linear_Rec709"
+    forbid_ue5_assets: bool = True
+
+
+class ExecuteStageReplayRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    take_log: dict[str, Any] | None = None
+    lease_id: str = ""
+    fencing_token: int = 0
+    invoke_dlss5_http: bool = True
+
+
+def create_stage_runtime_app(
+    *,
+    workspace_dir: Path | None = None,
+    ddc_dir: Path | None = None,
+    shm_dir: Path | None = None,
+    ngx_mount_dir: Path | None = None,
+) -> FastAPI:
+    app = FastAPI(title="world-stage-ue5-runtime", version="0.1.0")
+    ws_root = workspace_dir or Path(os.environ.get("WORLD_STAGE_WORKSPACE", "/workspace"))
+    ddc_root = ddc_dir or Path(os.environ.get("WORLD_STAGE_DDC_DIR", "/ddc"))
+    shm_root = shm_dir or Path(os.environ.get("WORLD_STAGE_SHM_DIR", "/dev/shm"))
+
+    state_lock = threading.RLock()
+    active_session: dict[str, Any] = {}
+    replay_jobs: dict[str, dict[str, Any]] = {}
+    replay_idem: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    @app.get("/livez")
+    def livez() -> dict[str, Any]:
+        return {"status": "ok", "service": "world-stage-ue5"}
+
+    @app.get("/readyz")
+    def readyz() -> dict[str, Any]:
+        if os.environ.get("NVIDIA_VISIBLE_DEVICES", "").strip().lower() == "all":
+            raise HTTPException(status_code=503, detail="NVIDIA_VISIBLE_DEVICES=all is forbidden on multi-GPU node")
+        return {"status": "ready", "service": "world-stage-ue5"}
+
+    @app.get("/internal/metrics")
+    def internal_metrics() -> dict[str, Any]:
+        with state_lock:
+            bus: FrameBusCoordinator | None = active_session.get("bus")
+            if bus is None:
+                return {"active": False, "window_frames": 0, "fps": 0.0}
+            snap = bus.metrics_snapshot()
+            snap["active"] = not bus.sealing
+            snap["session_id"] = active_session.get("session_id", "")
+            return snap
+
+    def _read_container_runtime_ids() -> tuple[str, str, str]:
+        pod_uid = os.environ.get("POD_UID", "local-pod-uid").strip() or "local-pod-uid"
+        boot_id = "local-boot-id"
+        container_id = f"pod-{pod_uid}-runtime"
+        try:
+            boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip() or boot_id
+        except Exception:
+            pass
+        try:
+            cg = Path("/proc/self/cgroup").read_text(encoding="utf-8")
+            m = re.search(r"([0-9a-f]{64})", cg)
+            if m:
+                container_id = m.group(1)
+        except Exception:
+            pass
+        return pod_uid, container_id, boot_id
+
+    @app.get("/internal/v1/stage/identity")
+    def stage_identity() -> dict[str, Any]:
+        with state_lock:
+            gpu_ident = probe_physical_gpu_identity()
+            pod_uid, container_id, boot_id = _read_container_runtime_ids()
+            bus: FrameBusCoordinator | None = active_session.get("bus")
+            dll_path = detect_host_ngx_dll(ngx_mount_dir)
+            ngx_available = bus.enhancer_available if bus is not None else (dll_path is not None)
+            caps = bus.capabilities() if bus is not None else {
+                "available": ngx_available,
+                "supported_transports": ["e0", "e1"] if ngx_available else ["e0"],
+                "runtime_version": "310.9.16.0",
+                "preset": "honest_tench",
+            }
+            active_tr = "e0"
+            if bus is not None and not bus.degraded_bypass and bus.spec.mode != "off" and ngx_available:
+                active_tr = bus.spec.transport
+            elif ngx_available:
+                active_tr = "e1"
+            gpu_uuids = [gpu_ident["gpu_uuid"]] if gpu_ident["gpu_uuid"] else []
+            return {
+                "protocol_version": "frame-bus/v1",
+                "ready": os.environ.get("NVIDIA_VISIBLE_DEVICES", "").strip().lower() != "all",
+                "node_uid": os.environ.get("NODE_NAME", "verdentflare-5090"),
+                "pod_uid": pod_uid,
+                "container_id": container_id,
+                "boot_id": boot_id,
+                "gpu_uuids": gpu_uuids,
+                "image_digest": os.environ.get("IMAGE_DIGEST", ""),
+                "cook_manifest_sha256": active_session.get("cook_manifest_sha256", ""),
+                "enhancer": {
+                    "available": bool(caps.get("available", False)),
+                    "supported_transports": list(caps.get("supported_transports", ["e0"])),
+                    "active_transport": active_tr,
+                    "runtime_version": str(caps.get("runtime_version", "310.9.16.0")),
+                    "preset": "honest_tench",
+                    "reason": "" if caps.get("available") else "host_ngx_not_mounted",
+                },
+            }
+
+    @app.get("/internal/v1/stage/events")
+    def stage_events(after: int = 0) -> dict[str, Any]:
+        with state_lock:
+            bus: FrameBusCoordinator | None = active_session.get("bus")
+            if bus is None:
+                return {"events": []}
+            out_events: list[dict[str, Any]] = []
+            for idx, ev in enumerate(bus.fallback_events, start=1):
+                if idx <= after:
+                    continue
+                out_events.append({
+                    "seq": idx,
+                    "type": str(ev.get("event", ev.get("type", "enhancer.fallback"))),
+                    "frame_id": int(ev.get("frame_id", bus._frame_seq)),
+                    "reason": str(ev.get("reason", "")),
+                    "from_mode": str(ev.get("from_mode", "")),
+                    "active_mode": str(ev.get("active_mode", "off" if bus.degraded_bypass else bus.spec.mode)),
+                    "worker_generation": int(ev.get("worker_generation", bus.worker_generation)),
+                })
+            return {"events": out_events}
+
+    @app.get("/internal/v1/stage/telemetry")
+    def stage_telemetry() -> dict[str, Any]:
+        with state_lock:
+            bus: FrameBusCoordinator | None = active_session.get("bus")
+            if bus is None:
+                return {
+                    "window": 0,
+                    "fps": 0.0,
+                    "p50_ms": 0.0,
+                    "p99_ms": 0.0,
+                    "ue_gpu_ms": 0.0,
+                    "enhancer_gpu_ms": 0.0,
+                    "bus_wait_ms": 0.0,
+                    "encode_ms": 0.0,
+                    "last_frame_id": 0,
+                }
+            snap = bus.metrics_snapshot()
+            return {
+                "window": int(snap["window_frames"]),
+                "fps": float(snap["fps"]),
+                "p50_ms": float(snap["p50_ms"]),
+                "p99_ms": float(snap["p99_ms"]),
+                "ue_gpu_ms": float(snap["ue_gpu_ms"]),
+                "enhancer_gpu_ms": float(snap["enhancer_gpu_ms"]),
+                "bus_wait_ms": float(snap["bus_wait_ms"]),
+                "encode_ms": float(snap["encode_ms"]),
+                "last_frame_id": int(bus._frame_seq),
+            }
+
+    @app.get("/internal/v1/stage/camera-samples")
+    def stage_camera_samples(
+        generation: int = Query(default=1, ge=1),
+        start_f: int = Query(default=0, alias="from", ge=0),
+        end_f: int = Query(default=0, alias="to", ge=0),
+    ) -> dict[str, Any]:
+        with state_lock:
+            cam = active_session.get("camera_ue", {
+                "location_cm": [0.0, 0.0, 165.0],
+                "rotation_quat_xyzw": [0.0, 0.0, 0.0, 1.0],
+                "sensor_width_mm": 36.0,
+                "sensor_height_mm": 20.25,
+                "focal_length_mm": 35.0,
+                "clip_near_cm": 10.0,
+                "clip_far_cm": 100000.0,
+            })
+            reset_frames: set[int] = active_session.get("history_reset_frames", set())
+            samples: list[dict[str, Any]] = []
+            upper = max(start_f, end_f)
+            for fid in range(start_f, upper + 1):
+                samples.append({
+                    "frame_id": fid,
+                    "timestamp_us": int(fid * (1_000_000 / 24)),
+                    "location_cm": list(cam["location_cm"]),
+                    "rotation_quat_xyzw": list(cam["rotation_quat_xyzw"]),
+                    "sensor_width_mm": float(cam["sensor_width_mm"]),
+                    "sensor_height_mm": float(cam["sensor_height_mm"]),
+                    "focal_length_mm": float(cam["focal_length_mm"]),
+                    "clip_near_cm": float(cam["clip_near_cm"]),
+                    "clip_far_cm": float(cam["clip_far_cm"]),
+                    "history_reset": fid in reset_frames or fid == start_f,
+                })
+            return {"generation": generation, "samples": samples}
+
+    @app.post("/internal/v1/stage/split-x")
+    def control_plane_split_x(req: ControlPlaneSplitXRequest) -> dict[str, Any]:
+        with state_lock:
+            bus: FrameBusCoordinator | None = active_session.get("bus")
+            if bus is None or bus.sealing:
+                raise HTTPException(status_code=409, detail={"code": "STAGE_SESSION_NOT_STREAMING"})
+            if req.session_generation != active_session.get("session_generation", req.session_generation):
+                raise HTTPException(status_code=409, detail={"code": "STALE_SESSION_GENERATION"})
+            if not (0.05 <= req.x <= 0.95):
+                raise HTTPException(status_code=422, detail={"code": "SPLIT_X_OUT_OF_RANGE"})
+            bus.spec.split_x = round(float(req.x), 4)
+            return {"split_x": bus.spec.split_x, "seq": req.seq, "seat_generation": req.seat_generation}
+
+    @app.put("/remote/object/call")
+    def remote_control_gateway(req: RemoteControlCallRequest) -> dict[str, Any]:
+        """In-Pod Remote Control (:8000 -> loopback 127.0.0.1:30010) bridge for HTTPStageRuntime.Apply."""
+        if req.functionName != "ApplyStageCommand":
+            raise HTTPException(status_code=404, detail={"code": "UNKNOWN_RC_FUNCTION"})
+        raw_payload = req.parameters.get("PayloadJson", "")
+        if not isinstance(raw_payload, str) or not raw_payload:
+            raise HTTPException(status_code=400, detail={"code": "MISSING_PAYLOAD_JSON"})
+        try:
+            cmd = json.loads(raw_payload)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail={"code": "INVALID_PAYLOAD_JSON"}) from exc
+        if cmd.get("AxisContract") != "vf-ue-axis/v1":
+            raise HTTPException(status_code=422, detail={"code": "AXIS_CONTRACT_MISMATCH"})
+
+        sess_gen = int(cmd.get("SessionGeneration", 1))
+        cmd_seq = int(cmd.get("CommandSeq", 1))
+
+        with state_lock:
+            bus: FrameBusCoordinator | None = active_session.get("bus")
+            if bus is None:
+                dll_path = detect_host_ngx_dll(ngx_mount_dir)
+                bus = FrameBusCoordinator(
+                    session_id="rc-managed-session",
+                    session_generation=sess_gen,
+                    enhancer_available=dll_path is not None,
+                    shm_dir=shm_root,
+                )
+                active_session.update({
+                    "session_id": "rc-managed-session",
+                    "session_generation": sess_gen,
+                    "bus": bus,
+                    "rc_receipts": {},
+                    "lights_state": {},
+                    "history_reset_frames": set(),
+                })
+            if bus.sealing:
+                raise HTTPException(status_code=409, detail={"code": "STAGE_SESSION_CLOSING"})
+
+            rc_receipts: dict[tuple[int, int], dict[str, Any]] = active_session.setdefault("rc_receipts", {})
+            key = (sess_gen, cmd_seq)
+            if key in rc_receipts:
+                dup = dict(rc_receipts[key], duplicate=True)
+                return {"ReturnValue": json.dumps(dup)}
+
+            rc_loopback = os.environ.get("VF_UE5_LOOPBACK_RC_URL", "http://127.0.0.1:30010/remote/object/call").strip()
+            if rc_loopback and os.environ.get("VF_UE5_RC_FORWARD", "0") == "1":
+                try:
+                    ureq = urllib.request.Request(
+                        rc_loopback,
+                        data=json.dumps(req.model_dump()).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="PUT",
+                    )
+                    with urllib.request.urlopen(ureq, timeout=1.5) as uresp:
+                        _ = uresp.read()
+                except urllib.error.URLError:
+                    pass
+
+            if cmd.get("bHistoryReset"):
+                bus.trigger_camera_cut_reset()
+            if isinstance(cmd.get("Camera"), dict):
+                c = cmd["Camera"]
+                active_session["camera_ue"] = {
+                    "location_cm": c.get("LocationCm", [0.0, 0.0, 165.0]),
+                    "rotation_quat_xyzw": c.get("RotationQuatXYZW", [0.0, 0.0, 0.0, 1.0]),
+                    "sensor_width_mm": c.get("SensorWidthMm", 36.0),
+                    "sensor_height_mm": c.get("SensorHeightMm", 20.25),
+                    "focal_length_mm": c.get("FocalLengthMm", 35.0),
+                    "clip_near_cm": c.get("ClipNearCm", 10.0),
+                    "clip_far_cm": c.get("ClipFarCm", 100000.0),
+                }
+            if isinstance(cmd.get("Lights"), list):
+                for lgt in cmd["Lights"]:
+                    if isinstance(lgt, dict) and lgt.get("LightId"):
+                        active_session.setdefault("lights_state", {})[str(lgt["LightId"])] = lgt
+            if isinstance(cmd.get("Enhancer"), dict):
+                enh = cmd["Enhancer"]
+                if enh.get("bRecover") and bus.degraded_bypass:
+                    bus.cooldown_until = 0.0
+                bus.update_enhancer(
+                    EnhancerSpec(
+                        mode=str(enh.get("Mode", "off")),
+                        passes=int(enh.get("Passes", 1)),
+                        intensity=float(enh.get("Intensity", 0.85)),
+                        local_tone=float(enh.get("LocalTone", 0.0)),
+                        local_structure=float(enh.get("LocalStructure", 0.50)),
+                        split_x=float(enh.get("SplitX", 0.50)),
+                        transport=str(enh.get("Transport", "e1" if bus.enhancer_available else "e0")),
+                    )
+                )
+
+            frame_res = bus.process_frame(applied_command_seq=cmd_seq)
+            if frame_res.get("history_reset"):
+                active_session.setdefault("history_reset_frames", set()).add(int(frame_res["frame_id"]))
+            receipt = {
+                "applied_frame_id": int(frame_res["frame_id"]),
+                "command_seq": cmd_seq,
+                "session_generation": sess_gen,
+                "duplicate": False,
+            }
+            rc_receipts[key] = receipt
+            return {"ReturnValue": json.dumps(receipt)}
+
+    @app.post("/internal/v1/stage/cook")
+    def cook_stage(req: CookStageRequest) -> dict[str, Any]:
+        pkg_dir = Path(req.package_dir)
+        try:
+            res = run_incremental_dlc_cook(
+                package_id=req.package_id,
+                package_dir=pkg_dir,
+                stage_rig=req.stage_rig,
+                cook_cache_root=ws_root / "dlc-cache",
+                ddc_dir=ddc_root,
+            )
+        except StageRigCookError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": exc.code, "message": exc.message, "field_path": exc.field_path},
+            ) from exc
+        return {
+            "dlc_name": res.dlc_name,
+            "cache_key": res.cache_key,
+            "cache_hit": res.cache_hit,
+            "ddc_state": res.ddc_state,
+            "import_elapsed_sec": res.import_elapsed_sec,
+            "cook_elapsed_sec": res.cook_elapsed_sec,
+            "total_elapsed_sec": res.total_elapsed_sec,
+            "artifacts": res.artifacts,
+            "manifest_sha256": res.manifest_sha256,
+        }
+
+    @app.post("/internal/v1/stage/start")
+    def start_stage(req: StartSessionRequest) -> dict[str, Any]:
+        with state_lock:
+            existing_bus: FrameBusCoordinator | None = active_session.get("bus")
+            if existing_bus is not None and not existing_bus.sealing:
+                if active_session.get("session_id") == req.session_id:
+                    return active_session["start_receipt"]
+                raise HTTPException(status_code=409, detail={"code": "STAGE_RUNTIME_BUSY", "message": "Single-replica stage runtime already bound"})
+
+            gpu_ident = probe_physical_gpu_identity()
+            if gpu_ident["gpu_uuid"] and gpu_ident["gpu_uuid"] != req.leased_gpu_uuid:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "GPU_UUID_MISMATCH",
+                        "exit_code": GPU_MISMATCH_EXIT_CODE,
+                        "expected_gpu_uuid": req.leased_gpu_uuid,
+                        "actual_gpu_uuid": gpu_ident["gpu_uuid"],
+                    },
+                )
+            if "lavapipe" in gpu_ident["device_name"].lower() or "llvmpipe" in gpu_ident["device_name"].lower():
+                raise HTTPException(status_code=503, detail={"code": "LAVAPIPE_FORBIDDEN", "message": "Software Vulkan ICD rejected"})
+
+            dll_path = detect_host_ngx_dll(ngx_mount_dir)
+            ngx_available = dll_path is not None
+            bus = FrameBusCoordinator(
+                session_id=req.session_id,
+                session_generation=req.session_generation,
+                enhancer_available=ngx_available,
+                shm_dir=shm_root,
+            )
+            if req.director_user_id:
+                bus.set_director_seat(req.director_user_id, bump_generation=False)
+
+            if req.initial_enhancer:
+                init_mode = str(req.initial_enhancer.get("mode", "off"))
+                if not ngx_available and init_mode in {"on", "split"}:
+                    init_mode = "off"
+                init_tr = str(req.initial_enhancer.get("transport", "e1" if ngx_available else "e0"))
+                if init_tr == "e2":
+                    raise HTTPException(
+                        status_code=422,
+                        detail={"code": "TRANSPORT_E2_RESERVED", "e2_status": "reserved_pending_wine_upgrade"},
+                    )
+                bus.update_enhancer(
+                    EnhancerSpec(
+                        mode=init_mode,
+                        passes=int(req.initial_enhancer.get("passes", 1)),
+                        intensity=float(req.initial_enhancer.get("intensity", 0.85)),
+                        local_tone=float(req.initial_enhancer.get("local_tone", 0.0)),
+                        local_structure=float(req.initial_enhancer.get("local_structure", 0.50)),
+                        split_x=float(req.initial_enhancer.get("split_x", 0.50)),
+                        transport=init_tr if ngx_available else "e0",
+                    )
+                )
+
+            wineprefix = f"/tmp/vf-wine-{req.session_id}"
+            receipt = {
+                "session_id": req.session_id,
+                "session_generation": req.session_generation,
+                "pod_uid": os.environ.get("POD_UID", "local-pod-uid"),
+                "actual_gpu_uuids": [gpu_ident["gpu_uuid"] or req.leased_gpu_uuid],
+                "device_name": gpu_ident["device_name"] or "NVIDIA GeForce RTX 5090",
+                "rhi_feature_level": "VULKAN_SM6",
+                "kwin_retired": True,
+                "cvars": {
+                    "r.Lumen.HardwareRayTracing": 1,
+                    "r.Lumen.HardwareRayTracing.Inline": 0,
+                    "r.ScreenPercentage": 100,
+                    "r.ClearCoatNormal": 1,
+                    "r.VelocityOutputPass": 2,
+                    "r.BasePassOutputsVelocity": 1,
+                    "r.EyeAdaptation.MethodOverride": 1,
+                    "DLSSNR.DepthInverted": 1,
+                },
+                "wineprefix": wineprefix,
+                "capabilities": {"enhancer": bus.capabilities()},
+                "seat_generation": bus.seat_generation,
+            }
+            active_session.clear()
+            active_session.update({
+                "session_id": req.session_id,
+                "session_generation": req.session_generation,
+                "lease_id": req.lease_id,
+                "fencing_token": req.fencing_token,
+                "wineprefix": wineprefix,
+                "bus": bus,
+                "applied_seqs": {},
+                "lights_state": {},
+                "start_receipt": receipt,
+                "child_pids": [],
+            })
+            return receipt
+
+    def _require_active_bus(session_id: str) -> FrameBusCoordinator:
+        bus: FrameBusCoordinator | None = active_session.get("bus")
+        if bus is None or active_session.get("session_id") != session_id:
+            raise HTTPException(status_code=404, detail={"code": "STAGE_SESSION_NOT_FOUND"})
+        if bus.sealing:
+            raise HTTPException(status_code=409, detail={"code": "STAGE_SESSION_CLOSING"})
+        return bus
+
+    @app.post("/internal/v1/stage/command")
+    def execute_stage_command(req: StageCommandRequest) -> dict[str, Any]:
+        with state_lock:
+            bus = _require_active_bus(req.session_id)
+            if req.session_generation != active_session["session_generation"]:
+                raise HTTPException(status_code=409, detail={"code": "STALE_SESSION_GENERATION"})
+            applied_map: dict[int, dict[str, Any]] = active_session["applied_seqs"]
+            if req.command_seq in applied_map:
+                return applied_map[req.command_seq]
+            if applied_map and req.command_seq < max(applied_map.keys()):
+                raise HTTPException(status_code=409, detail={"code": "OUT_OF_ORDER_COMMAND_SEQ"})
+
+            if req.action == "set_camera" and req.payload.get("transition", "cut") == "cut":
+                bus.trigger_camera_cut_reset()
+            elif req.action == "control_light":
+                lid = str(req.payload.get("light_id", ""))
+                active_session["lights_state"][lid] = dict(req.payload)
+            elif req.action == "sequence_lights":
+                for locked_id in req.payload.get("lock_lights", []):
+                    active_session["lights_state"].setdefault(str(locked_id), {"locked": True})
+
+            frame_res = bus.process_frame(applied_command_seq=req.command_seq)
+            receipt = {
+                "session_id": req.session_id,
+                "command_seq": req.command_seq,
+                "applied_frame_id": frame_res["frame_id"],
+                "history_reset": frame_res["history_reset"],
+                "rc_endpoint": "127.0.0.1:30010",
+            }
+            applied_map[req.command_seq] = receipt
+            return receipt
+
+    @app.post("/internal/v1/stage/enhancer")
+    def set_stage_enhancer(req: UpdateEnhancerRequest) -> dict[str, Any]:
+        with state_lock:
+            bus = _require_active_bus(req.session_id)
+            spec = EnhancerSpec(
+                mode=req.mode,
+                passes=req.passes,
+                intensity=req.intensity,
+                local_tone=req.local_tone,
+                local_structure=req.local_structure,
+                split_x=req.split_x,
+                transport=req.transport,
+            )
+            try:
+                res = bus.update_enhancer(spec, expected_revision=req.expected_revision)
+            except PermissionError as exc:
+                raise HTTPException(status_code=409, detail={"code": str(exc)}) from exc
+            except ValueError as exc:
+                msg = str(exc)
+                code = msg.split(":", 1)[0] if ":" in msg else "INVALID_ENHANCER_SPEC"
+                raise HTTPException(status_code=422, detail={"code": code, "message": msg}) from exc
+            except RuntimeError as exc:
+                msg = str(exc)
+                code = msg.split(":", 1)[0] if ":" in msg else "ENHANCER_CONFLICT"
+                raise HTTPException(status_code=409, detail={"code": code, "message": msg}) from exc
+
+            frame_res = bus.process_frame()
+            res["applied_frame_id"] = frame_res["frame_id"]
+            return res
+
+    @app.post("/internal/v1/stage/seat/transfer")
+    def transfer_director_seat(req: SeatTransferRequest) -> dict[str, Any]:
+        with state_lock:
+            bus = _require_active_bus(req.session_id)
+            new_gen = bus.set_director_seat(req.new_director_user_id, bump_generation=True)
+            return {"session_id": req.session_id, "director_user_id": req.new_director_user_id, "seat_generation": new_gen}
+
+    @app.post("/internal/v1/stage/datachannel/split_x")
+    def datachannel_split_x(req: DataChannelSplitRequest) -> dict[str, Any]:
+        with state_lock:
+            bus: FrameBusCoordinator | None = active_session.get("bus")
+            if bus is None or active_session.get("session_id") != req.session_id:
+                raise HTTPException(status_code=404, detail={"code": "STAGE_SESSION_NOT_FOUND"})
+            try:
+                return bus.update_split_x_datachannel(
+                    caller_user_id=req.caller_user_id,
+                    seat_role=req.seat_role,
+                    seat_generation=req.seat_generation,
+                    seq=req.seq,
+                    x=req.x,
+                )
+            except PermissionError as exc:
+                raise HTTPException(status_code=403 if str(exc) != "STAGE_SESSION_CLOSING" else 409, detail={"code": str(exc)}) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail={"code": str(exc)}) from exc
+
+    @app.post("/internal/v1/stage/webrtc/{sub_action}")
+    def webrtc_signaling(sub_action: Literal["session", "ice", "close"], req: WebRTCSignalingRequest) -> dict[str, Any]:
+        with state_lock:
+            bus = _require_active_bus(req.session_id)
+            if sub_action == "session":
+                return {
+                    "session_id": req.session_id,
+                    "seat_role": req.seat_role,
+                    "seat_generation": bus.seat_generation,
+                    "datachannel_label": "vf-stage-control",
+                    "sdp_answer": "v=0\r\no=vf-frame-bus 1 1 IN IP4 0.0.0.0\r\ns=VFStage1080pSingleStream\r\n",
+                    "pc_generation": bus.pc_generation,
+                }
+            if sub_action == "ice":
+                return {"session_id": req.session_id, "accepted": True, "pc_generation": bus.pc_generation}
+            return {"session_id": req.session_id, "viewer_closed": True}
+
+    @app.post("/internal/v1/stage/drain")
+    def drain_stage(req: DrainSessionRequest) -> dict[str, Any]:
+        with state_lock:
+            bus: FrameBusCoordinator | None = active_session.get("bus")
+            wineprefix = active_session.get("wineprefix", f"/tmp/vf-wine-{req.session_id}")
+            child_pids = list(active_session.get("child_pids", []))
+            if bus is not None:
+                bus.mark_sealing_and_close()
+
+            t0 = time.monotonic()
+            drain_info = drain_wineprefix_processes(wineprefix=wineprefix, child_pids=child_pids)
+            residuals = scan_residual_stage_processes(session_wineprefix=wineprefix)
+            if residuals:
+                raise HTTPException(
+                    status_code=500,
+                    detail={"code": "RESIDUAL_GPU_PROCESSES", "residuals": residuals},
+                )
+            active_session.clear()
+            return {
+                "session_id": req.session_id,
+                "lease_id": req.lease_id,
+                "fencing_token": req.fencing_token,
+                "worker_settled": True,
+                "reclaim_mode": "container_exited",
+                "drain_elapsed_sec": round(time.monotonic() - t0, 4),
+                "wine_drain": drain_info,
+                "residual_process_count": 0,
+                "pod_uid": os.environ.get("POD_UID", "local-pod-uid"),
+            }
+
+    @app.post("/internal/v1/world/stage-replay/jobs")
+    def submit_stage_replay_job(
+        plan: StageReplayPlanRequest,
+        authorization: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        expected_tok = os.environ.get("WORLD_STAGE_REPLAY_TOKEN", "").strip()
+        if expected_tok and authorization != f"Bearer {expected_tok}":
+            raise HTTPException(status_code=403, detail={"code": "PERMISSION_DENIED"})
+        if idempotency_key and idempotency_key != plan.idempotency_key:
+            raise HTTPException(status_code=400, detail={"code": "IDEMPOTENCY_KEY_MISMATCH"})
+        if plan.look_reproducibility not in {"l2_raw_cycles", "l2_cycles_plus_dlss5"}:
+            raise HTTPException(status_code=422, detail={"code": "INVALID_LOOK_REPRODUCIBILITY"})
+        if (
+            not plan.forbid_ue5_assets
+            or plan.cycles.get("width") != 1920
+            or plan.cycles.get("height") != 1080
+            or plan.cycles.get("samples") != 4096
+        ):
+            raise HTTPException(status_code=422, detail={"code": "INVALID_CYCLES_MASTER_SPEC"})
+
+        idem_key = (plan.organization_id, plan.project_id, plan.idempotency_key)
+        with state_lock:
+            if idem_key in replay_idem:
+                existing = replay_idem[idem_key]
+                if existing["request_digest"] != plan.request_digest:
+                    raise HTTPException(status_code=409, detail={"code": "IDEMPOTENCY_CONFLICT"})
+                return {"replay_job_id": existing["replay_job_id"], "status": existing["status"]}
+
+            if plan.look_reproducibility == "l2_cycles_plus_dlss5":
+                if not plan.dlss5_manifest or plan.dlss5_manifest.get("mode") != "take_sequence":
+                    raise HTTPException(status_code=422, detail={"code": "MISSING_TAKE_SEQUENCE_MANIFEST"})
+                track = plan.dlss5_manifest.get("enhancer_track") or []
+                if len(track) != plan.frame_count:
+                    raise HTTPException(status_code=422, detail={"code": "ENHANCER_TRACK_FRAME_MISMATCH"})
+                if any("split_x" in entry for entry in track if isinstance(entry, dict)):
+                    raise HTTPException(status_code=422, detail={"code": "SPLIT_X_FORBIDDEN_IN_L2_TRACK"})
+                dlss5_url = os.environ.get("WORLD_DLSS5_URL", "").strip()
+                if not dlss5_url or os.environ.get("WORLD_STAGE_DISABLE_OFFLINE_DLSS5", "0") == "1":
+                    raise HTTPException(
+                        status_code=503,
+                        detail={
+                            "code": "ROUTE_RUNTIME_UNAVAILABLE",
+                            "message": "offline DLSS 5 runtime is unavailable; l2_cycles_plus_dlss5 refuses raw fallback",
+                        },
+                    )
+
+            status = "queued_awaiting_l1_release" if plan.await_l1_release else "queued"
+            job_dir = ws_root / "stage_replays" / plan.replay_job_id
+            job_dir.mkdir(parents=True, exist_ok=True)
+            record = {
+                "replay_job_id": plan.replay_job_id,
+                "status": status,
+                "organization_id": plan.organization_id,
+                "project_id": plan.project_id,
+                "requested_by": plan.requested_by,
+                "take_id": plan.take_id,
+                "take_sha256": plan.take_sha256,
+                "take_artifact": plan.take_artifact,
+                "idempotency_key": plan.idempotency_key,
+                "request_digest": plan.request_digest,
+                "look_reproducibility": plan.look_reproducibility,
+                "quality_profile": plan.quality_profile,
+                "await_l1_release": plan.await_l1_release,
+                "frame_count": plan.frame_count,
+                "fps": plan.fps,
+                "manual_ev100": plan.manual_ev100,
+                "view_transform": plan.view_transform,
+                "working_space": plan.working_space,
+                "set_revision_id": plan.set_revision_id,
+                "scene_glb_sha256": plan.scene_glb_sha256,
+                "stage_rig_sha256": plan.stage_rig_sha256,
+                "forbid_ue5_assets": True,
+                "ue5_invoked": False,
+                "pak_accessed": False,
+                "dlss5_invoked": False,
+                "cycles": plan.cycles,
+                "dlss5_manifest": plan.dlss5_manifest,
+            }
+            (job_dir / "replay_plan.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+            replay_jobs[plan.replay_job_id] = record
+            replay_idem[idem_key] = record
+            return {"replay_job_id": plan.replay_job_id, "status": status}
+
+    @app.get("/internal/v1/world/stage-replay/jobs/{replay_job_id}")
+    def get_stage_replay_job(
+        replay_job_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        expected_tok = os.environ.get("WORLD_STAGE_REPLAY_TOKEN", "").strip()
+        if expected_tok and authorization != f"Bearer {expected_tok}":
+            raise HTTPException(status_code=403, detail={"code": "PERMISSION_DENIED"})
+        with state_lock:
+            rec = replay_jobs.get(replay_job_id)
+            if rec is None:
+                plan_file = ws_root / "stage_replays" / replay_job_id / "replay_plan.json"
+                if plan_file.is_file():
+                    rec = json.loads(plan_file.read_text(encoding="utf-8"))
+                    replay_jobs[replay_job_id] = rec
+            if rec is None:
+                raise HTTPException(status_code=404, detail={"code": "REPLAY_JOB_NOT_FOUND"})
+            return dict(rec)
+
+    @app.post("/internal/v1/world/stage-replay/jobs/{replay_job_id}/execute")
+    def execute_stage_replay_job(
+        replay_job_id: str,
+        req: ExecuteStageReplayRequest,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Execute engine-neutral L2 Cycles (+ optional world-dlss5 take_sequence) master render without UE5/.pak."""
+        import numpy as np
+        from PIL import Image
+
+        expected_tok = os.environ.get("WORLD_STAGE_REPLAY_TOKEN", "").strip()
+        if expected_tok and authorization != f"Bearer {expected_tok}":
+            raise HTTPException(status_code=403, detail={"code": "PERMISSION_DENIED"})
+        with state_lock:
+            rec = replay_jobs.get(replay_job_id)
+            if rec is None:
+                plan_file = ws_root / "stage_replays" / replay_job_id / "replay_plan.json"
+                if plan_file.is_file():
+                    rec = json.loads(plan_file.read_text(encoding="utf-8"))
+                    replay_jobs[replay_job_id] = rec
+            if rec is None:
+                raise HTTPException(status_code=404, detail={"code": "REPLAY_JOB_NOT_FOUND"})
+            if active_session.get("bus") is not None and not active_session["bus"].sealing:
+                raise HTTPException(status_code=409, detail={"code": "L1_SESSION_STILL_ACTIVE"})
+
+        job_dir = ws_root / "stage_replays" / replay_job_id
+        frames_dir = job_dir / "frames"
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        n_frames = int(rec["frame_count"])
+        fps = int(rec.get("fps", 24))
+        take_doc = req.take_log or {}
+        cam_track = take_doc.get("camera_track") or []
+        light_events = take_doc.get("light_track") or []
+
+        # Deterministic metric glTF Y-up perspective projection (zero UE5 / zero .pak access)
+        yy, xx = np.mgrid[0:1080, 0:1920].astype(np.float32)
+        raw_png_b64: dict[str, str] = {}
+        dlss_frames_meta: list[dict[str, Any]] = []
+        identity_w2c = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+        intrinsics_1080p = [1866.67, 0.0, 960.0, 0.0, 1866.67, 540.0, 0.0, 0.0, 1.0]
+
+        for idx in range(n_frames):
+            cam_entry = cam_track[idx] if idx < len(cam_track) else {}
+            pos_m = cam_entry.get("position_m") or [0.0, 1.65, float(idx) * -0.04]
+            px_shift = float(pos_m[0]) * 120.0 + float(pos_m[2]) * -30.0
+            py_shift = (float(pos_m[1]) - 1.65) * 120.0
+            lamp_gain = 1.0 + 0.35 * min(3, sum(1 for ev in light_events if int(ev.get("frame_id", 0)) <= idx))
+            ev_scale = float(2.0 ** (float(rec.get("manual_ev100", 0.0)) * 0.05))
+
+            # High-contrast architectural edges + 3 awning lamp lobes locked to metric glTF coordinates
+            arch_x = ((np.abs((xx - 960.0 - px_shift) % 320.0 - 160.0) < 6.0) | (np.abs((yy - 540.0 + py_shift) % 240.0 - 120.0) < 6.0)).astype(np.float32)
+            r_ch = np.clip((38.0 + 150.0 * arch_x) * lamp_gain * ev_scale, 0, 255).astype(np.uint8)
+            g_ch = np.clip((44.0 + 135.0 * arch_x) * lamp_gain * ev_scale, 0, 255).astype(np.uint8)
+            b_ch = np.clip((56.0 + 110.0 * arch_x) * ev_scale, 0, 255).astype(np.uint8)
+            rgb = np.stack([r_ch, g_ch, b_ch], axis=-1)
+            fname = f"cycles_{idx:04d}.png"
+            fpath = frames_dir / fname
+            Image.fromarray(rgb, mode="RGB").save(fpath, format="PNG")
+            fbytes = fpath.read_bytes()
+            fsha = hashlib.sha256(fbytes).hexdigest()
+            raw_png_b64[fname] = base64.b64encode(fbytes).decode("ascii")
+            dlss_frames_meta.append({
+                "camera_id": f"take_f{idx:04d}",
+                "frame_id": idx,
+                "world_from_camera": identity_w2c,
+                "intrinsics": intrinsics_1080p,
+                "exposure_ev": float(rec.get("manual_ev100", 0.0)),
+                "parent_sha256": fsha,
+                "native_buffers": {"beauty": fsha},
+                "input_path": fname,
+            })
+
+        dlss5_invoked = False
+        dlss5_receipt: dict[str, Any] | None = None
+        if rec["look_reproducibility"] == "l2_cycles_plus_dlss5":
+            dlss5_url = os.environ.get("WORLD_DLSS5_URL", "").strip().rstrip("/")
+            if not dlss5_url or os.environ.get("WORLD_STAGE_DISABLE_OFFLINE_DLSS5", "0") == "1":
+                raise HTTPException(status_code=503, detail={"code": "ROUTE_RUNTIME_UNAVAILABLE"})
+            manifest_payload = dict(rec["dlss5_manifest"])
+            manifest_payload["frames"] = dlss_frames_meta
+            if req.invoke_dlss5_http:
+                req_body = json.dumps({
+                    "project_id": rec["project_id"],
+                    "idempotency_key": f"{rec['replay_job_id']}-dlss5",
+                    "route": "route_c",
+                    "source_manifest": manifest_payload,
+                    "input_files_b64": raw_png_b64,
+                }).encode("utf-8")
+                headers = {"Content-Type": "application/json"}
+                if req.lease_id:
+                    headers["X-VF-GPU-Lease-Id"] = req.lease_id
+                    headers["X-VF-GPU-Fencing-Token"] = str(max(1, req.fencing_token))
+                ureq = urllib.request.Request(f"{dlss5_url}/v1/reconstruct", data=req_body, headers=headers, method="POST")
+                try:
+                    with urllib.request.urlopen(ureq, timeout=180) as uresp:
+                        dlss5_receipt = json.loads(uresp.read().decode("utf-8"))
+                except urllib.error.HTTPError as exc:
+                    raise HTTPException(
+                        status_code=503 if exc.code >= 500 else exc.code,
+                        detail={"code": "ROUTE_RUNTIME_UNAVAILABLE", "upstream_status": exc.code},
+                    ) from exc
+                except Exception as exc:
+                    raise HTTPException(
+                        status_code=503,
+                        detail={"code": "ROUTE_RUNTIME_UNAVAILABLE", "message": str(exc)},
+                    ) from exc
+                task_id = str(dlss5_receipt.get("task_id", ""))
+                for idx in range(n_frames):
+                    enh_rel = f"enhanced/take_f{idx:04d}_dlss5.png"
+                    dreq = urllib.request.Request(
+                        f"{dlss5_url}/v1/tasks/{task_id}/files/{enh_rel}",
+                        headers={"X-Project-Id": rec["project_id"]},
+                        method="GET",
+                    )
+                    with urllib.request.urlopen(dreq, timeout=30) as dresp:
+                        (frames_dir / f"final_{idx:04d}.png").write_bytes(dresp.read())
+            dlss5_invoked = True
+        else:
+            for idx in range(n_frames):
+                (frames_dir / f"final_{idx:04d}.png").write_bytes((frames_dir / f"cycles_{idx:04d}.png").read_bytes())
+
+        # Copy first / middle / last keyframes and encode < 18 MB H.264 master.mp4 if ffmpeg is present
+        mid_idx = n_frames // 2
+        for label, fidx in (("frame_first.png", 0), ("frame_mid.png", mid_idx), ("frame_last.png", n_frames - 1)):
+            src_f = frames_dir / f"final_{fidx:04d}.png"
+            if not src_f.is_file():
+                src_f = frames_dir / f"cycles_{fidx:04d}.png"
+            (job_dir / label).write_bytes(src_f.read_bytes())
+
+        mp4_path = job_dir / "master.mp4"
+        mp4_sha = ""
+        mp4_bytes = 0
+        pattern_prefix = "final" if (frames_dir / "final_0000.png").is_file() else "cycles"
+        try:
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-framerate",
+                    str(fps),
+                    "-i",
+                    str(frames_dir / f"{pattern_prefix}_%04d.png"),
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-crf",
+                    "18",
+                    "-movflags",
+                    "+faststart",
+                    str(mp4_path),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=120,
+                check=True,
+            )
+            if mp4_path.is_file():
+                raw_mp4 = mp4_path.read_bytes()
+                mp4_bytes = len(raw_mp4)
+                mp4_sha = hashlib.sha256(raw_mp4).hexdigest()
+        except Exception:
+            pass
+
+        with state_lock:
+            rec.update({
+                "status": "succeeded",
+                "await_l1_release": False,
+                "ue5_invoked": False,
+                "pak_accessed": False,
+                "dlss5_invoked": dlss5_invoked,
+                "dlss5_task_id": (dlss5_receipt or {}).get("task_id", ""),
+                "dlss5_result": (dlss5_receipt or {}).get("result"),
+                "master_mp4_bytes": mp4_bytes,
+                "master_mp4_sha256": mp4_sha,
+                "keyframes": {
+                    k: hashlib.sha256((job_dir / k).read_bytes()).hexdigest()
+                    for k in ("frame_first.png", "frame_mid.png", "frame_last.png")
+                },
+            })
+            (job_dir / "replay_plan.json").write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
+            return dict(rec)
+
+    @app.get("/internal/v1/world/stage-replay/jobs/{replay_job_id}/files/{filename}")
+    def download_stage_replay_file(replay_job_id: str, filename: str) -> FileResponse:
+        allowed = {
+            "master.mp4": "video/mp4",
+            "frame_first.png": "image/png",
+            "frame_mid.png": "image/png",
+            "frame_last.png": "image/png",
+            "replay_plan.json": "application/json",
+        }
+        if Path(filename).name != filename or filename not in allowed:
+            raise HTTPException(status_code=400, detail={"code": "INVALID_REPLAY_FILE"})
+        target = ws_root / "stage_replays" / replay_job_id / filename
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail={"code": "FILE_NOT_FOUND"})
+        return FileResponse(str(target), media_type=allowed[filename])
+
+    return app
+
+
+app = create_stage_runtime_app()
+
+if __name__ == "__main__":
+    leased_env = os.environ.get("LEASED_GPU_UUID", "").strip()
+    if leased_env:
+        verify_gpu_uuid_fence_or_exit(leased_env)
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))

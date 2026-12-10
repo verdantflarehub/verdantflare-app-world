@@ -114,6 +114,7 @@ type Server struct {
 	Store       TaskStore
 	Runtime     RuntimeForwarder
 	Leases      LeaseClient
+	LeaseProxy  *LeaseProxy
 	IsStopped   func(ctx context.Context) bool
 	Execute     func(ctx context.Context, task TaskRecord, lease *LeaseGrant) (map[string]any, error)
 
@@ -253,6 +254,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/mcp" && r.Method == http.MethodPost {
 		s.handleMCP(w, r)
+		return
+	}
+	if r.URL.Path == leaseProxyPrefix || strings.HasPrefix(r.URL.Path, leaseProxyPrefix+"/") {
+		s.handleLeases(w, r)
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/api/v1/engine/") {
@@ -425,16 +430,18 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			},
 		})
 	case "tools/list":
+		tools := []map[string]any{}
+		if strings.TrimSpace(s.Spec.Tool.Name) != "" {
+			tools = append(tools, map[string]any{
+				"name":        s.Spec.Tool.Name,
+				"description": s.Spec.Tool.Description,
+				"inputSchema": s.Spec.Tool.InputSchema,
+			})
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"jsonrpc": "2.0",
 			"id":      rpc.ID,
-			"result": map[string]any{
-				"tools": []map[string]any{{
-					"name":        s.Spec.Tool.Name,
-					"description": s.Spec.Tool.Description,
-					"inputSchema": s.Spec.Tool.InputSchema,
-				}},
-			},
+			"result":  map[string]any{"tools": tools},
 		})
 	case "tools/call":
 		userID := strings.TrimSpace(r.Header.Get("X-User-Id"))
@@ -451,7 +458,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			Name      string         `json:"name"`
 			Arguments map[string]any `json:"arguments"`
 		}
-		if err := json.Unmarshal(rpc.Params, &call); err != nil || call.Name != s.Spec.Tool.Name {
+		if err := json.Unmarshal(rpc.Params, &call); err != nil || strings.TrimSpace(s.Spec.Tool.Name) == "" || call.Name != s.Spec.Tool.Name {
 			writeJSON(w, http.StatusNotFound, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32601, "message": "unknown tool"}})
 			return
 		}

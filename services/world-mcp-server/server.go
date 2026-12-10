@@ -38,6 +38,9 @@ type Server struct {
 	freezeSubmissions atomic.Bool
 	autoDispatch      bool
 	operatorMCPURLs   map[string]string
+	stage             *StageControlPlane
+	replay            StageReplayExecutor
+	stageOpenWait     time.Duration
 }
 
 type ServerConfig struct {
@@ -50,6 +53,13 @@ type ServerConfig struct {
 	FreezeSubmissions bool
 	AutoDispatch      bool
 	OperatorMCPURLs   map[string]string
+	// Stage is the L1 live-stage control plane; nil makes every stage route
+	// fail closed with 503 STAGE_BACKEND_UNAVAILABLE.
+	Stage *StageControlPlane
+	// StageReplay accepts verified L2 replay plans; nil fails closed.
+	StageReplay StageReplayExecutor
+	// StageOpenWait bounds how long world.stage.open waits for streaming.
+	StageOpenWait time.Duration
 }
 
 type operatorForwardError struct {
@@ -78,6 +88,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		serviceToken:     cfg.ServiceToken,
 		autoDispatch:     cfg.AutoDispatch,
 		operatorMCPURLs:  cfg.OperatorMCPURLs,
+		stage:            cfg.Stage,
+		replay:           cfg.StageReplay,
+		stageOpenWait:    cfg.StageOpenWait,
 	}
 	s.freezeSubmissions.Store(cfg.FreezeSubmissions)
 	return s, nil
@@ -678,6 +691,10 @@ func (s *Server) apiHandler() http.Handler {
 		if strings.HasPrefix(p, "/api/v1/world/") {
 			p = "/internal/v1/world/" + strings.TrimPrefix(p, "/api/v1/world/")
 		}
+		if strings.HasPrefix(p, stageRoutePrefix) {
+			s.serveStageHTTP(w, r, auth, strings.TrimPrefix(p, stageRoutePrefix))
+			return
+		}
 		if p == "/internal/v1/world/models/status" && (r.Method == http.MethodGet || r.Method == http.MethodPost) {
 			writeJSON(w, http.StatusOK, s.worker.ModelsStatus(r.Context()))
 			return
@@ -799,13 +816,18 @@ func (c *captureWriter) Write(p []byte) (int, error) { return c.body.Write(p) }
 
 func (s *Server) MCPHandler() http.Handler {
 	api := s.apiHandler()
-	tools := world.ReconstructMCPTools()
+	tools := world.WorldMCPTools()
 	routes := map[string]string{
 		"world.reconstruct": "/internal/v1/world/reconstruct",
 		"world.job_status":  "/internal/v1/world/job/status",
 		"world.job_cancel":  "/internal/v1/world/job/cancel",
 		"world.job_result":  "/internal/v1/world/job/result",
 		"world.publish":     "/internal/v1/world/publish",
+	}
+	// Explicit stage routes: world.stage.enhancer.set has three dots and is
+	// mapped to /internal/v1/world/stage/enhancer/set verbatim.
+	for name, route := range world.StageToolRoutes {
+		routes[name] = route
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")

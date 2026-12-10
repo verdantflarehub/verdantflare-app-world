@@ -1,0 +1,21 @@
+{
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "0.1.0",
+  "FriendlyName": "VF Frame Bus Offscreen Exporter",
+  "Description": "Exports de-jittered Post-Tonemap AgX Color, Reversed-Z Depth (DepthInverted=1), and full-screen combined Motion Vectors from UE5 -RenderOffscreen to the VerdantFlare Linux Frame Bus ring buffer.",
+  "Category": "Rendering",
+  "CreatedBy": "VerdantFlare",
+  "CanContainContent": false,
+  "EnabledByDefault": true,
+  "Modules": [
+    {
+      "Name": "VFFrameBusExporter",
+      "Type": "Runtime",
+      "LoadingPhase": "PostConfigInit",
+      "PlatformAllowList": [
+        "Linux"
+      ]
+    }
+  ]
+}

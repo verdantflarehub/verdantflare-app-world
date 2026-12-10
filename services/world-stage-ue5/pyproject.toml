@@ -1,0 +1,15 @@
+[project]
+name = "world-stage-ue5"
+version = "0.1.0"
+description = "RTX 5090 L1 Live Cloud Stage runtime supervisor, -DLCName incremental cooker, and Frame Bus E0/E1 coordinator"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.115.0",
+  "numpy>=1.26.0",
+  "pillow>=10.4.0",
+  "pydantic>=2.9.0",
+  "uvicorn>=0.30.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

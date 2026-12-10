@@ -54,6 +54,12 @@ func (s *Service) HTTPHandler(serviceToken string, _ ...string) (http.Handler, e
 			httpError(w, p, ErrInvalid)
 			return
 		}
+		for _, prefix := range []string{"/api/v1/world/stage/", "/internal/v1/world/stage/"} {
+			if strings.HasPrefix(r.URL.Path, prefix) {
+				s.serveStage(w, r, p, strings.TrimPrefix(r.URL.Path, prefix))
+				return
+			}
+		}
 		data, err := io.ReadAll(io.LimitReader(r.Body, MaxManifestBytes+1))
 		if err != nil || len(data) > MaxManifestBytes {
 			httpError(w, p, ErrInvalid)

@@ -1,6 +1,6 @@
 .git
 .github
-__pycache__
+__pycache__/
 *.pyc
 *.pyo
 *.pyd
@@ -8,5 +8,7 @@ __pycache__
 .coverage
 htmlcov/
 tests/
+integration/
+node_modules/
 .env*
 *.md
