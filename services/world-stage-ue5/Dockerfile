@@ -35,7 +35,7 @@ RUN mkdir -p /app/build && \
     g++ -O3 -std=c++20 -shared -fPIC /app/vf-frame-bus/src/vf_frame_bus.cpp \
         -I/app/vf-frame-bus/include -o /app/build/libvf_frame_bus.so && \
     python3 -m venv /opt/venv && \
-    /opt/venv/bin/pip install --no-cache-dir /app
+    /opt/venv/bin/pip install --no-cache-dir "fastapi>=0.115.0" "numpy>=1.26.0" "pillow>=10.4.0" "pydantic>=2.9.0" "uvicorn>=0.30.0"
 
 ENV PATH="/opt/venv/bin:${PATH}"
 EXPOSE 8000
