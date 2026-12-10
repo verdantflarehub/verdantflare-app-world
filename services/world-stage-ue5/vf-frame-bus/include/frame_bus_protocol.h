@@ -105,7 +105,7 @@ typedef struct VFFrameBusSlotHeader {
     uint64_t enhancer_done_ns;      // Timestamp when OUTPUT_READY published
     uint64_t encode_done_ns;        // Timestamp when CUDA split_x + NVENC completed
 
-    uint8_t  reserved_pad[40];      // Pad struct to exact 256 Bytes (4 cache lines)
+    uint8_t  reserved_pad[48];      // Pad struct to exact 256 Bytes (4 cache lines)
 } VFFrameBusSlotHeader;
 #pragma pack(pop)
 
