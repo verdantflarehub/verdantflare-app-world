@@ -353,7 +353,7 @@ def create_stage_runtime_app(
             return {
                 "protocol_version": "frame-bus/v1",
                 "ready": os.environ.get("NVIDIA_VISIBLE_DEVICES", "").strip().lower() != "all",
-                "node_uid": os.environ.get("NODE_NAME", "verdentflare-5090"),
+                "node_uid": os.environ.get("NODE_UID", "").strip(),
                 "pod_uid": pod_uid,
                 "container_id": container_id,
                 "boot_id": boot_id,

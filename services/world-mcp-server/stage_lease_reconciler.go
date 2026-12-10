@@ -296,10 +296,14 @@ func (cp *StageControlPlane) stepAcquiring(ctx context.Context, s StageSession) 
 	if id.PodUID == "" || id.ContainerID == "" || id.BootID == "" {
 		return nil
 	}
+	resolvedNodeUID := strings.TrimSpace(id.NodeUID)
+	if resolvedNodeUID == "" {
+		resolvedNodeUID = strings.TrimSpace(s.Control.NodeUID)
+	}
 	dec, err := cp.leaseOp(ctx, s, func(version int64) (StageLeaseDecision, error) {
 		return cp.Leases.BindTarget(ctx, s.LeaseID, StageBindRequest{
 			IdempotencyKey: fmt.Sprintf("stage-bind-%s-v%d", s.SessionID, version), FencingToken: s.FencingToken, ExpectedVersion: version,
-			TTLSeconds: cp.LeaseTTLSeconds, NodeUID: id.NodeUID, PodUID: id.PodUID, ContainerID: id.ContainerID, BootID: id.BootID,
+			TTLSeconds: cp.LeaseTTLSeconds, NodeUID: resolvedNodeUID, PodUID: id.PodUID, ContainerID: id.ContainerID, BootID: id.BootID,
 			ActualGPUUUIDs: id.GPUUUIDs, RunNonce: s.RunNonce,
 		})
 	})
@@ -314,7 +318,7 @@ func (cp *StageControlPlane) stepAcquiring(ctx context.Context, s StageSession) 
 		recordLease(n, dec, now)
 		t := now
 		n.PodUID, n.ContainerID, n.BootID, n.BoundAt = id.PodUID, id.ContainerID, id.BootID, &t
-		n.Control.NodeUID = id.NodeUID
+		n.Control.NodeUID = resolvedNodeUID
 		n.Control.RuntimeImage = id.ImageDigest
 		n.Control.CookManifest = id.CookManifestSHA256
 		n.Control.LastHeartbeatAt = now

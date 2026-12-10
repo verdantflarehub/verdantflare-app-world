@@ -59,6 +59,18 @@ func openDB(ctx context.Context) (*pgxpool.Pool, error) {
 	if dsn == "" {
 		return nil, errors.New("WORLD_MCP_DATABASE_URL is required")
 	}
+	return dialPool(ctx, dsn)
+}
+
+func openStageDB(ctx context.Context) (*pgxpool.Pool, error) {
+	dsn := strings.TrimSpace(os.Getenv("WORLD_STAGE_DATABASE_URL"))
+	if dsn == "" {
+		return nil, nil
+	}
+	return dialPool(ctx, dsn)
+}
+
+func dialPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
 	tctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	pool, err := pgxpool.New(tctx, dsn)
@@ -289,7 +301,16 @@ func runServe(ctx context.Context) error {
 		dlss:         dlssClient,
 		dlssScaler:   dlssScaler,
 	}
-	stage, err := stageFromEnv(pool, projects, artifacts)
+	stagePool, err := openStageDB(ctx)
+	if err != nil {
+		return err
+	}
+	effectiveStagePool := pool
+	if stagePool != nil {
+		defer stagePool.Close()
+		effectiveStagePool = stagePool
+	}
+	stage, err := stageFromEnv(effectiveStagePool, projects, artifacts)
 	if err != nil {
 		return err
 	}
