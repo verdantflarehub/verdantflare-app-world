@@ -48,6 +48,19 @@ func TestRegistrationClosedInternalAddressAndDomain(t *testing.T) {
 	if validRegistration(ServicesPrefix+Domain, r) {
 		t.Fatal("foreign registration key accepted")
 	}
+	multiSeg := []ToolDefinition{
+		{Name: "world.stage.open", Description: "Open L1 live stage", InputSchema: map[string]any{"type": "object"}},
+		{Name: "world.stage.enhancer.set", Description: "Set DLSS 5 enhancer", InputSchema: map[string]any{"type": "object"}},
+	}
+	if _, err := registrationForIdentity("world-mcp", "world-mcp", "inst-1", "https://world-mcp-server.verdantflare-app.svc.cluster.local:8444/mcp", "0.1.17", multiSeg); err != nil {
+		t.Fatalf("multi-segment world.stage.* tool names rejected: %v", err)
+	}
+	for _, badName := range []string{"world..stage", "world.stage.", "world.Stage.open", "foreign.stage.open"} {
+		bad := []ToolDefinition{{Name: badName, Description: "bad", InputSchema: map[string]any{"type": "object"}}}
+		if _, err := registrationForIdentity("world-mcp", "world-mcp", "inst-1", "https://world-mcp-server.verdantflare-app.svc.cluster.local:8444/mcp", "0.1.17", bad); err == nil {
+			t.Fatalf("expected invalid tool name %q to be rejected", badName)
+		}
+	}
 }
 func TestOptionalRegistrationRequiresBothSettings(t *testing.T) {
 	if p, err := Start(context.Background(), "", "", "0.1.0", toolsFixture()); p != nil || err != nil {
