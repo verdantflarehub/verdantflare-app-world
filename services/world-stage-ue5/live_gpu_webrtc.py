@@ -375,7 +375,7 @@ class LiveHardwareController:
                     return res
                 time.sleep(0.16)
                 return {"injected": "triple_timeout", "degraded_bypass": bus.degraded_bypass if bus else False}
-            if kind == "kill_wine":
+            if kind in ("kill_wine", "kill_wine_sidecar"):
                 killed_pid = None
                 if self.wine_proc is not None and self.wine_proc.poll() is None:
                     killed_pid = self.wine_proc.pid
@@ -383,8 +383,8 @@ class LiveHardwareController:
                     self.wine_proc.wait(timeout=2)
                 self.wine_proc = None
                 ev = bus.inject_sidecar_crash("SIDECAR_EXITED") if bus is not None else {}
-                return {"injected": "kill_wine", "killed_pid": killed_pid, "event": ev}
-            if kind == "kill_ue5":
+                return {"injected": kind, "killed": killed_pid is not None, "killed_pid": killed_pid, "event": ev}
+            if kind in ("kill_ue5", "kill_ue5_main"):
                 killed_pid = None
                 if self.ue5_proc is not None and self.ue5_proc.poll() is None:
                     killed_pid = self.ue5_proc.pid
@@ -395,7 +395,7 @@ class LiveHardwareController:
                 active_session.setdefault("runtime_events", []).append(
                     {"type": "process.exited", "exit_code": 137, "reason": "UE5_MAIN_SIGKILL"}
                 )
-                return {"injected": "kill_ue5", "killed_pid": killed_pid, "exit_code": 137}
+                return {"injected": kind, "killed": killed_pid is not None, "killed_pid": killed_pid, "exit_code": 137}
         raise ValueError(f"unknown fault kind: {kind!r}")
 
     def _render_raw_rgba(self, frame_idx: int, lights_state: dict[str, Any], cam_ue: dict[str, Any]) -> np.ndarray:
@@ -661,7 +661,7 @@ class LiveWebRTCManager:
                 def on_message(message: Any) -> None:
                     try:
                         doc = json.loads(message if isinstance(message, str) else message.decode("utf-8"))
-                        if doc.get("type") == "split.set":
+                        if doc.get("type") in {"split.set", "split_x"}:
                             on_split_msg(doc, channel)
                     except Exception as exc:
                         try:

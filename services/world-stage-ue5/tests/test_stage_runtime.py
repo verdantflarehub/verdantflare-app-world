@@ -384,6 +384,7 @@ def test_go_control_plane_rc_gateway_and_supervisor_endpoints(tmp_path: Path, mo
     )
     ident = client.get("/internal/v1/stage/identity")
     assert ident.status_code == 200
+    assert ident.json()["protocol_version"] == "stage-runtime/v1"
     assert ident.json()["gpu_uuids"] == ["GPU-29a56c24-484e-d51d-fac9-b141be9e24c5"]
     assert ident.json()["enhancer"]["supported_transports"] == ["e0", "e1"]
 

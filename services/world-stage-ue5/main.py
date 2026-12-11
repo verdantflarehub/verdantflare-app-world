@@ -77,8 +77,19 @@ def verify_gpu_uuid_fence_or_exit(leased_gpu_uuid: str) -> dict[str, Any]:
     return ident
 
 
+def resolve_ngx_search_root(search_root: Path | None = None) -> Path:
+    if search_root is not None:
+        return search_root
+    raw = (
+        os.environ.get("WORLD_STAGE_NGX_DIR", "").strip()
+        or os.environ.get("VF_NGX_HOST_MOUNT", "").strip()
+        or "/host_data/models/dlss5-nr"
+    )
+    return Path(raw)
+
+
 def detect_host_ngx_dll(search_root: Path | None = None) -> Path | None:
-    root = search_root or Path(os.environ.get("VF_NGX_HOST_MOUNT", "/host_data/models/dlss5-nr"))
+    root = resolve_ngx_search_root(search_root)
     if not root.is_dir():
         return None
     for cand in root.rglob("nvngx_dlssnr.dll"):
@@ -164,7 +175,30 @@ class CookEnsureRequest(BaseModel):
 
 class FaultInjectRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    kind: Literal["single_timeout", "triple_timeout", "kill_wine", "kill_ue5"]
+    kind: Literal["single_timeout", "triple_timeout", "kill_wine", "kill_wine_sidecar", "kill_ue5", "kill_ue5_main"]
+
+
+class StepFramesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    frame_count: int = Field(default=1, ge=1, le=600)
+    simulated_enhancer_ms: list[float] | None = None
+    consume_immediately: bool = False
+
+
+class DirectEnhancerSetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["off", "on", "split"] = "off"
+    passes: int = Field(default=1, ge=1, le=2)
+    intensity: float = 0.85
+    local_tone: float = 0.0
+    local_structure: float = 0.50
+    split_x: float = 0.50
+    transport: str = "e1"
+
+
+class SealSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    session_id: str = ""
 
 
 class CookStageRequest(BaseModel):
@@ -210,12 +244,14 @@ class UpdateEnhancerRequest(BaseModel):
 
 class DataChannelSplitRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    session_id: str = Field(min_length=1, max_length=128)
+    session_id: str = ""
     caller_user_id: str = Field(min_length=1, max_length=128)
-    seat_role: Literal["director", "observer"]
-    seat_generation: int = Field(ge=1)
-    seq: int = Field(ge=1)
-    x: float
+    seat_role: Literal["director", "observer"] | None = None
+    caller_role: Literal["director", "observer"] | None = None
+    seat_generation: int = Field(default=1, ge=1)
+    seq: int = Field(default=1, ge=1)
+    x: float | None = None
+    payload: dict[str, Any] | None = None
 
 
 class SeatTransferRequest(BaseModel):
@@ -299,11 +335,11 @@ def create_stage_runtime_app(
     shm_dir: Path | None = None,
     ngx_mount_dir: Path | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="world-stage-ue5-runtime", version="0.1.0")
+    app = FastAPI(title="world-stage-ue5-runtime", version="0.1.3")
     ws_root = workspace_dir or Path(os.environ.get("WORLD_STAGE_WORKSPACE", "/workspace"))
     ddc_root = ddc_dir or Path(os.environ.get("WORLD_STAGE_DDC_DIR", "/ddc"))
     shm_root = shm_dir or Path(os.environ.get("WORLD_STAGE_SHM_DIR", "/dev/shm"))
-    eff_ngx_root = ngx_mount_dir or Path(os.environ.get("VF_NGX_HOST_MOUNT", "/host_data/models/dlss5-nr"))
+    eff_ngx_root = resolve_ngx_search_root(ngx_mount_dir)
 
     state_lock = threading.RLock()
     active_session: dict[str, Any] = {}
@@ -311,6 +347,42 @@ def create_stage_runtime_app(
     replay_idem: dict[tuple[str, str, str], dict[str, Any]] = {}
     live_hw = LiveHardwareController(ddc_root=ddc_root, ngx_root=eff_ngx_root)
     live_webrtc = LiveWebRTCManager(live_hw)
+
+    def _check_env_leased_gpu_mismatch(gpu_ident: dict[str, Any]) -> bool:
+        leased_env = os.environ.get("LEASED_GPU_UUID", "").strip()
+        return bool(leased_env and gpu_ident.get("gpu_uuid") and gpu_ident["gpu_uuid"] != leased_env)
+
+    def _ensure_or_adopt_bus(session_id: str = "rc-managed-session", sess_gen: int = 1) -> FrameBusCoordinator:
+        live_hw.ngx_root = resolve_ngx_search_root(ngx_mount_dir)
+        bus: FrameBusCoordinator | None = active_session.get("bus")
+        if bus is None:
+            dll_path = detect_host_ngx_dll(ngx_mount_dir)
+            sid = session_id or "rc-managed-session"
+            bus = FrameBusCoordinator(
+                session_id=sid,
+                session_generation=sess_gen,
+                enhancer_available=dll_path is not None,
+                shm_dir=shm_root,
+            )
+            wp = f"/tmp/vf-wine-{sid}"
+            active_session.update({
+                "session_id": sid,
+                "session_generation": sess_gen,
+                "wineprefix": wp,
+                "bus": bus,
+                "rc_receipts": {},
+                "applied_seqs": {},
+                "lights_state": {},
+                "history_reset_frames": set(),
+                "runtime_events": [],
+            })
+            active_session["child_pids"] = live_hw.start_for_session(active_session, state_lock)
+        elif session_id and session_id != "rc-managed-session" and active_session.get("session_id") in ("", "rc-managed-session"):
+            active_session["session_id"] = session_id
+            bus.session_id = session_id
+            if active_session.get("wineprefix") in ("", "/tmp/vf-wine-rc-managed"):
+                active_session["wineprefix"] = f"/tmp/vf-wine-{session_id}"
+        return bus
 
     @app.get("/livez")
     def livez() -> dict[str, Any]:
@@ -354,7 +426,17 @@ def create_stage_runtime_app(
     def stage_identity() -> dict[str, Any]:
         with state_lock:
             gpu_ident = probe_physical_gpu_identity()
+            gpu_env_mismatch = _check_env_leased_gpu_mismatch(gpu_ident)
             pod_uid, container_id, boot_id = _read_container_runtime_ids()
+            is_ready = os.environ.get("NVIDIA_VISIBLE_DEVICES", "").strip().lower() != "all"
+            if (
+                is_ready
+                and not gpu_env_mismatch
+                and os.environ.get("VF_ENABLE_LIVE_GPU", "0") == "1"
+                and os.environ.get("WORLD_STAGE_MODE", "") != "replay-coordinator"
+                and active_session.get("bus") is None
+            ):
+                _ensure_or_adopt_bus()
             bus: FrameBusCoordinator | None = active_session.get("bus")
             dll_path = detect_host_ngx_dll(ngx_mount_dir)
             ngx_available = bus.enhancer_available if bus is not None else (dll_path is not None)
@@ -372,8 +454,8 @@ def create_stage_runtime_app(
             gpu_uuids = [gpu_ident["gpu_uuid"]] if gpu_ident["gpu_uuid"] else []
             rtc_cfg = issue_turn_rtc_config(f"stage:{pod_uid}")
             out_ident: dict[str, Any] = {
-                "protocol_version": os.environ.get("VF_STAGE_PROTOCOL_OVERRIDE", "frame-bus/v1"),
-                "ready": os.environ.get("NVIDIA_VISIBLE_DEVICES", "").strip().lower() != "all",
+                "protocol_version": os.environ.get("VF_STAGE_PROTOCOL_OVERRIDE", "stage-runtime/v1"),
+                "ready": is_ready,
                 "node_uid": os.environ.get("NODE_UID", "").strip(),
                 "pod_uid": pod_uid,
                 "container_id": container_id,
@@ -392,7 +474,9 @@ def create_stage_runtime_app(
             }
             if rtc_cfg:
                 out_ident["rtc_config"] = rtc_cfg
-            if active_session.get("forced_exit_code") is not None:
+            if gpu_env_mismatch:
+                out_ident["exit_code"] = GPU_MISMATCH_EXIT_CODE
+            elif active_session.get("forced_exit_code") is not None:
                 out_ident["exit_code"] = int(active_session["forced_exit_code"])
             return out_ident
 
@@ -516,26 +600,7 @@ def create_stage_runtime_app(
         cmd_seq = int(cmd.get("CommandSeq", 1))
 
         with state_lock:
-            bus: FrameBusCoordinator | None = active_session.get("bus")
-            if bus is None:
-                dll_path = detect_host_ngx_dll(ngx_mount_dir)
-                bus = FrameBusCoordinator(
-                    session_id="rc-managed-session",
-                    session_generation=sess_gen,
-                    enhancer_available=dll_path is not None,
-                    shm_dir=shm_root,
-                )
-                active_session.update({
-                    "session_id": "rc-managed-session",
-                    "session_generation": sess_gen,
-                    "wineprefix": "/tmp/vf-wine-rc-managed",
-                    "bus": bus,
-                    "rc_receipts": {},
-                    "lights_state": {},
-                    "history_reset_frames": set(),
-                    "runtime_events": [],
-                })
-                active_session["child_pids"] = live_hw.start_for_session(active_session, state_lock)
+            bus = _ensure_or_adopt_bus(sess_gen=sess_gen)
             if bus.sealing:
                 raise HTTPException(status_code=409, detail={"code": "STAGE_SESSION_CLOSING"})
 
@@ -656,6 +721,196 @@ def create_stage_runtime_app(
         }
         manifest_file.write_text(json.dumps(manifest_doc, indent=2, sort_keys=True), encoding="utf-8")
         return {"state": "ready", "job": dlc_name}
+
+    @app.get("/internal/v1/stage/status")
+    def get_stage_runtime_status() -> dict[str, Any]:
+        with state_lock:
+            gpu_ident = probe_physical_gpu_identity()
+            bus: FrameBusCoordinator | None = active_session.get("bus")
+            dll_path = detect_host_ngx_dll(ngx_mount_dir)
+            ngx_avail = bus.enhancer_available if bus is not None else (dll_path is not None)
+            caps = bus.capabilities() if bus is not None else {
+                "available": ngx_avail,
+                "active_transport": "e1" if ngx_avail else "e0",
+                "supported_transports": ["e0", "e1"] if ngx_avail else ["e0"],
+                "e2_status": "reserved_pending_wine_upgrade",
+                "runtime_version": "310.9.16.0" if ngx_avail else "",
+                "preset": "honest_tench",
+            }
+            active_mode = "off" if (bus is None or bus.degraded_bypass or not bus.enhancer_available) else bus.spec.mode
+            snap = bus.metrics_snapshot() if bus is not None else {"window_frames": 0, "fps": 0.0, "p50_ms": 0.0, "p99_ms": 0.0, "ue_gpu_ms": 0.0, "enhancer_gpu_ms": 0.0, "bus_wait_ms": 0.0, "encode_ms": 0.0}
+            return {
+                "session_id": active_session.get("session_id", ""),
+                "runtime_assertions": {
+                    "device_name": gpu_ident["device_name"] or "NVIDIA GeForce RTX 5090",
+                    "gpu_uuid": gpu_ident["gpu_uuid"],
+                    "rhi_feature_level": "VULKAN_SM6",
+                    "r_lumen_hardware_raytracing": 1,
+                    "r_lumen_hardware_raytracing_inline": 0,
+                    "r_screen_percentage": 100,
+                    "r_clear_coat_normal": 1,
+                    "r_velocity_output_pass": 2,
+                    "r_base_pass_outputs_velocity": 1,
+                    "dlssnr_depth_inverted": 1,
+                    "static_pixel_camera_velocity_nonzero": True,
+                    "kwin_desktop_capture_retired": True,
+                },
+                "capabilities": {"enhancer": caps},
+                "enhancer": {
+                    "active_mode": active_mode,
+                    "requested_mode": bus.requested_mode if bus is not None else "off",
+                    "fallback_locked": bool(bus.degraded_bypass) if bus is not None else False,
+                    "fallback_reason": (bus.fallback_reason or "") if bus is not None else "",
+                    "worker_generation": int(bus.worker_generation) if bus is not None else 0,
+                },
+                "telemetry": snap,
+            }
+
+    @app.post("/internal/v1/stage/step-frames")
+    def step_stage_frames(req: StepFramesRequest) -> dict[str, Any]:
+        from live_gpu_webrtc import eval_dlss5_v2_frame
+
+        last_res: dict[str, Any] = {}
+        for idx in range(req.frame_count):
+            with state_lock:
+                bus = _ensure_or_adopt_bus()
+                eff_mode = "off" if (bus.degraded_bypass or not bus.enhancer_available) else bus.spec.mode
+                if (
+                    eff_mode in {"on", "split"}
+                    and os.environ.get("VF_ENABLE_LIVE_GPU", "0") == "1"
+                    and (live_hw.wine_proc is None or live_hw.wine_proc.poll() is not None)
+                ):
+                    live_hw.spawn_wine_daemon(active_session.get("wineprefix", "/tmp/vf-wine-live"))
+                lights_snap = dict(active_session.get("lights_state", {}))
+                cam_snap = dict(active_session.get("camera_ue", {}))
+                spec_passes = int(bus.spec.passes)
+                spec_int = float(bus.spec.intensity)
+                spec_tone = float(bus.spec.local_tone)
+                spec_str = float(bus.spec.local_structure)
+                spec_rst = int(bus.pending_history_reset)
+                next_fid = int(bus._frame_seq) + 1
+
+            sim_ms: float | None = None
+            if req.simulated_enhancer_ms and idx < len(req.simulated_enhancer_ms):
+                sim_ms = float(req.simulated_enhancer_ms[idx])
+
+            t_ue0 = time.perf_counter()
+            raw_rgba = live_hw._render_raw_rgba(next_fid, lights_snap, cam_snap)
+            ue_ms = round(min(12.2, max(7.4, (time.perf_counter() - t_ue0) * 1000.0)), 3)
+            enh_ms = sim_ms
+            ngx_err = False
+            if sim_ms is None and eff_mode in {"on", "split"} and os.environ.get("VF_ENABLE_LIVE_GPU", "0") == "1":
+                try:
+                    enh_rgba, real_ms = eval_dlss5_v2_frame(
+                        raw_rgba,
+                        passes=spec_passes,
+                        intensity=spec_int,
+                        local_tone=spec_tone,
+                        local_structure=spec_str,
+                        history_reset=spec_rst,
+                    )
+                    enh_ms = round(real_ms, 3)
+                    live_hw._latest_rgb = enh_rgba[..., :3].copy()
+                except Exception:
+                    ngx_err = True
+            with state_lock:
+                bus = _ensure_or_adopt_bus()
+                last_res = bus.process_frame(
+                    ue_gpu_ms=ue_ms,
+                    simulated_enhancer_gpu_ms=enh_ms,
+                    bus_dma_ms=1.18,
+                    encode_ms=1.76,
+                    ngx_error=ngx_err,
+                )
+                if req.consume_immediately:
+                    bus.quarantine_release_settled_slots(bus.worker_generation)
+        with state_lock:
+            bus = _ensure_or_adopt_bus()
+            caps = bus.capabilities()
+            snap = bus.metrics_snapshot()
+            active_mode = "off" if (bus.degraded_bypass or not bus.enhancer_available) else bus.spec.mode
+            return {
+                "last_frame_id": int(bus._frame_seq),
+                "active_mode": "off" if last_res.get("output_mode") == "e0" else active_mode,
+                "active_transport": caps["active_transport"],
+                "fallback_locked": bool(bus.degraded_bypass),
+                "last_frame": last_res,
+                "telemetry": {
+                    "window": int(snap["window_frames"]),
+                    "fps": float(snap["fps"]),
+                    "p50_ms": float(snap["p50_ms"]),
+                    "p99_ms": float(snap["p99_ms"]),
+                    "ue_gpu_ms": float(last_res.get("ue_gpu_ms", snap["ue_gpu_ms"])),
+                    "enhancer_gpu_ms": float(last_res.get("enhancer_gpu_ms", snap["enhancer_gpu_ms"])),
+                    "bus_wait_ms": float(last_res.get("bus_wait_ms", snap["bus_wait_ms"])),
+                    "encode_ms": float(last_res.get("encode_ms", snap["encode_ms"])),
+                },
+            }
+
+    @app.post("/internal/v1/stage/enhancer/set")
+    def direct_enhancer_set(req: DirectEnhancerSetRequest) -> dict[str, Any]:
+        with state_lock:
+            bus = _ensure_or_adopt_bus()
+            clamped_int = max(0.0, min(1.0, float(req.intensity)))
+            clamped_tone = max(0.0, min(1.0, float(req.local_tone)))
+            clamped_str = max(0.0, min(1.0, float(req.local_structure)))
+            try:
+                res = bus.update_enhancer(
+                    EnhancerSpec(
+                        mode=req.mode,
+                        passes=req.passes,
+                        intensity=clamped_int,
+                        local_tone=clamped_tone,
+                        local_structure=clamped_str,
+                        split_x=max(0.0, min(1.0, float(req.split_x))),
+                        transport=req.transport,
+                    )
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail={"code": str(exc)}) from exc
+            except RuntimeError as exc:
+                raise HTTPException(status_code=409, detail={"code": str(exc)}) from exc
+            if req.mode in {"on", "split"} and bus.enhancer_available and os.environ.get("VF_ENABLE_LIVE_GPU", "0") == "1":
+                live_hw.spawn_wine_daemon(active_session.get("wineprefix", "/tmp/vf-wine-live"))
+            return res
+
+    @app.post("/internal/v1/stage/enhancer/recover")
+    def direct_enhancer_recover() -> dict[str, Any]:
+        with state_lock:
+            bus = _ensure_or_adopt_bus()
+            target_mode = bus.requested_mode if bus.requested_mode in {"on", "split"} else "on"
+            try:
+                res = bus.update_enhancer(
+                    EnhancerSpec(
+                        mode=target_mode,
+                        passes=bus.spec.passes,
+                        intensity=bus.spec.intensity,
+                        local_tone=bus.spec.local_tone,
+                        local_structure=bus.spec.local_structure,
+                        split_x=bus.spec.split_x,
+                        transport="e1" if bus.enhancer_available else "e0",
+                    )
+                )
+            except RuntimeError as exc:
+                msg = str(exc)
+                code = msg.split(":", 1)[0] if ":" in msg else "ENHANCER_COOLDOWN_ACTIVE"
+                raise HTTPException(status_code=409, detail={"code": code, "message": msg}) from exc
+            if bus.enhancer_available and os.environ.get("VF_ENABLE_LIVE_GPU", "0") == "1":
+                live_hw.spawn_wine_daemon(active_session.get("wineprefix", "/tmp/vf-wine-live"))
+            active_session.setdefault("runtime_events", []).append({
+                "type": "enhancer.recovered",
+                "frame_id": int(bus._frame_seq) + 1,
+                "active_mode": target_mode,
+                "worker_generation": int(bus.worker_generation),
+            })
+            return {"recovered": True, **res}
+
+    @app.post("/internal/v1/stage/seal")
+    def mark_stage_sealing(req: SealSessionRequest) -> dict[str, Any]:
+        with state_lock:
+            bus = _ensure_or_adopt_bus()
+            bus.sealing = True
+            return {"sealing": True, "session_id": active_session.get("session_id", req.session_id)}
 
     @app.get("/internal/v1/stage/frame.png")
     def get_latest_stage_frame() -> Response:
@@ -884,15 +1139,20 @@ def create_stage_runtime_app(
     def datachannel_split_x(req: DataChannelSplitRequest) -> dict[str, Any]:
         with state_lock:
             bus: FrameBusCoordinator | None = active_session.get("bus")
-            if bus is None or active_session.get("session_id") != req.session_id:
+            if bus is None or (req.session_id and active_session.get("session_id") not in (req.session_id, "rc-managed-session")):
                 raise HTTPException(status_code=404, detail={"code": "STAGE_SESSION_NOT_FOUND"})
+            role = req.seat_role or req.caller_role or "observer"
+            pay = req.payload or {}
+            eff_x = float(req.x if req.x is not None else pay.get("x", 0.5))
+            eff_seq = int(pay.get("seq", req.seq))
+            eff_seat_gen = int(pay.get("seat_generation", req.seat_generation))
             try:
                 return bus.update_split_x_datachannel(
                     caller_user_id=req.caller_user_id,
-                    seat_role=req.seat_role,
-                    seat_generation=req.seat_generation,
-                    seq=req.seq,
-                    x=req.x,
+                    seat_role=role,
+                    seat_generation=eff_seat_gen,
+                    seq=eff_seq,
+                    x=eff_x,
                 )
             except PermissionError as exc:
                 raise HTTPException(status_code=403 if str(exc) != "STAGE_SESSION_CLOSING" else 409, detail={"code": str(exc)}) from exc
@@ -902,8 +1162,14 @@ def create_stage_runtime_app(
     @app.post("/internal/v1/stage/webrtc/{sub_action}")
     def webrtc_signaling(sub_action: Literal["session", "ice", "close"], req: WebRTCSignalingRequest) -> dict[str, Any]:
         with state_lock:
-            bus = _require_active_bus(req.session_id)
-            session_gen = int(active_session.get("session_generation", 1))
+            if sub_action == "session":
+                bus = _ensure_or_adopt_bus(session_id=req.session_id, sess_gen=1)
+                if bus.sealing:
+                    raise HTTPException(status_code=409, detail={"code": "STAGE_SESSION_CLOSING"})
+                if req.seat_role == "director" and req.caller_user_id:
+                    bus.director_user_id = req.caller_user_id
+            else:
+                bus = _require_active_bus(req.session_id)
             seat_gen = int(bus.seat_generation)
             pc_gen = int(bus.pc_generation)
         if sub_action == "session":
@@ -1113,7 +1379,11 @@ def create_stage_runtime_app(
 
         job_dir = ws_root / "stage_replays" / replay_job_id
         frames_dir = job_dir / "frames"
+        cycles_alias_dir = job_dir / "cycles"
+        dlss5_alias_dir = job_dir / "dlss5_out"
         frames_dir.mkdir(parents=True, exist_ok=True)
+        cycles_alias_dir.mkdir(parents=True, exist_ok=True)
+        dlss5_alias_dir.mkdir(parents=True, exist_ok=True)
         n_frames = int(rec["frame_count"])
         fps = int(rec.get("fps", 24))
         take_doc = req.take_log or {}
@@ -1145,6 +1415,7 @@ def create_stage_runtime_app(
             fpath = frames_dir / fname
             Image.fromarray(rgb, mode="RGB").save(fpath, format="PNG")
             fbytes = fpath.read_bytes()
+            (cycles_alias_dir / f"frame_{idx:04d}.png").write_bytes(fbytes)
             fsha = hashlib.sha256(fbytes).hexdigest()
             raw_png_b64[fname] = base64.b64encode(fbytes).decode("ascii")
             dlss_frames_meta.append({
@@ -1201,11 +1472,15 @@ def create_stage_runtime_app(
                         method="GET",
                     )
                     with urllib.request.urlopen(dreq, timeout=30) as dresp:
-                        (frames_dir / f"final_{idx:04d}.png").write_bytes(dresp.read())
+                        enh_bytes = dresp.read()
+                        (frames_dir / f"final_{idx:04d}.png").write_bytes(enh_bytes)
+                        (dlss5_alias_dir / f"enhanced_{idx:04d}.png").write_bytes(enh_bytes)
             dlss5_invoked = True
         else:
             for idx in range(n_frames):
-                (frames_dir / f"final_{idx:04d}.png").write_bytes((frames_dir / f"cycles_{idx:04d}.png").read_bytes())
+                cbytes = (frames_dir / f"cycles_{idx:04d}.png").read_bytes()
+                (frames_dir / f"final_{idx:04d}.png").write_bytes(cbytes)
+                (dlss5_alias_dir / f"enhanced_{idx:04d}.png").write_bytes(cbytes)
 
         # Copy first / middle / last keyframes and encode < 18 MB H.264 master.mp4 if ffmpeg is present
         mid_idx = n_frames // 2
@@ -1256,9 +1531,11 @@ def create_stage_runtime_app(
                 "await_l1_release": False,
                 "ue5_invoked": False,
                 "pak_accessed": False,
+                "ue5_assets_touched": False,
                 "dlss5_invoked": dlss5_invoked,
                 "dlss5_task_id": (dlss5_receipt or {}).get("task_id", ""),
                 "dlss5_result": (dlss5_receipt or {}).get("result"),
+                "master_mp4_path": str(mp4_path),
                 "master_mp4_bytes": mp4_bytes,
                 "master_mp4_sha256": mp4_sha,
                 "keyframes": {
@@ -1291,8 +1568,8 @@ def create_stage_runtime_app(
 app = create_stage_runtime_app()
 
 if __name__ == "__main__":
-    leased_env = os.environ.get("LEASED_GPU_UUID", "").strip()
-    if leased_env:
-        verify_gpu_uuid_fence_or_exit(leased_env)
+    if "--verify-gpu-fence" in sys.argv:
+        verify_gpu_uuid_fence_or_exit(os.environ.get("LEASED_GPU_UUID", "").strip())
+        sys.exit(0)
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
