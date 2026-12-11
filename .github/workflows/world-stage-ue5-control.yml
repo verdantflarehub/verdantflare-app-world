@@ -21,7 +21,7 @@ concurrency:
 env:
   REGISTRY_ENDPOINT: ${{ secrets.REGISTRY_ENDPOINT_ALIYUN }}
   IMAGE_NAME: wod/verdantflare-app
-  IMAGE_VERSION: world-stage-ue5-control-v0.1.0
+  IMAGE_VERSION: world-stage-ue5-control-v0.1.4
 
 jobs:
   image:
