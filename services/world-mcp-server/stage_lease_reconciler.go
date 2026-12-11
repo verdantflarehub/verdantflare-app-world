@@ -322,6 +322,7 @@ func (cp *StageControlPlane) stepAcquiring(ctx context.Context, s StageSession) 
 	caps := negotiateEnhancer(id)
 	s2, ok, err := cp.mutateCAS(ctx, s, func(n *StageSession) error {
 		recordLease(n, dec, now)
+		n.FencingToken = dec.FencingToken
 		n.GPUUUIDs = append([]string(nil), dec.GPUUUIDs...)
 		t := now
 		n.PodUID, n.ContainerID, n.BootID, n.BoundAt = id.PodUID, id.ContainerID, id.BootID, &t

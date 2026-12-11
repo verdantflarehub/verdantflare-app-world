@@ -235,6 +235,23 @@ func TestStageHeartbeatVersionConflictRereadsLease(t *testing.T) {
 	}
 }
 
+func TestStageHeartbeatUsesFenceFromPhysicalGPUBind(t *testing.T) {
+	h := newStageHarness(t)
+	s := h.open("bind-fence")
+	s = h.stepUntil(s.SessionID, 8, func(s StageSession) bool { return s.LeaseGrantedAt != nil })
+	oldFence := s.FencingToken
+	h.sched.gpus = append(h.sched.gpus, "GPU-second")
+	h.runtime.identity.GPUUUIDs = []string{"GPU-second"}
+	s = h.stepUntil(s.SessionID, 6, stateIs(StageStreaming))
+	if s.FencingToken == oldFence {
+		t.Fatal("session retained its pre-bind fence")
+	}
+	h.clock.Advance(21 * time.Second)
+	if err := h.cp.Step(context.Background(), s.SessionID); err != nil || h.sched.heartbeats != 1 {
+		t.Fatalf("first heartbeat after bind: %v, count %d", err, h.sched.heartbeats)
+	}
+}
+
 func TestStageLeaseExpiryFencesAndWaitsForPodExit(t *testing.T) {
 	h := newStageHarness(t)
 	s := h.streaming("k")

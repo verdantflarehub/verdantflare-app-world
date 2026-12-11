@@ -295,6 +295,9 @@ func (f *fakeScheduler) BindTarget(_ context.Context, id string, req StageBindRe
 	l.keys[req.IdempotencyKey] = digestOf(req)
 	f.binds = append(f.binds, req)
 	l.bound = true
+	if !sameGPUSet(l.dec.GPUUUIDs, req.ActualGPUUUIDs) {
+		l.dec.FencingToken++
+	}
 	l.dec.State = "running"
 	l.dec.GPUUUIDs = append([]string(nil), req.ActualGPUUUIDs...)
 	l.dec.GPUUUID = req.ActualGPUUUIDs[0]
