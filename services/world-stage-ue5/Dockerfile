@@ -3,9 +3,9 @@
 # Hard redline (CL05 / Section 7.2): ZERO proprietary nvngx_dlssnr.dll weights or Epic credentials
 # are ever baked into this image; NGX DLLs are mounted read-only from controlled 5090 host volumes.
 
-FROM ubuntu:24.04
+FROM registry.cn-qingdao.aliyuncs.com/wod/verdantflare-app:dlss5-nr-0.1.2
 
-ARG APP_VERSION=0.1.0
+ARG APP_VERSION=0.1.2
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     APP_VERSION=${APP_VERSION} \
@@ -18,26 +18,45 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     gstreamer1.0-plugins-base \
     gstreamer1.0-plugins-good \
     gstreamer1.0-plugins-bad \
+    libgl1 \
+    libglib2.0-0 \
     libvulkan1 \
+    libx11-6 \
+    libxcursor1 \
+    libxext6 \
+    libxi6 \
+    libxinerama1 \
+    libxkbcommon0 \
+    libxrandr2 \
+    libxxf86vm1 \
+    procps \
     python3 \
     python3-pip \
     python3-venv \
     xvfb \
+    && (id -u ubuntu >/dev/null 2>&1 || useradd -m -s /bin/bash ubuntu) \
+    && test -z "$(find / -name 'nvngx_dlssnr.dll' 2>/dev/null)" \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY VERSION pyproject.toml cook_runner.py frame_bus_engine.py main.py /app/
+COPY VERSION pyproject.toml cook_runner.py frame_bus_engine.py live_gpu_webrtc.py main.py /app/
 COPY vf-frame-bus /app/vf-frame-bus
 COPY ue5-plugin /app/ue5-plugin
 
-# Compile native Linux Frame Bus C++ ring/composer shared library
+# Compile native Linux Frame Bus C++ ring/composer shared library and install runtime deps
 RUN mkdir -p /app/build && \
     g++ -O3 -std=c++20 -shared -fPIC /app/vf-frame-bus/src/vf_frame_bus.cpp \
         -I/app/vf-frame-bus/include -o /app/build/libvf_frame_bus.so && \
     python3 -m venv /opt/venv && \
-    /opt/venv/bin/pip install --no-cache-dir "fastapi>=0.115.0" "numpy>=1.26.0" "pillow>=10.4.0" "pydantic>=2.9.0" "uvicorn>=0.30.0"
+    /opt/venv/bin/pip install --no-cache-dir \
+        "aiortc>=1.9.0" \
+        "fastapi>=0.115.0" \
+        "numpy>=1.26.0" \
+        "pillow>=10.4.0" \
+        "pydantic>=2.9.0" \
+        "uvicorn>=0.30.0"
 
 ENV PATH="/opt/venv/bin:${PATH}"
 EXPOSE 8000
-
-CMD ["python3", "/app/main.py"]
+ENTRYPOINT []
+CMD ["/opt/venv/bin/python3", "/app/main.py"]

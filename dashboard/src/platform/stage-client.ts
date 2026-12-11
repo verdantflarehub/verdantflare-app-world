@@ -65,6 +65,11 @@ export interface StageTelemetry {
   history_reset_count?: number
 }
 
+export interface StageRTCConfig {
+  iceTransportPolicy?: 'all' | 'relay'
+  iceServers?: Array<{ urls: string | string[]; username?: string; credential?: string }>
+}
+
 export interface StageSessionView {
   stage_session_id: string
   project_id: string
@@ -81,6 +86,7 @@ export interface StageSessionView {
     }
   }
   telemetry?: StageTelemetry
+  rtc_config?: StageRTCConfig
 }
 
 export interface DataChannelLike {
@@ -106,7 +112,7 @@ export interface PeerConnectionLike {
   close(): void
 }
 
-export type PeerConnectionFactory = (config?: { iceServers?: Array<{ urls: string | string[] }> }) => PeerConnectionLike
+export type PeerConnectionFactory = (config?: StageRTCConfig) => PeerConnectionLike
 
 const scopeIdentity = (ctx: Readonly<Context>) =>
   JSON.stringify([ctx.userId, ctx.organizationId, ctx.stationId, ctx.projectId, ctx.appId, ctx.installationId, ctx.contextRevision])
@@ -147,7 +153,12 @@ export function assertSafeStagePayload(payload: unknown): void {
     const visit = (node: unknown, keyName = ''): void => {
       if (!node) return
       if (typeof node === 'string') {
-        if (keyName !== 'sdp' && keyName !== 'candidate' && FORBIDDEN_INTERNAL_ENDPOINT_RE.test(node)) {
+        const isSdpOrTurn =
+          keyName === 'sdp' ||
+          keyName === 'answer_sdp' ||
+          keyName === 'candidate' ||
+          (keyName === 'urls' && /^turns?:/i.test(node))
+        if (!isSdpOrTurn && FORBIDDEN_INTERNAL_ENDPOINT_RE.test(node)) {
           throw new StageRequestError('UNSAFE_UPSTREAM_ENDPOINT', 502, '响应包含受禁的内部容器地址，已阻断连接。')
         }
         return
@@ -290,6 +301,7 @@ export interface ConnectWebRTCOptions {
   stageSessionId: string
   initialSeatRole: StageSeatRole
   initialSeatGeneration: number
+  rtcConfig?: StageRTCConfig
   splitIntervalMs?: number
   peerFactory?: PeerConnectionFactory
   onRemoteStream?: (stream: unknown) => void
@@ -297,7 +309,7 @@ export interface ConnectWebRTCOptions {
   onChannelError?: (error: StageRequestError) => void
 }
 
-function defaultPeerFactory(config?: { iceServers?: Array<{ urls: string | string[] }> }): PeerConnectionLike {
+function defaultPeerFactory(config?: StageRTCConfig): PeerConnectionLike {
   const Ctor = (globalThis as unknown as { RTCPeerConnection?: new (cfg?: unknown) => PeerConnectionLike }).RTCPeerConnection
   if (!Ctor) throw new StageRequestError('WEBRTC_UNSUPPORTED', 501, '当前浏览器环境不支持 WebRTC 实时串流。')
   return new Ctor(config)
@@ -403,7 +415,7 @@ export function createStageClient(sdk: AppSDK) {
     if (disposed || hidden) throw cancelledError()
     const myScopeEpoch = scopeEpoch
     const factory = options.peerFactory || defaultPeerFactory
-    const pc = factory()
+    const pc = factory(options.rtcConfig)
     let peerClosed = false
     let webrtcSessionId = ''
     let renegotiationCount = 0

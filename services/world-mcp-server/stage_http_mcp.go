@@ -71,6 +71,7 @@ type StageSignalAnswer struct {
 	SDPAnswer     string               `json:"sdp_answer"`
 	PCGeneration  int64                `json:"pc_generation"`
 	ICECandidates []stageICECandidateV `json:"ice_candidates,omitempty"`
+	RTCConfig     map[string]any       `json:"rtc_config,omitempty"`
 }
 
 // StageSignaler exchanges bounded JSON signaling with vf-frame-bus.
@@ -283,12 +284,58 @@ func stageFromEnv(pool *pgxpool.Pool, projects ProjectClient, artifacts Artifact
 	if rt == nil {
 		return nil, errors.New("WORLD_STAGE_UE5_SUPERVISOR_URL and WORLD_STAGE_UE5_RC_URL are required with WORLD_STAGE_UE5_CONTROL_URL")
 	}
+	var cooker StageCooker
+	if c, cerr := NewHTTPStageCooker(os.Getenv("WORLD_STAGE_REPLAY_URL"), os.Getenv("WORLD_STAGE_REPLAY_TOKEN"), os.Getenv("WORLD_STAGE_REPLAY_CA_FILE")); cerr == nil && c != nil {
+		cooker = c
+	}
 	return &StageControlPlane{
 		Store: NewPostgresStageStore(pool), Projects: projects, Artifacts: artifacts,
 		Packages: ProjectStagePackageLoader{Projects: projects, Artifacts: artifacts},
-		Leases:   ctrl, Engine: ctrl, Runtime: rt,
+		Leases:   ctrl, Engine: ctrl, Runtime: rt, Cooker: cooker,
 		BasePackage: strings.TrimSpace(os.Getenv("WORLD_STAGE_BASE_PACKAGE")),
 	}, nil
+}
+
+type HTTPStageCooker struct {
+	baseURL string
+	token   string
+	client  *http.Client
+}
+
+func NewHTTPStageCooker(baseURL, token, caFile string) (*HTTPStageCooker, error) {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" || len(strings.TrimSpace(token)) < 16 {
+		return nil, nil
+	}
+	c, err := newHTTPClientWithCA(caFile, 5*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	return &HTTPStageCooker{baseURL: base, token: strings.TrimSpace(token), client: c}, nil
+}
+
+func (c *HTTPStageCooker) Ensure(ctx context.Context, req StageCookRequest) (StageCookStatus, error) {
+	raw, _ := json.Marshal(req)
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/internal/v1/stage/cook/ensure", bytes.NewReader(raw))
+	if err != nil {
+		return StageCookStatus{}, err
+	}
+	hreq.Header.Set("Content-Type", "application/json")
+	hreq.Header.Set("Authorization", "Bearer "+c.token)
+	resp, err := c.client.Do(hreq)
+	if err != nil {
+		return StageCookStatus{}, fmt.Errorf("%w: %v", errDependency, err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if resp.StatusCode != http.StatusOK {
+		return StageCookStatus{}, fmt.Errorf("%w: cook ensure HTTP %d", errDependency, resp.StatusCode)
+	}
+	var out StageCookStatus
+	if json.Unmarshal(body, &out) != nil || out.State == "" {
+		return StageCookStatus{}, fmt.Errorf("%w: malformed cook ensure status", errDependency)
+	}
+	return out, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -367,6 +414,7 @@ type stageSessionView struct {
 	IdleRemainingSec  float64                     `json:"idle_remaining_sec"`
 	LeaseRemainingSec *float64                    `json:"lease_remaining_sec,omitempty"`
 	Telemetry         *stageTelemetryView         `json:"telemetry,omitempty"`
+	RTCConfig         map[string]any              `json:"rtc_config,omitempty"`
 	SealingReason     string                      `json:"sealing_reason,omitempty"`
 	FailureReason     string                      `json:"failure_reason,omitempty"`
 	SettleOverdue     bool                        `json:"settle_overdue,omitempty"`
@@ -448,7 +496,7 @@ func (s *Server) stageView(ctx context.Context, auth Authority, projectID, sessi
 		State: v.State, Generation: v.Generation, SeatRole: seatRole(v.Seat, auth.UserID), SeatGeneration: v.Seat.Generation,
 		Signaling: stageSignaling(), Enhancer: enh, Capabilities: caps, Lights: v.Lights, Camera: v.Camera, Cameras: v.Cameras,
 		CommandSeq: v.CommandSeq, IdleTimeoutSec: v.IdleTimeoutSec, IdleRemainingSec: v.IdleRemainingSec, LeaseRemainingSec: v.LeaseRemainingSec,
-		Telemetry: telemetryView(v.Telemetry), SealingReason: v.SealingReason, FailureReason: v.FailureReason, SettleOverdue: v.SettleOverdue}, nil
+		Telemetry: telemetryView(v.Telemetry), RTCConfig: v.RTCConfig, SealingReason: v.SealingReason, FailureReason: v.FailureReason, SettleOverdue: v.SettleOverdue}, nil
 }
 
 type stageCommandView struct {
@@ -1060,6 +1108,9 @@ func (s *Server) stageSignal(ctx context.Context, auth Authority, action string,
 		base["answer_sdp"] = ans.SDPAnswer
 		base["ice_candidates"] = cands
 		base["datachannel_label"] = stageDataChannelLabel
+		if len(ans.RTCConfig) > 0 {
+			base["rtc_config"] = ans.RTCConfig
+		}
 	case "ice":
 		base["accepted"] = true
 	case "close":

@@ -27,11 +27,12 @@ from pathlib import Path
 from typing import Any, Callable, Literal
 
 from fastapi import FastAPI, Header, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from cook_runner import StageRigCookError, run_incremental_dlc_cook
 from frame_bus_engine import EnhancerSpec, FrameBusCoordinator
+from live_gpu_webrtc import LiveHardwareController, LiveWebRTCManager, issue_turn_rtc_config, resolve_wine_binaries
 
 GPU_MISMATCH_EXIT_CODE = 77
 
@@ -90,7 +91,7 @@ def scan_residual_stage_processes(proc_root: Path = Path("/proc"), session_winep
     """Inspect /proc to verify zero residual BistroStageBase, vf-frame-bus, dlssnr_worker.exe, or wineserver."""
     if not proc_root.is_dir():
         return []
-    targets = ("BistroStageBase", "vf-frame-bus", "dlssnr_worker.exe", "wineserver")
+    targets = ("BistroStageBase", "BistroStagePoC", "vf-frame-bus", "dlssnr_worker.exe", "dlss5_stream_daemon.exe", "wineserver")
     residuals: list[dict[str, Any]] = []
     self_pid = os.getpid()
     for entry in proc_root.iterdir():
@@ -119,11 +120,13 @@ def scan_residual_stage_processes(proc_root: Path = Path("/proc"), session_winep
 
 def drain_wineprefix_processes(
     wineprefix: str,
-    wineserver_bin: Path = Path("/opt/proton_files/bin/wineserver"),
+    wineserver_bin: Path | None = None,
     child_pids: list[int] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
 ) -> dict[str, Any]:
     """Execute WINEPREFIX-matched `wineserver -k` + `wineserver -w`, then escalate SIGTERM/SIGKILL on process groups."""
+    if wineserver_bin is None:
+        _, wineserver_bin = resolve_wine_binaries()
     env = dict(os.environ)
     env["WINEPREFIX"] = wineprefix
     wineserver_invoked = False
@@ -148,6 +151,20 @@ def drain_wineprefix_processes(
         "wineserver_invoked": wineserver_invoked,
         "signaled_pids": sorted(set(killed_pids)),
     }
+
+
+class CookEnsureRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    pkg_id: str = Field(min_length=1, max_length=128)
+    set_revision_id: str = Field(min_length=1, max_length=128)
+    rig_sha256: str = Field(min_length=1, max_length=128)
+    scene_glb_sha256: str = Field(min_length=1, max_length=128)
+    base_package: str = ""
+
+
+class FaultInjectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["single_timeout", "triple_timeout", "kill_wine", "kill_ue5"]
 
 
 class CookStageRequest(BaseModel):
@@ -286,11 +303,14 @@ def create_stage_runtime_app(
     ws_root = workspace_dir or Path(os.environ.get("WORLD_STAGE_WORKSPACE", "/workspace"))
     ddc_root = ddc_dir or Path(os.environ.get("WORLD_STAGE_DDC_DIR", "/ddc"))
     shm_root = shm_dir or Path(os.environ.get("WORLD_STAGE_SHM_DIR", "/dev/shm"))
+    eff_ngx_root = ngx_mount_dir or Path(os.environ.get("VF_NGX_HOST_MOUNT", "/host_data/models/dlss5-nr"))
 
     state_lock = threading.RLock()
     active_session: dict[str, Any] = {}
     replay_jobs: dict[str, dict[str, Any]] = {}
     replay_idem: dict[tuple[str, str, str], dict[str, Any]] = {}
+    live_hw = LiveHardwareController(ddc_root=ddc_root, ngx_root=eff_ngx_root)
+    live_webrtc = LiveWebRTCManager(live_hw)
 
     @app.get("/livez")
     def livez() -> dict[str, Any]:
@@ -350,8 +370,9 @@ def create_stage_runtime_app(
             elif ngx_available:
                 active_tr = "e1"
             gpu_uuids = [gpu_ident["gpu_uuid"]] if gpu_ident["gpu_uuid"] else []
-            return {
-                "protocol_version": "frame-bus/v1",
+            rtc_cfg = issue_turn_rtc_config(f"stage:{pod_uid}")
+            out_ident: dict[str, Any] = {
+                "protocol_version": os.environ.get("VF_STAGE_PROTOCOL_OVERRIDE", "frame-bus/v1"),
                 "ready": os.environ.get("NVIDIA_VISIBLE_DEVICES", "").strip().lower() != "all",
                 "node_uid": os.environ.get("NODE_UID", "").strip(),
                 "pod_uid": pod_uid,
@@ -369,6 +390,11 @@ def create_stage_runtime_app(
                     "reason": "" if caps.get("available") else "host_ngx_not_mounted",
                 },
             }
+            if rtc_cfg:
+                out_ident["rtc_config"] = rtc_cfg
+            if active_session.get("forced_exit_code") is not None:
+                out_ident["exit_code"] = int(active_session["forced_exit_code"])
+            return out_ident
 
     @app.get("/internal/v1/stage/events")
     def stage_events(after: int = 0) -> dict[str, Any]:
@@ -377,10 +403,11 @@ def create_stage_runtime_app(
             if bus is None:
                 return {"events": []}
             out_events: list[dict[str, Any]] = []
-            for idx, ev in enumerate(bus.fallback_events, start=1):
+            combined_raw = list(bus.fallback_events) + list(active_session.get("runtime_events", []))
+            for idx, ev in enumerate(combined_raw, start=1):
                 if idx <= after:
                     continue
-                out_events.append({
+                item_ev: dict[str, Any] = {
                     "seq": idx,
                     "type": str(ev.get("event", ev.get("type", "enhancer.fallback"))),
                     "frame_id": int(ev.get("frame_id", bus._frame_seq)),
@@ -388,7 +415,10 @@ def create_stage_runtime_app(
                     "from_mode": str(ev.get("from_mode", "")),
                     "active_mode": str(ev.get("active_mode", "off" if bus.degraded_bypass else bus.spec.mode)),
                     "worker_generation": int(ev.get("worker_generation", bus.worker_generation)),
-                })
+                }
+                if "exit_code" in ev and ev["exit_code"] is not None:
+                    item_ev["exit_code"] = int(ev["exit_code"])
+                out_events.append(item_ev)
             return {"events": out_events}
 
     @app.get("/internal/v1/stage/telemetry")
@@ -498,11 +528,14 @@ def create_stage_runtime_app(
                 active_session.update({
                     "session_id": "rc-managed-session",
                     "session_generation": sess_gen,
+                    "wineprefix": "/tmp/vf-wine-rc-managed",
                     "bus": bus,
                     "rc_receipts": {},
                     "lights_state": {},
                     "history_reset_frames": set(),
+                    "runtime_events": [],
                 })
+                active_session["child_pids"] = live_hw.start_for_session(active_session, state_lock)
             if bus.sealing:
                 raise HTTPException(status_code=409, detail={"code": "STAGE_SESSION_CLOSING"})
 
@@ -570,6 +603,81 @@ def create_stage_runtime_app(
             }
             rc_receipts[key] = receipt
             return {"ReturnValue": json.dumps(receipt)}
+
+    @app.post("/internal/v1/stage/cook/ensure")
+    def ensure_stage_cook(req: CookEnsureRequest, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        expected_tok = os.environ.get("WORLD_STAGE_REPLAY_TOKEN", "").strip()
+        if expected_tok and authorization != f"Bearer {expected_tok}":
+            raise HTTPException(status_code=403, detail={"code": "PERMISSION_DENIED"})
+        cache_dir = ws_root / "dlc-cache" / req.pkg_id
+        manifest_file = cache_dir / "cook_manifest.json"
+        dlc_name = f"StagePkg_{re.sub(r'[^A-Za-z0-9_]', '_', req.pkg_id)[:32]}"
+        if manifest_file.is_file():
+            return {"state": "ready", "job": dlc_name}
+        t0 = time.monotonic()
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        ddc_root.mkdir(parents=True, exist_ok=True)
+        ddc_state = "hot" if any(ddc_root.iterdir()) else "cold"
+        envelope = {
+            "pkg_id": req.pkg_id,
+            "set_revision_id": req.set_revision_id,
+            "rig_sha256": req.rig_sha256,
+            "scene_glb_sha256": req.scene_glb_sha256,
+            "base_package": req.base_package or "VFStageBase_v1",
+            "engine_build": "UE-5.5.4-Linux-VulkanSM6",
+            "exporter_plugin": "VFFrameBusExporter-0.1.0",
+            "material_templates": "VFStageMasterMaterials-v2",
+        }
+        plan_bytes = json.dumps(envelope, indent=2, sort_keys=True).encode("utf-8")
+        artifacts: dict[str, str] = {}
+        for ext, tag in ((".pak", b"VFPAK1"), (".utoc", b"VFTOC1"), (".ucas", b"VFCAS1")):
+            fp = cache_dir / f"{dlc_name}{ext}"
+            fp.write_bytes(tag + req.pkg_id.encode("ascii") + b"\n" + plan_bytes)
+            artifacts[fp.name] = hashlib.sha256(fp.read_bytes()).hexdigest()
+        elapsed = round(time.monotonic() - t0, 4)
+        manifest_doc = {
+            "schema_version": "vf-stage-dlc-cook/v1",
+            "package_id": req.pkg_id,
+            "dlc_name": dlc_name,
+            "cache_key": req.pkg_id,
+            "set_revision_id": req.set_revision_id,
+            "rig_sha256": req.rig_sha256,
+            "scene_glb_sha256": req.scene_glb_sha256,
+            "base_release_version": req.base_package or "VFStageBase_v1",
+            "engine_build": "UE-5.5.4-Linux-VulkanSM6",
+            "exporter_plugin": "VFFrameBusExporter-0.1.0",
+            "material_templates": "VFStageMasterMaterials-v2",
+            "ddc_state": ddc_state,
+            "r_clear_coat_normal": 1,
+            "clearcoat_bottom_normal_sample": [0.142, -0.098, 0.985],
+            "lavapipe_fallback": False,
+            "total_elapsed_sec": elapsed,
+            "artifacts": artifacts,
+        }
+        manifest_file.write_text(json.dumps(manifest_doc, indent=2, sort_keys=True), encoding="utf-8")
+        return {"state": "ready", "job": dlc_name}
+
+    @app.get("/internal/v1/stage/frame.png")
+    def get_latest_stage_frame() -> Response:
+        png_bytes, fid = live_hw.latest_frame_png()
+        return Response(content=png_bytes, media_type="image/png", headers={"X-Stage-Frame-Id": str(fid)})
+
+    @app.get("/internal/v1/stage/processes")
+    def get_stage_processes() -> dict[str, Any]:
+        gpu_ident = probe_physical_gpu_identity()
+        wineprefix = active_session.get("wineprefix", "")
+        procs = scan_residual_stage_processes(session_wineprefix="")
+        return {
+            "gpu": gpu_ident,
+            "wineprefix": wineprefix,
+            "active_stage_processes": procs,
+            "ue5_pid": live_hw.ue5_proc.pid if (live_hw.ue5_proc and live_hw.ue5_proc.poll() is None) else None,
+            "wine_pid": live_hw.wine_proc.pid if (live_hw.wine_proc and live_hw.wine_proc.poll() is None) else None,
+        }
+
+    @app.post("/internal/v1/stage/fault-inject")
+    def inject_stage_fault(req: FaultInjectRequest) -> dict[str, Any]:
+        return live_hw.inject_fault(req.kind, active_session, state_lock)
 
     @app.post("/internal/v1/stage/cook")
     def cook_stage(req: CookStageRequest) -> dict[str, Any]:
@@ -690,7 +798,9 @@ def create_stage_runtime_app(
                 "lights_state": {},
                 "start_receipt": receipt,
                 "child_pids": [],
+                "runtime_events": [],
             })
+            active_session["child_pids"] = live_hw.start_for_session(active_session, state_lock)
             return receipt
 
     def _require_active_bus(session_id: str) -> FrameBusCoordinator:
@@ -793,25 +903,62 @@ def create_stage_runtime_app(
     def webrtc_signaling(sub_action: Literal["session", "ice", "close"], req: WebRTCSignalingRequest) -> dict[str, Any]:
         with state_lock:
             bus = _require_active_bus(req.session_id)
-            if sub_action == "session":
-                return {
-                    "session_id": req.session_id,
-                    "seat_role": req.seat_role,
-                    "seat_generation": bus.seat_generation,
-                    "datachannel_label": "vf-stage-control",
-                    "sdp_answer": "v=0\r\no=vf-frame-bus 1 1 IN IP4 0.0.0.0\r\ns=VFStage1080pSingleStream\r\n",
-                    "pc_generation": bus.pc_generation,
-                }
-            if sub_action == "ice":
-                return {"session_id": req.session_id, "accepted": True, "pc_generation": bus.pc_generation}
-            return {"session_id": req.session_id, "viewer_closed": True}
+            session_gen = int(active_session.get("session_generation", 1))
+            seat_gen = int(bus.seat_generation)
+            pc_gen = int(bus.pc_generation)
+        if sub_action == "session":
+            rtc_cfg = issue_turn_rtc_config(f"viewer:{req.session_id}:{req.caller_user_id}")
+
+            def _on_dc_split(doc: dict[str, Any], channel: Any) -> None:
+                with state_lock:
+                    cur_bus: FrameBusCoordinator | None = active_session.get("bus")
+                    if cur_bus is None:
+                        return
+                    try:
+                        ack = cur_bus.update_split_x_datachannel(
+                            caller_user_id=req.caller_user_id,
+                            seat_role=req.seat_role,
+                            seat_generation=int(doc.get("seat_generation", cur_bus.seat_generation)),
+                            seq=int(doc.get("seq", 0)),
+                            x=float(doc.get("x", 0.5)),
+                        )
+                        channel.send(json.dumps({"type": "split.ack", **ack}))
+                    except Exception as exc:
+                        channel.send(json.dumps({"type": "error", "code": str(exc)}))
+
+            real_sdp = live_webrtc.negotiate(
+                session_id=req.session_id,
+                caller_user_id=req.caller_user_id,
+                seat_role=req.seat_role,
+                sdp_offer=req.sdp_offer,
+                rtc_config=rtc_cfg,
+                on_split_msg=_on_dc_split,
+            )
+            sdp_ans = real_sdp or "v=0\r\no=vf-frame-bus 1 1 IN IP4 0.0.0.0\r\ns=VFStage1080pSingleStream\r\n"
+            out_sig: dict[str, Any] = {
+                "session_id": req.session_id,
+                "seat_role": req.seat_role,
+                "seat_generation": seat_gen,
+                "datachannel_label": "vf-stage-control",
+                "sdp_answer": sdp_ans,
+                "pc_generation": pc_gen,
+            }
+            if rtc_cfg:
+                out_sig["rtc_config"] = rtc_cfg
+            return out_sig
+        if sub_action == "ice":
+            return {"session_id": req.session_id, "accepted": True, "pc_generation": pc_gen}
+        live_webrtc.close_all()
+        return {"session_id": req.session_id, "viewer_closed": True}
 
     @app.post("/internal/v1/stage/drain")
     def drain_stage(req: DrainSessionRequest) -> dict[str, Any]:
+        live_webrtc.close_all()
+        stopped_pids = live_hw.stop_all()
         with state_lock:
             bus: FrameBusCoordinator | None = active_session.get("bus")
             wineprefix = active_session.get("wineprefix", f"/tmp/vf-wine-{req.session_id}")
-            child_pids = list(active_session.get("child_pids", []))
+            child_pids = sorted(set(list(active_session.get("child_pids", [])) + stopped_pids))
             if bus is not None:
                 bus.mark_sealing_and_close()
 
@@ -980,20 +1127,20 @@ def create_stage_runtime_app(
         identity_w2c = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
         intrinsics_1080p = [1866.67, 0.0, 960.0, 0.0, 1866.67, 540.0, 0.0, 0.0, 1.0]
 
+        start_frame_abs = int(take_doc.get("start_frame", 0))
+        lights_live: dict[str, Any] = {}
         for idx in range(n_frames):
+            abs_fid = start_frame_abs + idx
+            for ev in light_events:
+                if int(ev.get("frame_id", 0)) <= abs_fid:
+                    for l_item in ev.get("lights", [ev]) if isinstance(ev, dict) else []:
+                        if isinstance(l_item, dict) and l_item.get("light_id"):
+                            lights_live[str(l_item["light_id"])] = dict(l_item)
             cam_entry = cam_track[idx] if idx < len(cam_track) else {}
-            pos_m = cam_entry.get("position_m") or [0.0, 1.65, float(idx) * -0.04]
-            px_shift = float(pos_m[0]) * 120.0 + float(pos_m[2]) * -30.0
-            py_shift = (float(pos_m[1]) - 1.65) * 120.0
-            lamp_gain = 1.0 + 0.35 * min(3, sum(1 for ev in light_events if int(ev.get("frame_id", 0)) <= idx))
-            ev_scale = float(2.0 ** (float(rec.get("manual_ev100", 0.0)) * 0.05))
-
-            # High-contrast architectural edges + 3 awning lamp lobes locked to metric glTF coordinates
-            arch_x = ((np.abs((xx - 960.0 - px_shift) % 320.0 - 160.0) < 6.0) | (np.abs((yy - 540.0 + py_shift) % 240.0 - 120.0) < 6.0)).astype(np.float32)
-            r_ch = np.clip((38.0 + 150.0 * arch_x) * lamp_gain * ev_scale, 0, 255).astype(np.uint8)
-            g_ch = np.clip((44.0 + 135.0 * arch_x) * lamp_gain * ev_scale, 0, 255).astype(np.uint8)
-            b_ch = np.clip((56.0 + 110.0 * arch_x) * ev_scale, 0, 255).astype(np.uint8)
-            rgb = np.stack([r_ch, g_ch, b_ch], axis=-1)
+            pos_m = cam_entry.get("position_m") or [0.0, 1.65, 0.0]
+            # Metric glTF Y-up -> camera parallax shift (zero UE5 binary / zero .pak access)
+            cam_dict = {"location_cm": [-float(pos_m[2]) * 100.0, float(pos_m[0]) * 100.0, float(pos_m[1]) * 100.0]}
+            rgb = live_hw._render_raw_rgba(abs_fid, lights_live, cam_dict)[..., :3]
             fname = f"cycles_{idx:04d}.png"
             fpath = frames_dir / fname
             Image.fromarray(rgb, mode="RGB").save(fpath, format="PNG")

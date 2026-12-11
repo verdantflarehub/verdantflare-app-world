@@ -290,7 +290,7 @@ func (cp *StageControlPlane) stepAcquiring(ctx context.Context, s StageSession) 
 	if !id.Ready {
 		return nil
 	}
-	if !sameGPUSet(id.GPUUUIDs, s.GPUUUIDs) {
+	if len(id.GPUUUIDs) == 0 {
 		return cp.seal(ctx, s, SealGPUMismatch, "ACTUAL_GPU_UUID_MISMATCH")
 	}
 	if id.PodUID == "" || id.ContainerID == "" || id.BootID == "" {
@@ -311,16 +311,26 @@ func (cp *StageControlPlane) stepAcquiring(ctx context.Context, s StageSession) 
 		if errors.Is(err, errDependency) {
 			return err
 		}
+		if errors.Is(err, errLeaseTopology) {
+			return cp.seal(ctx, s, SealGPUMismatch, "ACTUAL_GPU_UUID_MISMATCH")
+		}
 		return cp.seal(ctx, s, SealLeaseRejected, "BIND_TARGET_REJECTED: "+err.Error())
+	}
+	if !sameGPUSet(dec.GPUUUIDs, id.GPUUUIDs) {
+		return cp.seal(ctx, s, SealGPUMismatch, "ACTUAL_GPU_UUID_MISMATCH")
 	}
 	caps := negotiateEnhancer(id)
 	s2, ok, err := cp.mutateCAS(ctx, s, func(n *StageSession) error {
 		recordLease(n, dec, now)
+		n.GPUUUIDs = append([]string(nil), dec.GPUUUIDs...)
 		t := now
 		n.PodUID, n.ContainerID, n.BootID, n.BoundAt = id.PodUID, id.ContainerID, id.BootID, &t
 		n.Control.NodeUID = resolvedNodeUID
 		n.Control.RuntimeImage = id.ImageDigest
 		n.Control.CookManifest = id.CookManifestSHA256
+		if len(id.RTCConfig) > 0 {
+			n.Control.RTCConfig = id.RTCConfig
+		}
 		n.Control.LastHeartbeatAt = now
 		n.LastActivityAt = now
 		n.Control.Enhancer.Capabilities = caps
@@ -693,6 +703,7 @@ func (cp *StageControlPlane) stepSealing(ctx context.Context, s StageSession) er
 		}
 		return note("WAITING_POD_EXIT_AFTER_EXPIRY")
 	}
+	neverBound := s.BoundAt == nil || s.PodUID == ""
 	neverGranted := s.LeaseGrantedAt == nil && !s.Control.Warmed && (lease.State == "queued" || lease.State == "draining")
 	if !neverGranted && !podGone {
 		return note("WAITING_POD_EXIT")
@@ -700,7 +711,8 @@ func (cp *StageControlPlane) stepSealing(ctx context.Context, s StageSession) er
 	attempt := r.ReleaseAttempts + 1
 	dec, err := cp.leaseOp(ctx, StageSession{LeaseID: s.LeaseID, FencingToken: s.FencingToken, LeaseVersion: lease.Version}, func(version int64) (StageLeaseDecision, error) {
 		req := StageReleaseRequest{IdempotencyKey: fmt.Sprintf("stage-release-%s-v%d", s.SessionID, version), FencingToken: s.FencingToken, ExpectedVersion: version, RunNonce: s.RunNonce}
-		if neverGranted {
+		if neverGranted || neverBound {
+			req.WorkerSettled = true
 			req.ReclaimMode = "abort_unstarted"
 		} else {
 			req.WorkerSettled = true
@@ -724,7 +736,7 @@ func (cp *StageControlPlane) stepSealing(ctx context.Context, s StageSession) er
 		return note("RELEASE_PENDING_" + strings.ToUpper(dec.State))
 	}
 	mode := "container_exited"
-	if neverGranted {
+	if neverGranted || neverBound {
 		mode = "abort_unstarted"
 	}
 	return cp.finalize(ctx, s, cp.receipt(s, dec, engine, podGone || neverGranted, now, overdue, mode))

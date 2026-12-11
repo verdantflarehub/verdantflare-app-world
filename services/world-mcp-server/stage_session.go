@@ -298,6 +298,7 @@ type StageStatusView struct {
 	Cameras           map[string]StageCameraState `json:"cameras"`
 	CommandSeq        int64                       `json:"command_seq"`
 	Telemetry         *StageTelemetry             `json:"telemetry,omitempty"`
+	RTCConfig         map[string]any              `json:"rtc_config,omitempty"`
 	CleanupReceipt    json.RawMessage             `json:"cleanup_receipt,omitempty"`
 	SettleOverdue     bool                        `json:"settle_overdue,omitempty"`
 }
@@ -315,7 +316,7 @@ func (cp *StageControlPlane) Status(ctx context.Context, auth Authority, project
 	v := StageStatusView{SessionID: s.SessionID, ProjectID: s.ProjectID, SetRevisionID: s.SetRevisionID, State: s.State, Generation: s.Generation,
 		SealingReason: s.SealingReason, FailureReason: s.FailureReason, LeaseID: s.LeaseID, IdleTimeoutSec: s.IdleTimeoutSec,
 		Enhancer: s.Control.Enhancer, Seat: s.Control.Seat, Lights: s.Control.Lights, Camera: s.Control.Camera, Cameras: s.Control.Cameras,
-		CommandSeq: s.CommandSeq, CleanupReceipt: s.CleanupReceipt, SettleOverdue: s.Control.Reclaim.Overdue}
+		CommandSeq: s.CommandSeq, RTCConfig: s.Control.RTCConfig, CleanupReceipt: s.CleanupReceipt, SettleOverdue: s.Control.Reclaim.Overdue}
 	v.IdleRemainingSec = math.Max(0, float64(s.IdleTimeoutSec)-now.Sub(s.LastActivityAt).Seconds())
 	if exp, err := time.Parse(time.RFC3339Nano, s.Control.LeaseExpiresAt); err == nil && !stageTerminal(s.State) {
 		rem := math.Max(0, exp.Sub(now).Seconds())

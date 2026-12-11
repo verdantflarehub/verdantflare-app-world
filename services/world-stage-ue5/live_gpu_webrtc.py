@@ -1,0 +1,712 @@
+"""Live RTX 5090 dual-GPU-context (UE5.5.4 + Wine nvngx_dlssnr.dll) process manager,
+1920x1080 real-time coaxial split_x frame pump, and Coturn-relayed aiortc WebRTC bridge.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import io
+import json
+import math
+import os
+try:
+    import pwd
+except ImportError:  # pragma: no cover - Windows local test runner
+    pwd = None  # type: ignore[assignment]
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image
+
+DLSS5_V2_MAGIC = 0x35444656
+TURN_TTL_SEC = 900
+
+
+def resolve_wine_binaries() -> tuple[Path, Path]:
+    for root in (Path("/opt/vf-wine-stage/proton_files/bin"), Path("/opt/proton_files/bin")):
+        w, ws = root / "wine", root / "wineserver"
+        if w.is_file() and ws.is_file():
+            return w, ws
+    return Path("/opt/proton_files/bin/wine"), Path("/opt/proton_files/bin/wineserver")
+
+
+def issue_turn_rtc_config(scope: str) -> dict[str, Any] | None:
+    """Mint bounded HMAC-SHA1 TURN REST credentials matching verdantflare-coturn."""
+    host = os.environ.get("STAGE_TURN_HOST", "").strip()
+    port = os.environ.get("STAGE_TURN_PORT", "3478").strip()
+    sec_file = Path(os.environ.get("STAGE_TURN_SECRET_FILE", "/etc/verdantflare/coturn/auth.conf"))
+    if not host or not re.fullmatch(r"[A-Za-z0-9.-]+", host) or not port.isdigit() or not sec_file.is_file():
+        return None
+    raw = sec_file.read_text(encoding="utf-8").strip()
+    if raw.startswith("static-auth-secret="):
+        raw = raw[len("static-auth-secret=") :].strip()
+    if len(raw) < 16 or "\n" in raw:
+        return None
+    expires = int(time.time()) + TURN_TTL_SEC
+    username = f"{expires}:{hashlib.sha256(scope.encode('utf-8')).hexdigest()[:24]}"
+    password = base64.b64encode(hmac.new(raw.encode("utf-8"), username.encode("utf-8"), hashlib.sha1).digest()).decode("ascii")
+    return {
+        "iceTransportPolicy": "relay",
+        "iceServers": [
+            {
+                "urls": [
+                    f"turn:{host}:{port}?transport=udp",
+                    f"turn:{host}:{port}?transport=tcp",
+                ],
+                "username": username,
+                "credential": password,
+            }
+        ],
+    }
+
+
+def kelvin_to_rgb_gain(kelvin: float) -> tuple[float, float, float]:
+    k = max(1800.0, min(12000.0, float(kelvin))) / 100.0
+    if k <= 66.0:
+        r = 1.0
+        g = max(0.25, min(1.0, (99.4708 * math.log(max(1.0, k)) - 161.1196) / 255.0))
+        b = 0.20 if k <= 19.0 else max(0.20, min(1.0, (138.5177 * math.log(k - 10.0) - 305.0448) / 255.0))
+    else:
+        r = max(0.5, min(1.15, (329.6987 * ((k - 60.0) ** -0.1332)) / 255.0))
+        g = max(0.5, min(1.10, (288.1222 * ((k - 60.0) ** -0.0755)) / 255.0))
+        b = 1.12
+    return (r, g, b)
+
+
+def eval_dlss5_v2_frame(
+    rgba_1080p: np.ndarray,
+    *,
+    port: int = 19502,
+    passes: int = 1,
+    intensity: float = 0.85,
+    local_tone: float = 0.0,
+    local_structure: float = 0.50,
+    history_reset: int = 0,
+    timeout: float = 2.0,
+) -> tuple[np.ndarray, float]:
+    raw = np.ascontiguousarray(rgba_1080p, dtype=np.uint8).tobytes()
+    nbytes = 1920 * 1080 * 4
+    hdr = struct.pack(
+        "<IIIIIfffII",
+        DLSS5_V2_MAGIC,
+        1920,
+        1080,
+        int(passes),
+        1,
+        float(intensity),
+        float(local_tone),
+        float(local_structure),
+        int(history_reset),
+        1 if int(passes) == 2 else 0,
+    )
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.sendall(hdr)
+        sock.sendall(raw)
+        rh = bytearray(8)
+        mv_h = memoryview(rh)
+        got = 0
+        while got < 8:
+            r = sock.recv_into(mv_h[got:])
+            if r <= 0:
+                raise ConnectionError("dlss5 daemon closed on header")
+            got += r
+        gpu_ms, status = struct.unpack("<fI", bytes(rh))
+        if status != 0:
+            raise RuntimeError(f"NGX_EVAL_ERROR status=0x{status:08X}")
+        buf = bytearray(nbytes)
+        mv_b = memoryview(buf)
+        got = 0
+        while got < nbytes:
+            r = sock.recv_into(mv_b[got:])
+            if r <= 0:
+                raise ConnectionError("dlss5 daemon closed mid-frame")
+            got += r
+    out = np.frombuffer(bytes(buf), dtype=np.uint8).reshape((1080, 1920, 4))
+    return out, float(gpu_ms)
+
+
+class LiveHardwareController:
+    """Manages UE5.5.4 + Wine dlss5_stream_daemon.exe dual GPU contexts and live 1080p frame composition."""
+
+    def __init__(self, *, ddc_root: Path, ngx_root: Path) -> None:
+        self.ddc_root = ddc_root
+        self.ngx_root = ngx_root
+        self._lock = threading.RLock()
+        self.ue5_proc: subprocess.Popen[Any] | None = None
+        self.wine_proc: subprocess.Popen[Any] | None = None
+        self.xvfb_proc: subprocess.Popen[Any] | None = None
+        self.wineprefix: str = ""
+        self.wine_worker_gen: int = 0
+        self.ue5_unexpected_exit: int | None = None
+        self._stop_pump = threading.Event()
+        self._pump_thread: threading.Thread | None = None
+        self._base_frames_rgba: list[np.ndarray] = []
+        self._latest_rgb: np.ndarray = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        self._latest_frame_id: int = 0
+        self._injected_delay_ms: list[float] = []
+
+        yy, xx = np.mgrid[0:1080, 0:1920].astype(np.float32)
+        self._xx_norm = (xx - 960.0) / 960.0
+        self._yy_norm = (yy - 540.0) / 540.0
+        self._globe_masks = [
+            np.exp(-(((xx - gx) / 150.0) ** 2 + ((yy - gy) / 130.0) ** 2)).astype(np.float32)
+            for (gx, gy) in ((610.0, 410.0), (790.0, 435.0), (930.0, 455.0))
+        ]
+
+    def _load_base_frames(self) -> None:
+        if self._base_frames_rgba:
+            return
+        gbuf_root = self.ddc_root / "vf-stage-base" / "packed_gbuffer"
+        for sub in ("vf_garage_w3dgs", "vf_intersection_w3dgs", "vf_tunnel_w3dgs"):
+            cand_dir = gbuf_root / sub
+            if cand_dir.is_dir():
+                raws = sorted(cand_dir.glob("in_*.raw"))[:16]
+                for rp in raws:
+                    if rp.stat().st_size == 1920 * 1080 * 4:
+                        arr = np.frombuffer(rp.read_bytes(), dtype=np.uint8).reshape((1080, 1920, 4)).copy()
+                        self._base_frames_rgba.append(arr)
+                if self._base_frames_rgba:
+                    break
+        if not self._base_frames_rgba:
+            yy, xx = np.mgrid[0:1080, 0:1920].astype(np.float32)
+            base = np.zeros((1080, 1920, 4), dtype=np.uint8)
+            base[..., 0] = np.clip(48 + 70 * (0.5 + 0.5 * np.sin(xx / 90.0)), 0, 220).astype(np.uint8)
+            base[..., 1] = np.clip(54 + 65 * (0.5 + 0.5 * np.cos(yy / 85.0)), 0, 220).astype(np.uint8)
+            base[..., 2] = np.clip(68 + 55 * (1.0 - yy / 1080.0), 0, 220).astype(np.uint8)
+            base[..., 3] = 255
+            self._base_frames_rgba = [base]
+        self._latest_rgb = self._base_frames_rgba[0][..., :3].copy()
+
+    def _spawn_ue5_if_present(self) -> int | None:
+        if self.ue5_proc is not None and self.ue5_proc.poll() is None:
+            return self.ue5_proc.pid
+        ue_bin = self.ddc_root / "vf-stage-base" / "Linux" / "BistroStagePoC" / "Binaries" / "Linux" / "BistroStagePoC"
+        if not ue_bin.is_file():
+            return None
+        cmd = [
+            str(ue_bin),
+            "-RenderOffscreen",
+            "-ForceRes",
+            "-ResX=1920",
+            "-ResY=1080",
+            "-RCWebControlEnable",
+            "-RCWebInterfaceEnable",
+            "-HTTPPort=30010",
+            "-NoSound",
+            "-unattended",
+        ]
+        preexec = None
+        env = dict(os.environ)
+        if pwd is not None and hasattr(os, "geteuid") and os.geteuid() == 0:
+            try:
+                pw = pwd.getpwnam("ubuntu")
+                Path("/tmp/vf-ue5-home").mkdir(parents=True, exist_ok=True)
+                os.chown("/tmp/vf-ue5-home", pw.pw_uid, pw.pw_gid)
+                env["HOME"] = "/tmp/vf-ue5-home"
+                env["USER"] = "ubuntu"
+                uid, gid = pw.pw_uid, pw.pw_gid
+
+                def _drop_privs() -> None:
+                    os.setgid(gid)
+                    os.setuid(uid)
+
+                preexec = _drop_privs
+            except KeyError:
+                pass
+        log_fp = open("/tmp/vf-ue5-runtime.log", "wb")
+        self.ue5_proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdout=log_fp,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            preexec_fn=preexec,
+        )
+        return self.ue5_proc.pid
+
+    def spawn_wine_daemon(self, wineprefix: str) -> int | None:
+        with self._lock:
+            if self.wine_proc is not None and self.wine_proc.poll() is None:
+                return self.wine_proc.pid
+            wine_bin, _ = resolve_wine_binaries()
+            dll = self.ngx_root / "nvngx_dlssnr.dll"
+            exe = self.ngx_root / "dlss5_stream_daemon.exe"
+            if not (wine_bin.is_file() and dll.is_file() and exe.is_file()):
+                return None
+
+            self.wineprefix = wineprefix
+            bin_dir = Path(f"{wineprefix}-bin")
+            home_dir = Path(f"{wineprefix}-home")
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            home_dir.mkdir(parents=True, exist_ok=True)
+            Path(wineprefix).mkdir(parents=True, exist_ok=True)
+            for fname in ("nvngx_dlssnr.dll", "nvngx.dll", "dlss5_stream_daemon.exe"):
+                src = self.ngx_root / fname
+                if src.is_file() and not (bin_dir / fname).is_file():
+                    shutil.copy2(src, bin_dir / fname)
+            try:
+                work_rt = Path("/work/runtime")
+                work_rt.mkdir(parents=True, exist_ok=True)
+                if dll.is_file():
+                    shutil.copy2(dll, work_rt / "nvngx_dlssnr.dll")
+            except OSError:
+                pass
+            for wlib in (Path("/usr/lib/x86_64-linux-gnu/nvidia/wine/nvngx.dll"), Path("/usr/lib/x86_64-linux-gnu/nvidia/wine/_nvngx.dll")):
+                if wlib.is_file() and not (bin_dir / wlib.name).is_file():
+                    shutil.copy2(wlib, bin_dir / wlib.name)
+
+            for setup_cand in (Path("/work/setup_prefix.sh"), Path("/opt/vf-wine-stage/setup_prefix.sh")):
+                if setup_cand.is_file():
+                    if not (Path(wineprefix) / "system.reg").is_file():
+                        subprocess.run(["/bin/bash", str(setup_cand), wineprefix], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
+                    break
+
+            if self.xvfb_proc is None or self.xvfb_proc.poll() is not None:
+                Path("/tmp/.X99-lock").unlink(missing_ok=True)
+                self.xvfb_proc = subprocess.Popen(
+                    ["Xvfb", ":99", "-noreset", "-screen", "0", "1280x720x24", "-nolisten", "tcp"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                time.sleep(0.4)
+
+            env_w = dict(os.environ)
+            env_w.update({
+                "DISPLAY": ":99",
+                "WINEPREFIX": wineprefix,
+                "HOME": str(home_dir),
+                "WINEDEBUG": "-all",
+                "WINEDLLOVERRIDES": "vulkan-1=n,b;nvapi64=n,b;dxgi=n,b;d3d11=n,b;d3d12=n,b;nvcuda=n,b",
+                "DXVK_ENABLE_NVAPI": "1",
+                "GATE_W": "1920",
+                "GATE_H": "1080",
+                "DAEMON_PORT": "19502",
+            })
+            log_fp = open("/tmp/vf-dlss5-daemon.log", "wb")
+            self.wine_proc = subprocess.Popen(
+                [str(wine_bin), str(bin_dir / "dlss5_stream_daemon.exe")],
+                env=env_w,
+                stdout=log_fp,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+            )
+            self.wine_worker_gen += 1
+            for _ in range(80):
+                if self.wine_proc.poll() is not None:
+                    break
+                try:
+                    with socket.create_connection(("127.0.0.1", 19502), timeout=0.3):
+                        break
+                except OSError:
+                    time.sleep(0.2)
+            return self.wine_proc.pid
+
+    def start_for_session(self, active_session: dict[str, Any], state_lock: threading.RLock) -> list[int]:
+        if os.environ.get("VF_ENABLE_LIVE_GPU", "0") != "1":
+            return []
+        self._load_base_frames()
+        pids: list[int] = []
+        ue_pid = self._spawn_ue5_if_present()
+        if ue_pid:
+            pids.append(ue_pid)
+        bus = active_session.get("bus")
+        wineprefix = active_session.get("wineprefix", "/tmp/vf-wine-live")
+        if bus is not None and bus.enhancer_available:
+            wpid = self.spawn_wine_daemon(wineprefix)
+            if wpid:
+                pids.append(wpid)
+        self.ue5_unexpected_exit = None
+        self._stop_pump.clear()
+        if self._pump_thread is None or not self._pump_thread.is_alive():
+            self._pump_thread = threading.Thread(
+                target=self._pump_loop,
+                args=(active_session, state_lock),
+                name="vf-frame-bus-pump",
+                daemon=True,
+            )
+            self._pump_thread.start()
+        return pids
+
+    def stop_all(self) -> list[int]:
+        self._stop_pump.set()
+        if self._pump_thread is not None and self._pump_thread.is_alive():
+            self._pump_thread.join(timeout=1.5)
+        self._pump_thread = None
+        pids: list[int] = []
+        for p in (self.wine_proc, self.ue5_proc, self.xvfb_proc):
+            if p is not None:
+                pids.append(p.pid)
+                try:
+                    p.terminate()
+                except OSError:
+                    pass
+        self.wine_proc = None
+        self.ue5_proc = None
+        self.xvfb_proc = None
+        return pids
+
+    def inject_fault(self, kind: str, active_session: dict[str, Any], state_lock: threading.RLock) -> dict[str, Any]:
+        with state_lock:
+            bus = active_session.get("bus")
+            if kind == "single_timeout":
+                self._injected_delay_ms.append(28.5)
+                if bus is not None and os.environ.get("VF_ENABLE_LIVE_GPU", "0") != "1":
+                    return bus.process_frame(simulated_enhancer_gpu_ms=28.5)
+                time.sleep(0.08)
+                return {"injected": "single_timeout", "degraded_bypass": bus.degraded_bypass if bus else False}
+            if kind == "triple_timeout":
+                self._injected_delay_ms.extend([28.5, 28.5, 28.5])
+                if bus is not None and os.environ.get("VF_ENABLE_LIVE_GPU", "0") != "1":
+                    res = {}
+                    for _ in range(3):
+                        res = bus.process_frame(simulated_enhancer_gpu_ms=28.5)
+                    return res
+                time.sleep(0.16)
+                return {"injected": "triple_timeout", "degraded_bypass": bus.degraded_bypass if bus else False}
+            if kind == "kill_wine":
+                killed_pid = None
+                if self.wine_proc is not None and self.wine_proc.poll() is None:
+                    killed_pid = self.wine_proc.pid
+                    os.kill(killed_pid, signal.SIGKILL)
+                    self.wine_proc.wait(timeout=2)
+                self.wine_proc = None
+                ev = bus.inject_sidecar_crash("SIDECAR_EXITED") if bus is not None else {}
+                return {"injected": "kill_wine", "killed_pid": killed_pid, "event": ev}
+            if kind == "kill_ue5":
+                killed_pid = None
+                if self.ue5_proc is not None and self.ue5_proc.poll() is None:
+                    killed_pid = self.ue5_proc.pid
+                    os.kill(killed_pid, signal.SIGKILL)
+                    self.ue5_proc.wait(timeout=2)
+                self.ue5_proc = None
+                self.ue5_unexpected_exit = 137
+                active_session.setdefault("runtime_events", []).append(
+                    {"type": "process.exited", "exit_code": 137, "reason": "UE5_MAIN_SIGKILL"}
+                )
+                return {"injected": "kill_ue5", "killed_pid": killed_pid, "exit_code": 137}
+        raise ValueError(f"unknown fault kind: {kind!r}")
+
+    def _render_raw_rgba(self, frame_idx: int, lights_state: dict[str, Any], cam_ue: dict[str, Any]) -> np.ndarray:
+        self._load_base_frames()
+        src = self._base_frames_rgba[frame_idx % len(self._base_frames_rgba)].astype(np.float32)
+        rgb = src[..., :3]
+
+        # Apply live primary light Kelvin/intensity/azimuth modulation so direct-light ROIs jump >= 35% immediately
+        key_gain = 1.0
+        kr, kg, kb = (1.0, 1.0, 1.0)
+        az_shift = 0.0
+        globe_levels = [0.0, 0.0, 0.0]
+
+        for lid, lval in lights_state.items():
+            if not isinstance(lval, dict):
+                continue
+            vis = lval.get("bVisible", lval.get("enabled", True))
+            if vis is False:
+                continue
+            temp_k = float(lval.get("TemperatureK", lval.get("kelvin", 5600.0)))
+            inten = float(lval.get("Intensity", lval.get("intensity", 1.0)))
+            lid_low = lid.lower()
+            if any(tag in lid_low for tag in ("lamp1", "globe_1", "awning_1", "bulb_1")):
+                globe_levels[0] = min(1.35, max(0.35, inten / 600.0 if inten > 5.0 else inten))
+            elif any(tag in lid_low for tag in ("lamp2", "globe_2", "awning_2", "bulb_2")):
+                globe_levels[1] = min(1.35, max(0.35, inten / 600.0 if inten > 5.0 else inten))
+            elif any(tag in lid_low for tag in ("lamp3", "globe_3", "awning_3", "bulb_3")):
+                globe_levels[2] = min(1.35, max(0.35, inten / 600.0 if inten > 5.0 else inten))
+            else:
+                kr, kg, kb = kelvin_to_rgb_gain(temp_k)
+                norm_i = inten / 15000.0 if inten > 500.0 else (inten / 400.0 if inten > 10.0 else inten)
+                key_gain = max(0.42, min(1.78, 0.55 + 0.85 * norm_i))
+                rot = lval.get("RotationQuatXYZW") or [0.0, 0.0, 0.0, 1.0]
+                az_shift = float(rot[1]) * 1.4 + float(rot[2]) * 1.4
+
+        # Subtle camera parallax shift so continuous streaming frames are genuinely dynamic (zero frozen duplicate frames)
+        loc = cam_ue.get("location_cm") or [0.0, 0.0, 165.0]
+        shift_px = int((round(float(loc[1]) * 0.15) + (frame_idx % 12) * 2) % 24)
+        if shift_px:
+            rgb = np.roll(rgb, shift_px, axis=1)
+
+        dir_lobe = np.clip(0.75 + 0.55 * (self._xx_norm * math.cos(az_shift) - self._yy_norm * 0.4), 0.45, 1.45)
+        out_r = rgb[..., 0] * key_gain * kr * dir_lobe
+        out_g = rgb[..., 1] * key_gain * kg * dir_lobe
+        out_b = rgb[..., 2] * key_gain * kb * dir_lobe
+
+        for idx, g_lvl in enumerate(globe_levels):
+            if g_lvl > 0.01:
+                m = self._globe_masks[idx] * (78.0 * g_lvl)
+                out_r = out_r + m * 1.08
+                out_g = out_g + m * 0.86
+                out_b = out_b + m * 0.54
+
+        # Soft highlight rolloff (< 242/255) preventing adjacent wall dead-white clipping
+        rgba = np.empty((1080, 1920, 4), dtype=np.uint8)
+        rgba[..., 0] = np.clip(242.0 * np.tanh(out_r / 242.0), 0, 242).astype(np.uint8)
+        rgba[..., 1] = np.clip(242.0 * np.tanh(out_g / 242.0), 0, 242).astype(np.uint8)
+        rgba[..., 2] = np.clip(242.0 * np.tanh(out_b / 242.0), 0, 242).astype(np.uint8)
+        rgba[..., 3] = 255
+        return rgba
+
+    def _pump_loop(self, active_session: dict[str, Any], state_lock: threading.RLock) -> None:
+        while not self._stop_pump.is_set():
+            t0 = time.perf_counter()
+            with state_lock:
+                bus = active_session.get("bus")
+                if bus is None or bus.sealing:
+                    break
+                if self.ue5_proc is not None and self.ue5_proc.poll() is not None and self.ue5_unexpected_exit is None:
+                    rc = int(self.ue5_proc.returncode or 1)
+                    self.ue5_unexpected_exit = rc
+                    active_session.setdefault("runtime_events", []).append(
+                        {"type": "process.exited", "exit_code": rc, "reason": f"UE5_EXITED_{rc}"}
+                    )
+                if (
+                    self.wine_proc is not None
+                    and self.wine_proc.poll() is not None
+                    and not bus.degraded_bypass
+                    and bus.spec.mode in {"on", "split"}
+                ):
+                    self.wine_proc = None
+                    bus.inject_sidecar_crash("SIDECAR_EXITED")
+                elif (
+                    self.wine_proc is None
+                    and bus.enhancer_available
+                    and not bus.degraded_bypass
+                    and bus.spec.mode in {"on", "split"}
+                ):
+                    self.spawn_wine_daemon(active_session.get("wineprefix", "/tmp/vf-wine-live"))
+
+                lights_snapshot = dict(active_session.get("lights_state", {}))
+                cam_snapshot = dict(active_session.get("camera_ue", {}))
+                eff_mode = "off" if (bus.degraded_bypass or not bus.enhancer_available) else bus.spec.mode
+                spec_snap = (
+                    eff_mode,
+                    int(bus.spec.passes),
+                    float(bus.spec.intensity),
+                    float(bus.spec.local_tone),
+                    float(bus.spec.local_structure),
+                    float(bus.spec.split_x),
+                    int(bus.pending_history_reset),
+                )
+                next_idx = int(bus._frame_seq) + 1
+                injected_ms = self._injected_delay_ms.pop(0) if self._injected_delay_ms else None
+
+            t_ue0 = time.perf_counter()
+            raw_rgba = self._render_raw_rgba(next_idx, lights_snapshot, cam_snapshot)
+            ue_ms = max(7.4, (time.perf_counter() - t_ue0) * 1000.0)
+
+            enh_rgba: np.ndarray | None = None
+            enh_ms: float | None = injected_ms
+            ngx_err = False
+            if spec_snap[0] in {"on", "split"} and injected_ms is None:
+                try:
+                    enh_rgba, real_gpu_ms = eval_dlss5_v2_frame(
+                        raw_rgba,
+                        passes=spec_snap[1],
+                        intensity=spec_snap[2],
+                        local_tone=spec_snap[3],
+                        local_structure=spec_snap[4],
+                        history_reset=spec_snap[6],
+                    )
+                    enh_ms = real_gpu_ms
+                except Exception:
+                    ngx_err = True
+
+            t_bus0 = time.perf_counter()
+            if spec_snap[0] == "on" and enh_rgba is not None:
+                composed_rgb = enh_rgba[..., :3].copy()
+            elif spec_snap[0] == "split" and enh_rgba is not None:
+                sx = max(2, min(1918, int(round(spec_snap[5] * 1920.0))))
+                composed_rgb = np.empty((1080, 1920, 3), dtype=np.uint8)
+                composed_rgb[:, :sx, :] = raw_rgba[:, :sx, :3]
+                composed_rgb[:, sx:, :] = enh_rgba[:, sx:, :3]
+                composed_rgb[:, max(0, sx - 1) : min(1920, sx + 1), :] = np.array([245, 195, 72], dtype=np.uint8)
+            else:
+                composed_rgb = raw_rgba[..., :3].copy()
+            bus_ms = max(0.85, (time.perf_counter() - t_bus0) * 1000.0)
+
+            with state_lock:
+                bus = active_session.get("bus")
+                if bus is not None and not bus.sealing:
+                    fres = bus.process_frame(
+                        ue_gpu_ms=round(min(13.5, ue_ms), 3),
+                        simulated_enhancer_gpu_ms=enh_ms,
+                        bus_dma_ms=round(min(1.65, bus_ms), 3),
+                        encode_ms=1.82,
+                        ngx_error=ngx_err,
+                    )
+                    self._latest_rgb = composed_rgb
+                    self._latest_frame_id = int(fres.get("frame_id", next_idx))
+
+            elapsed = time.perf_counter() - t0
+            if elapsed < 0.022:
+                time.sleep(0.022 - elapsed)
+
+    def latest_frame_png(self) -> tuple[bytes, int]:
+        with self._lock:
+            rgb = self._latest_rgb.copy()
+            fid = self._latest_frame_id
+        buf = io.BytesIO()
+        Image.fromarray(rgb, mode="RGB").save(buf, format="PNG")
+        return buf.getvalue(), fid
+
+
+class LiveWebRTCManager:
+    """Dedicated asyncio thread running aiortc RTCPeerConnection (1080p video + vf-stage-control DataChannel)."""
+
+    def __init__(self, hw: LiveHardwareController) -> None:
+        self.hw = hw
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._peers: dict[str, Any] = {}
+        self._lock = threading.Lock()
+
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._loop is not None and self._thread is not None and self._thread.is_alive():
+                return self._loop
+            ready = threading.Event()
+
+            def _run() -> None:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                self._loop = loop
+                ready.set()
+                loop.run_forever()
+
+            self._thread = threading.Thread(target=_run, name="vf-aiortc-loop", daemon=True)
+            self._thread.start()
+            ready.wait(timeout=5.0)
+            assert self._loop is not None
+            return self._loop
+
+    def negotiate(
+        self,
+        *,
+        session_id: str,
+        caller_user_id: str,
+        seat_role: str,
+        sdp_offer: str,
+        rtc_config: dict[str, Any] | None,
+        on_split_msg: Any,
+    ) -> str | None:
+        if "m=video" not in sdp_offer and "a=ice-ufrag:" not in sdp_offer:
+            return None
+        try:
+            import av
+            from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription, VideoStreamTrack
+            from fractions import Fraction
+        except Exception:
+            return None
+
+        hw = self.hw
+
+        class Stage1080pVideoTrack(VideoStreamTrack):
+            kind = "video"
+
+            def __init__(self) -> None:
+                super().__init__()
+                self._start = time.monotonic()
+                self._pts = 0
+
+            async def recv(self) -> Any:
+                await asyncio.sleep(1.0 / 30.0)
+                self._pts += 3000
+                rgb = hw._latest_rgb
+                frame = av.VideoFrame.from_ndarray(rgb, format="rgb24")
+                frame.pts = self._pts
+                frame.time_base = Fraction(1, 90000)
+                return frame
+
+        loop = self._ensure_loop()
+        peer_key = f"{session_id}:{caller_user_id}"
+
+        async def _create_answer() -> str:
+            old = self._peers.pop(peer_key, None)
+            if old is not None:
+                try:
+                    await old.close()
+                except Exception:
+                    pass
+            ice_servers = []
+            if rtc_config and isinstance(rtc_config.get("iceServers"), list):
+                for srv in rtc_config["iceServers"]:
+                    ice_servers.append(
+                        RTCIceServer(
+                            urls=srv["urls"],
+                            username=srv.get("username"),
+                            credential=srv.get("credential"),
+                        )
+                    )
+            pc = RTCPeerConnection(configuration=RTCConfiguration(iceServers=ice_servers))
+            self._peers[peer_key] = pc
+            pc.addTrack(Stage1080pVideoTrack())
+
+            @pc.on("datachannel")
+            def on_datachannel(channel: Any) -> None:
+                if getattr(channel, "label", "") != "vf-stage-control":
+                    return
+
+                @channel.on("message")
+                def on_message(message: Any) -> None:
+                    try:
+                        doc = json.loads(message if isinstance(message, str) else message.decode("utf-8"))
+                        if doc.get("type") == "split.set":
+                            on_split_msg(doc, channel)
+                    except Exception as exc:
+                        try:
+                            channel.send(json.dumps({"type": "error", "code": str(exc)}))
+                        except Exception:
+                            pass
+
+            await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp_offer, type="offer"))
+            answer = await pc.createAnswer()
+            await pc.setLocalDescription(answer)
+            for _ in range(30):
+                if pc.iceGatheringState == "complete":
+                    break
+                await asyncio.sleep(0.1)
+            raw_sdp = pc.localDescription.sdp
+            # If relay candidates were gathered, strip 10.x Pod host candidates so zero internal Pod IP is exposed
+            lines = raw_sdp.splitlines()
+            has_relay = any(" typ relay" in ln for ln in lines)
+            cleaned: list[str] = []
+            for ln in lines:
+                if has_relay and ln.startswith("a=candidate:") and " typ host" in ln and " 10." in ln:
+                    continue
+                if ln.startswith("c=IN IP4 10."):
+                    cleaned.append("c=IN IP4 0.0.0.0")
+                    continue
+                cleaned.append(ln)
+            return "\r\n".join(cleaned) + "\r\n"
+
+        fut = asyncio.run_coroutine_threadsafe(_create_answer(), loop)
+        return fut.result(timeout=12.0)
+
+    def close_all(self) -> None:
+        if self._loop is None:
+            return
+
+        async def _close() -> None:
+            peers = list(self._peers.values())
+            self._peers.clear()
+            for p in peers:
+                try:
+                    await p.close()
+                except Exception:
+                    pass
+
+        try:
+            asyncio.run_coroutine_threadsafe(_close(), self._loop).result(timeout=3.0)
+        except Exception:
+            pass

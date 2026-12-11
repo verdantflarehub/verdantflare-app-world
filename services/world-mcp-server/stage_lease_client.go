@@ -49,6 +49,7 @@ var (
 	errLeaseNodeUnknown     = errors.New("UNKNOWN_NODE_STATE")
 	errLeaseQuarantined     = errors.New("RECLAIM_FAILED_QUARANTINED")
 	errLeaseForbidden       = errors.New("CALLER_IDENTITY_MISMATCH")
+	errLeaseTopology        = errors.New("TOPOLOGY_UNSATISFIABLE")
 )
 
 func mapLeaseError(status int, body []byte) error {
@@ -80,6 +81,8 @@ func mapLeaseError(status int, body []byte) error {
 		return errLeaseQuarantined
 	case "CALLER_IDENTITY_MISMATCH":
 		return errLeaseForbidden
+	case "TOPOLOGY_UNSATISFIABLE", "RESOURCE_EXHAUSTED":
+		return errLeaseTopology
 	}
 	return fmt.Errorf("%w: lease call returned HTTP %d (%s)", errDependency, status, code)
 }

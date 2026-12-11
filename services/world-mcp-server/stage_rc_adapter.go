@@ -240,8 +240,9 @@ type StageRuntimeIdentity struct {
 	BootID             string   `json:"boot_id"`
 	GPUUUIDs           []string `json:"gpu_uuids"`
 	ExitCode           *int     `json:"exit_code,omitempty"`
-	ImageDigest        string   `json:"image_digest,omitempty"`
-	CookManifestSHA256 string   `json:"cook_manifest_sha256,omitempty"`
+	ImageDigest        string         `json:"image_digest,omitempty"`
+	CookManifestSHA256 string         `json:"cook_manifest_sha256,omitempty"`
+	RTCConfig          map[string]any `json:"rtc_config,omitempty"`
 	Enhancer           struct {
 		Available           bool     `json:"available"`
 		SupportedTransports []string `json:"supported_transports"`

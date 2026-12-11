@@ -284,10 +284,20 @@ func (f *fakeScheduler) BindTarget(_ context.Context, id string, req StageBindRe
 		l.dec.State = "expired"
 		return l.dec, errLeaseNotActive
 	}
+	if len(req.ActualGPUUUIDs) == 0 {
+		return l.dec, errLeaseTopology
+	}
+	for _, actual := range req.ActualGPUUUIDs {
+		if !containsString(f.gpus, actual) {
+			return l.dec, errLeaseTopology
+		}
+	}
 	l.keys[req.IdempotencyKey] = digestOf(req)
 	f.binds = append(f.binds, req)
 	l.bound = true
 	l.dec.State = "running"
+	l.dec.GPUUUIDs = append([]string(nil), req.ActualGPUUUIDs...)
+	l.dec.GPUUUID = req.ActualGPUUUIDs[0]
 	l.dec.PodUID, l.dec.ContainerID, l.dec.BootID = req.PodUID, req.ContainerID, req.BootID
 	l.dec.Version++
 	return l.dec, nil

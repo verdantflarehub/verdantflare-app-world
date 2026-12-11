@@ -267,6 +267,7 @@ type StageControl struct {
 	Reclaim         StageReclaimProgress        `json:"reclaim"`
 	NodeUID         string                      `json:"node_uid,omitempty"`
 	RuntimeImage    string                      `json:"runtime_image_digest,omitempty"`
+	RTCConfig       map[string]any              `json:"rtc_config,omitempty"`
 	LastFrameID     int64                       `json:"last_frame_id"`
 }
 

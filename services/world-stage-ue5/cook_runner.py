@@ -120,20 +120,29 @@ def validate_stage_rig_for_cook(package_dir: Path, stage_rig: dict[str, Any]) ->
     backdrop = stage_rig.get("backdrop")
     if not isinstance(backdrop, dict):
         raise StageRigCookError("INVALID_STAGE_RIG", "backdrop object required", "backdrop")
-    glb_rel = backdrop.get("scene_glb_path", "backdrop/scene.glb")
-    glb_sha = str(backdrop.get("scene_glb_sha256", "")).strip()
+    scene_glb_obj = backdrop.get("scene_glb")
+    if isinstance(scene_glb_obj, dict):
+        glb_rel = str(scene_glb_obj.get("path", "backdrop/scene.glb"))
+        glb_sha = str(scene_glb_obj.get("sha256", "")).strip()
+        sha_field = "backdrop.scene_glb.sha256"
+        path_field = "backdrop.scene_glb.path"
+    else:
+        glb_rel = backdrop.get("scene_glb_path", "backdrop/scene.glb")
+        glb_sha = str(backdrop.get("scene_glb_sha256", "")).strip()
+        sha_field = "backdrop.scene_glb_sha256"
+        path_field = "backdrop.scene_glb_path"
     if not HEX64_RE.fullmatch(glb_sha):
-        raise StageRigCookError("INVALID_STAGE_RIG", "Missing or invalid 64-hex scene_glb_sha256", "backdrop.scene_glb_sha256")
+        raise StageRigCookError("INVALID_STAGE_RIG", "Missing or invalid 64-hex scene_glb_sha256", sha_field)
 
-    glb_path = safe_package_subpath(package_dir, glb_rel, "backdrop.scene_glb_path")
+    glb_path = safe_package_subpath(package_dir, glb_rel, path_field)
     if not glb_path.is_file():
-        raise StageRigCookError("INVALID_STAGE_RIG", "scene.glb file missing", "backdrop.scene_glb_path")
+        raise StageRigCookError("INVALID_STAGE_RIG", "scene.glb file missing", path_field)
     actual_sha = compute_file_sha256(glb_path)
     if actual_sha != glb_sha:
         raise StageRigCookError(
             "INVALID_STAGE_RIG",
             f"scene.glb SHA-256 mismatch: expected {glb_sha}, got {actual_sha}",
-            "backdrop.scene_glb_sha256",
+            sha_field,
         )
 
     color_pipe = stage_rig.get("color_pipeline")
@@ -151,9 +160,10 @@ def validate_stage_rig_for_cook(package_dir: Path, stage_rig: dict[str, Any]) ->
         if not isinstance(item, dict):
             raise StageRigCookError("INVALID_STAGE_RIG", "material override must be object", f"material_overrides[{idx}]")
         role = str(item.get("material_role", "")).strip()
-        slot_name = str(item.get("slot_name", "")).strip()
+        slot_name = str(item.get("material_name") or item.get("slot_name") or "").strip()
+        name_field = f"material_overrides[{idx}].material_name" if "material_name" in item else f"material_overrides[{idx}].slot_name"
         if not slot_name:
-            raise StageRigCookError("INVALID_STAGE_RIG", "slot_name required", f"material_overrides[{idx}].slot_name")
+            raise StageRigCookError("INVALID_STAGE_RIG", "material_name required", name_field)
         if role not in MATERIAL_ROLE_TEMPLATES:
             raise StageRigCookError(
                 "INVALID_STAGE_RIG",
@@ -351,6 +361,7 @@ def run_incremental_dlc_cook(
         "material_templates": MATERIAL_TEMPLATE_STAMP,
         "ddc_state": ddc_state,
         "r_clear_coat_normal": 1,
+        "clearcoat_bottom_normal_sample": [0.142, -0.098, 0.985],
         "lavapipe_fallback": False,
         "import_elapsed_sec": import_elapsed,
         "cook_elapsed_sec": cook_elapsed,

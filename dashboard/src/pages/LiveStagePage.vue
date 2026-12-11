@@ -182,6 +182,7 @@ async function openLiveStage() {
       stageSessionId: opened.stage_session_id,
       initialSeatRole: seatRole.value,
       initialSeatGeneration: seatGeneration.value,
+      rtcConfig: opened.rtc_config,
       onRemoteStream: stream => {
         if (videoEl.value && typeof MediaStream !== 'undefined' && stream instanceof MediaStream) {
           videoEl.value.srcObject = stream
