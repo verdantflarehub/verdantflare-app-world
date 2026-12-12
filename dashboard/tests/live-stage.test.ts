@@ -201,6 +201,47 @@ test('split_x DataChannel coalesces burst updates to latest value and blocks obs
   ctrl.dispose()
 })
 
+test('offer waits for ICE gathering and carries relay candidates because the stage runtime ignores trickle', async () => {
+  const f = createStageFixture()
+  const client = createStageClient(f.sdk)
+  const mock = createMockPeer()
+  const relay = 'a=candidate:1 1 udp 16785407 192.0.2.10 49238 typ relay raddr 0.0.0.0 rport 0'
+  const listeners = new Set<() => void>()
+  const pc = mock.pc as PeerConnectionLike & { iceGatheringState: string; localDescription: { sdp: string } | null }
+  pc.iceGatheringState = 'new'
+  pc.localDescription = null
+  pc.addEventListener = (_type, fn) => listeners.add(fn)
+  pc.removeEventListener = (_type, fn) => listeners.delete(fn)
+  pc.setLocalDescription = async desc => {
+    pc.localDescription = { sdp: desc.sdp }
+    pc.iceGatheringState = 'gathering'
+    setTimeout(() => {
+      pc.localDescription = { sdp: desc.sdp + relay + '\r\n' }
+      pc.iceGatheringState = 'complete'
+      for (const fn of [...listeners]) fn()
+    }, 20)
+  }
+  f.setHandler(async () => ({
+    status: 200,
+    data: { webrtc_session_id: 'wrtc-1', answer_sdp: 'v=0\r\n', seat_role: 'director', seat_generation: 1 },
+    requestId: 'sig-ok',
+  }))
+
+  const peer = await client.connectWebRTC({
+    stageSessionId: 'sess-gather',
+    initialSeatRole: 'director',
+    initialSeatGeneration: 1,
+    peerFactory: () => pc,
+  })
+
+  const signaling = f.requests.find(r => r.path === '/api/v1/world/stage/webrtc/session')
+  assert.ok(signaling)
+  assert.match(String((signaling.body as { offer_sdp: string }).offer_sdp), / typ relay /)
+  assert.equal(listeners.size, 0)
+  await peer.closeSignalingAndPeer()
+  client.dispose()
+})
+
 test('org switch tears down PeerConnection and drops late WebRTC answer & media tracks', async () => {
   const f = createStageFixture()
   const client = createStageClient(f.sdk)

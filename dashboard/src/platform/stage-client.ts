@@ -109,7 +109,34 @@ export interface PeerConnectionLike {
   setLocalDescription(desc: { type: 'offer'; sdp: string }): Promise<void>
   setRemoteDescription(desc: { type: 'answer'; sdp: string }): Promise<void>
   addIceCandidate?(candidate: { candidate: string; sdpMid?: string | null; sdpMLineIndex?: number | null }): Promise<void>
+  readonly iceGatheringState?: string
+  readonly localDescription?: { sdp: string } | null
+  addEventListener?(type: 'icegatheringstatechange', listener: () => void): void
+  removeEventListener?(type: 'icegatheringstatechange', listener: () => void): void
   close(): void
+}
+
+// The stage runtime (aiortc) does not apply trickled candidates, so the offer must
+// carry the browser's relay candidates. Gathering against the TURN relay finishes in
+// well under a second; the bound keeps a slow TURN from blocking the session open.
+const ICE_GATHER_TIMEOUT_MS = 3000
+
+function waitForIceGathering(pc: PeerConnectionLike, timeoutMs = ICE_GATHER_TIMEOUT_MS): Promise<void> {
+  if (pc.iceGatheringState === undefined || pc.iceGatheringState === 'complete' || !pc.addEventListener) {
+    return Promise.resolve()
+  }
+  return new Promise(resolve => {
+    const done = () => {
+      clearTimeout(timer)
+      pc.removeEventListener?.('icegatheringstatechange', check)
+      resolve()
+    }
+    const check = () => {
+      if (pc.iceGatheringState === 'complete') done()
+    }
+    const timer = setTimeout(done, timeoutMs)
+    pc.addEventListener!('icegatheringstatechange', check)
+  })
 }
 
 export type PeerConnectionFactory = (config?: StageRTCConfig) => PeerConnectionLike
@@ -487,6 +514,12 @@ export function createStageClient(sdk: AppSDK) {
         throw cancelledError()
       }
       await pc.setLocalDescription(offer)
+      await waitForIceGathering(pc)
+      if (peerClosed || disposed || hidden || myScopeEpoch !== scopeEpoch) {
+        closeLocalPeer()
+        throw cancelledError()
+      }
+      const offerSdp = pc.localDescription?.sdp || offer.sdp
 
       const answerPayload = await call<{
         webrtc_session_id: string
@@ -496,7 +529,7 @@ export function createStageClient(sdk: AppSDK) {
         ice_candidates?: Array<{ candidate: string; sdp_mid?: string; sdp_mline_index?: number }>
       }>('stage.webrtc.session', {
         stage_session_id: options.stageSessionId,
-        offer_sdp: offer.sdp,
+        offer_sdp: offerSdp,
       })
 
       if (peerClosed || disposed || hidden || myScopeEpoch !== scopeEpoch) {
