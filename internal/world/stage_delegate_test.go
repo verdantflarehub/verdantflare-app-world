@@ -31,16 +31,12 @@ func stageRequest(t *testing.T, h http.Handler, path, body string, mutate func(*
 func stageCode(t *testing.T, rec *httptest.ResponseRecorder) string {
 	t.Helper()
 	var out struct {
-		Code  string `json:"code"`
-		Error struct {
-			Code string `json:"code"`
-		} `json:"error"`
+		Code string `json:"code"`
 	}
-	_ = json.Unmarshal(rec.Body.Bytes(), &out)
-	if out.Code != "" {
-		return out.Code
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
 	}
-	return out.Error.Code
+	return out.Code
 }
 
 func TestStageFacadeFailsClosedWithoutBackend(t *testing.T) {
@@ -66,6 +62,9 @@ func TestStageFacadeDelegatesWithTrustedIdentityOnly(t *testing.T) {
 		w.Header().Set(StageProtocolHeader, StageProtocolValue)
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
+		case "/internal/v1/world/stage/open":
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":{"code":"STAGE_RUNTIME_BUSY","message":"occupied"}}`))
 		case "/internal/v1/world/stage/status":
 			_, _ = w.Write([]byte(`{"session_id":"stg_1","signaling":{"rc":"pod:30010"}}`))
 		case "/internal/v1/world/stage/close":
@@ -102,6 +101,14 @@ func TestStageFacadeDelegatesWithTrustedIdentityOnly(t *testing.T) {
 	}
 
 	// Upstream business errors are relayed with their status.
+	busy := stageRequest(t, h, "/api/v1/world/stage/open", `{"set_revision_id":"rev_b"}`, nil)
+	var envelope struct {
+		Error struct{ Code, Message string }
+	}
+	if busy.Code != http.StatusConflict || stageCode(t, busy) != "STAGE_RUNTIME_BUSY" ||
+		json.Unmarshal(busy.Body.Bytes(), &envelope) != nil || envelope.Error.Code != "STAGE_RUNTIME_BUSY" || envelope.Error.Message != "occupied" {
+		t.Fatalf("open relay: %d %s", busy.Code, busy.Body.String())
+	}
 	if rec := stageRequest(t, h, "/api/v1/world/stage/close", `{"session_id":"stg_1"}`, nil); rec.Code != http.StatusConflict || stageCode(t, rec) != "STAGE_SESSION_CLOSING" {
 		t.Fatalf("close relay: %d %s", rec.Code, rec.Body.String())
 	}

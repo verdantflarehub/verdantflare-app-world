@@ -132,6 +132,18 @@ test('live stage route links bind exact UUIDv7 fixed asset versions', () => {
   assert.throws(() => canonicalRoute('world', '/scene/not-a-uuid/versions/latest/stage'))
 })
 
+test('stage.open explains a code-only Studio runtime conflict', async () => {
+  const f = createStageFixture()
+  f.setHandler(async () => ({ status: 409, data: { code: 'STAGE_RUNTIME_BUSY' }, requestId: 'req-1' }))
+  const client = createStageClient(f.sdk)
+  await assert.rejects(
+    client.call('stage.open', { set_revision_id: VERSION_ID }),
+    (err: unknown) => err instanceof StageRequestError && err.status === 409 &&
+      err.code === 'STAGE_RUNTIME_BUSY' && err.message.includes('其他会话占用')
+  )
+  client.dispose()
+})
+
 test('stage client exposes exact 12 stage routes, blocks spoofed identity, and rejects internal :30010 payload leaks', async () => {
   assert.equal(Object.keys(STAGE_ACTION_ROUTES).length, 12)
   assert.equal(STAGE_ACTION_ROUTES['stage.enhancer.set'], '/api/v1/world/stage/enhancer/set')

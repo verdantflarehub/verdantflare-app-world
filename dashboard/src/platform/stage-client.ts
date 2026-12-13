@@ -151,6 +151,9 @@ function extractErrorCode(data: unknown, status: number): { code: string; messag
     const rec = data as Record<string, unknown>
     const errObj = rec.error && typeof rec.error === 'object' ? (rec.error as Record<string, unknown>) : rec
     const code = typeof errObj.code === 'string' && errObj.code ? errObj.code : ''
+    if (code === 'STAGE_RUNTIME_BUSY') {
+      return { code, message: '实时片场正被其他会话占用，请稍后重试。' }
+    }
     const msg = typeof errObj.message === 'string' && errObj.message ? errObj.message : ''
     if (code || msg) {
       return {

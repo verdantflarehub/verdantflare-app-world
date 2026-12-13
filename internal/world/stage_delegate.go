@@ -209,6 +209,20 @@ func (d *StageDelegate) forward(ctx context.Context, w http.ResponseWriter, p Pr
 		stageBackendUnavailable(w, p)
 		return
 	}
+	if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+		// Studio reads only the top-level code. Keep the MCP envelope for direct callers.
+		var fields map[string]json.RawMessage
+		var detail map[string]json.RawMessage
+		if json.Unmarshal(raw, &fields) == nil && fields["code"] == nil &&
+			json.Unmarshal(fields["error"], &detail) == nil && detail["code"] != nil {
+			fields["code"] = detail["code"]
+			raw, err = json.Marshal(fields)
+			if err != nil || len(raw) > stageResponseMaxBody {
+				stageBackendUnavailable(w, p)
+				return
+			}
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Request-Id", p.RequestID)
 	w.WriteHeader(resp.StatusCode)
