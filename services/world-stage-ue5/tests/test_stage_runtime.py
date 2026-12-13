@@ -3,8 +3,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -19,6 +23,7 @@ from cook_runner import (
     gltf_quat_xyzw_to_ue_quat_xyzw,
     gltf_yup_m_to_ue_zup_cm,
     run_incremental_dlc_cook,
+    verify_session_dlc,
 )
 from frame_bus_engine import EnhancerSpec, FrameBusCoordinator, SlotState
 from main import create_stage_runtime_app, scan_residual_stage_processes
@@ -62,7 +67,7 @@ def _make_valid_package(tmp_path: Path) -> tuple[Path, dict]:
     return pkg_dir, rig
 
 
-def test_stage_rig_fail_closed_and_incremental_dlc_cook(tmp_path: Path) -> None:
+def test_stage_rig_fail_closed_and_incremental_dlc_cook(tmp_path: Path, monkeypatch) -> None:
     pkg_dir, rig = _make_valid_package(tmp_path)
 
     # 1. Unknown material_role must fail closed (never silently fallback to default material)
@@ -100,6 +105,72 @@ def test_stage_rig_fail_closed_and_incremental_dlc_cook(tmp_path: Path) -> None:
         )
 
     # 3. Valid Stage Rig produces .pak/.utoc/.ucas + hot-DDC cache hit + invalidation on input change
+    editor = tmp_path / "UnrealEditor-Cmd"
+    project = tmp_path / "Stage.uproject"
+    monkeypatch.setenv("UE5_EDITOR_CMD", str(editor))
+    monkeypatch.setenv("VF_STAGE_BASE_UPROJECT", str(project))
+    with pytest.raises(FileNotFoundError, match="UE Cook requires"):
+        run_incremental_dlc_cook(
+            package_id="pkg-01", package_dir=pkg_dir, stage_rig=rig,
+            cook_cache_root=tmp_path / "cache", ddc_dir=tmp_path / "ddc",
+        )
+    assert not list((tmp_path / "cache").rglob("cook_manifest.json"))
+    editor.touch()
+    project.touch()
+    uat = tmp_path / "RunUAT.sh"
+    uat.touch()
+    monkeypatch.setenv("UE5_RUN_UAT", str(uat))
+    spc = tmp_path / "release.rec.upipelinecache"
+    spc.write_bytes(b"stable input")
+    monkeypatch.setenv("VF_STAGE_PSO_RECORDINGS", str(tmp_path))
+    pak_index = b""
+    omit_index = False
+
+    def commandlet_fixture(command, **kwargs):
+        nonlocal pak_index
+        if command[0] == "prlimit":
+            command = command[command.index("--") + 1:]
+        if any(arg.startswith("-ExecutePythonScript=") for arg in command):
+            env = kwargs["env"]
+            Path(env["VF_IMPORT_RECEIPT"]).write_text("{}", encoding="utf-8")
+            plugin = Path(command[1]).parent / "Plugins" / env["VF_IMPORT_PLUGIN"]
+            (plugin / "Content" / "Stage.umap").touch()
+            return subprocess.CompletedProcess(command, 0)
+        if Path(command[0]).name == "UnrealPak":
+            return subprocess.CompletedProcess(command, 0, stdout=b"" if omit_index else pak_index)
+        if "expand" in command:
+            assert Path(command[4]).read_bytes() == spc.read_bytes()
+            assert Path(command[5]).is_file()
+            Path(command[6]).write_bytes(b"expanded")
+            return subprocess.CompletedProcess(command, 0)
+        assert command[:2] == [str(uat), "BuildCookRun"]
+        project = Path(next(arg.removeprefix("-project=") for arg in command if arg.startswith("-project="))).parent
+        assert "NeedsShaderStableKeys=true" in (project / "Config" / "DefaultEngine.ini").read_text()
+        dlc = next(arg.removeprefix("-DLCName=") for arg in command if arg.startswith("-DLCName="))
+        if "-stage" not in command:
+            keys = project / "Saved/Shaders/SF_VULKAN_SM6"
+            keys.mkdir(parents=True)
+            (keys / f"ShaderStableInfo-{dlc}-SF_VULKAN_SM6.shk").write_bytes(b"fixture shader keys")
+            return subprocess.CompletedProcess(command, 0)
+        assert {"-cook", "-stage", "-pak", "-iostore"} <= set(command)
+        assert (project / "Build/Linux/PipelineCaches" / f"{dlc}_SF_VULKAN_SM6.spc").read_bytes() == b"expanded"
+        internal = f"Content/PipelineCaches/Linux/{dlc}_SF_VULKAN_SM6.stable.upipelinecache"
+        cooked = project / "Plugins" / dlc / "Saved/Cooked/Linux/Stage" / internal
+        cooked.parent.mkdir(parents=True)
+        cooked.write_bytes(b"cache")
+        kwargs["stdout"].write(f"Wrote 1 binary PSOs (graphics: 1) to {cooked.as_posix()}\n".encode())
+        pak_index = f'"{internal}" offset: 0, size: 5 bytes, sha1: {hashlib.sha1(b"cache").hexdigest()},'.encode()
+        keys = project / "Saved" / "Shaders" / "SF_VULKAN_SM6"
+        keys.mkdir(parents=True, exist_ok=True)
+        (keys / f"ShaderStableInfo-{dlc}-SF_VULKAN_SM6.shk").write_bytes(b"fixture shader keys")
+        output = Path(next(arg.removeprefix("-stagingdirectory=") for arg in command if arg.startswith("-stagingdirectory=")))
+        output.mkdir()
+        for suffix in (".pak", ".ucas", ".utoc"):
+            header = b"-==--==--==--==-" if suffix == ".utoc" else b""
+            (output / ("fixture" + suffix)).write_bytes(header + b"unit-test fixture")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr("cook_runner.subprocess.run", commandlet_fixture)
     res1 = run_incremental_dlc_cook(
         package_id="pkg-01",
         package_dir=pkg_dir,
@@ -109,6 +180,9 @@ def test_stage_rig_fail_closed_and_incremental_dlc_cook(tmp_path: Path) -> None:
     )
     assert res1.cache_hit is False
     assert len(res1.artifacts) == 3
+    manifest = json.loads(Path(res1.manifest_path).read_text(encoding="utf-8"))
+    assert manifest["clearcoat_bottom_normal_sample"] is None
+    assert manifest["lavapipe_fallback"] is None
     assert any(k.endswith(".pak") for k in res1.artifacts)
 
     res2 = run_incremental_dlc_cook(
@@ -120,9 +194,122 @@ def test_stage_rig_fail_closed_and_incremental_dlc_cook(tmp_path: Path) -> None:
     )
     assert res2.cache_hit is True
     assert res2.cache_key == res1.cache_key
+    keys = Path(res1.manifest_path).parent / manifest["stable_shader_keys"]["path"]
+    keys.write_bytes(b"changed stable keys")
+    res1 = run_incremental_dlc_cook(
+        package_id="pkg-01", package_dir=pkg_dir, stage_rig=rig,
+        cook_cache_root=tmp_path / "cache", ddc_dir=tmp_path / "ddc",
+    )
+    assert res1.cache_hit is False
+    assert hashlib.sha256(keys.read_bytes()).hexdigest() == manifest["stable_shader_keys"]["sha256"]
+    manifest = json.loads(Path(res1.manifest_path).read_bytes())
+    cache = tmp_path / "cache"
+    map_path, files = verify_session_dlc(cache, res1.cache_key, res1.manifest_sha256)
+    assert map_path == f"/{res1.dlc_name}/Stage"
+    with pytest.raises(ValueError, match="manifest digest"):
+        verify_session_dlc(cache, res1.cache_key, "0" * 64)
+    toc = next(path for path in files if path.suffix == ".utoc")
+    previous = toc.read_bytes()
+    toc.write_bytes(b"VFTOC1" + bytes(502))
+    manifest_file = Path(res1.manifest_path)
+    original_manifest = manifest_file.read_bytes()
+    manifest["artifacts"][toc.relative_to(manifest_file.parent).as_posix()] = hashlib.sha256(toc.read_bytes()).hexdigest()
+    manifest_file.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="IoStore header"):
+        verify_session_dlc(cache, res1.cache_key, hashlib.sha256(manifest_file.read_bytes()).hexdigest())
+    toc.write_bytes(previous)
+    manifest_file.write_bytes(original_manifest)
+    next(iter(files)).write_bytes(b"changed after cooking")
+    with pytest.raises(ValueError, match="artifact digest"):
+        verify_session_dlc(cache, res1.cache_key, res1.manifest_sha256)
 
     modified_rig = {**rig, "color_pipeline": {**rig["color_pipeline"], "manual_ev100": 2.0}}
-    assert compute_composite_cook_cache_key(rig["backdrop"]["scene_glb_sha256"], modified_rig) != res1.cache_key
+    assert compute_composite_cook_cache_key(rig["backdrop"]["scene_glb_sha256"], modified_rig, "pkg-01",
+                                            manifest["stable_pso"]["input_sha256"]) != res1.cache_key
+    other = run_incremental_dlc_cook(
+        package_id="pkg-02", package_dir=pkg_dir, stage_rig=rig,
+        cook_cache_root=cache, ddc_dir=tmp_path / "ddc",
+    )
+    assert not other.cache_hit and other.cache_key != res1.cache_key
+    assert other.dlc_name.startswith("StagePkg_pkg_02_")
+    spc.write_bytes(b"changed release stable input")
+    omit_index = True
+    with pytest.raises(RuntimeError, match="pak index"):
+        run_incremental_dlc_cook(package_id="pkg-02", package_dir=pkg_dir, stage_rig=rig,
+                                 cook_cache_root=cache, ddc_dir=tmp_path / "ddc")
+
+
+def test_live_probe_and_invalid_start_leave_runtime_idle(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("VF_ENABLE_LIVE_GPU", "1")
+    monkeypatch.setattr("main.probe_physical_gpu_identity", lambda: {"gpu_uuid": "GPU-1", "device_name": "RTX 5090"})
+    app = create_stage_runtime_app(workspace_dir=tmp_path, ddc_dir=tmp_path / "ddc",
+                                   shm_dir=tmp_path / "shm", ngx_mount_dir=tmp_path / "ngx")
+    with TestClient(app) as client:
+        assert client.get("/internal/v1/stage/identity").status_code == 200
+        response = client.post("/internal/v1/stage/start", json={
+            "session_id": "s1", "lease_id": "lease1", "fencing_token": 1, "leased_gpu_uuid": "GPU-1",
+        })
+        assert response.status_code == 409
+        assert response.json()["detail"]["code"] == "DLC_RECEIPT_INVALID"
+        assert client.get("/internal/metrics").json()["active"] is False
+
+
+def test_ensure_rejects_legacy_receipt_without_revision_inputs(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("WORLD_STAGE_REPLAY_TOKEN", "cook-test-token")
+    workspace = tmp_path / "workspace"
+    pkg_id = "a" * 32
+    legacy = workspace / "dlc-cache" / pkg_id
+    legacy.mkdir(parents=True)
+    (legacy / "cook_manifest.json").write_text("{}", encoding="utf-8")
+    app = create_stage_runtime_app(workspace_dir=workspace, ddc_dir=tmp_path / "ddc",
+                                   shm_dir=tmp_path / "shm", ngx_mount_dir=tmp_path / "ngx")
+    response = TestClient(app).post(
+        "/internal/v1/stage/cook/ensure",
+        headers={"Authorization": "Bearer cook-test-token"},
+        json={"pkg_id": pkg_id, "set_revision_id": "rev-1", "rig_sha256": "1" * 64,
+              "scene_glb_sha256": "2" * 64},
+    )
+    assert response.status_code == 200
+    assert response.json()["state"] == "failed"
+    assert not list(legacy.glob("*.pak"))
+
+
+def test_ensure_polls_same_active_cook(tmp_path: Path, monkeypatch) -> None:
+    pkg = "c" * 32
+    scene_sha = "1" * 64
+    raw = json.dumps({"backdrop": {"scene_glb": {"sha256": scene_sha}}}).encode()
+    rig_dir = tmp_path / "stage-cook-inputs" / pkg / "rig"
+    rig_dir.mkdir(parents=True)
+    (rig_dir / "stage_rig.json").write_bytes(raw)
+    request = {"pkg_id": pkg, "set_revision_id": "revision", "rig_sha256": hashlib.sha256(raw).hexdigest(),
+               "scene_glb_sha256": scene_sha}
+    release = threading.Event()
+    calls = []
+
+    def cook(**kwargs):
+        calls.append(kwargs["package_id"])
+        assert release.wait(5)
+        return SimpleNamespace(dlc_name="StagePkg_test", cache_key="c" * 64, manifest_sha256="d" * 64)
+
+    monkeypatch.setattr("main.run_incremental_dlc_cook", cook)
+    monkeypatch.setenv("WORLD_STAGE_REPLAY_TOKEN", "unit-test-cook-access")
+    app = create_stage_runtime_app(workspace_dir=tmp_path, ddc_dir=tmp_path / "ddc",
+                                   shm_dir=tmp_path / "shm", ngx_mount_dir=tmp_path / "ngx")
+    with TestClient(app, headers={"Authorization": "Bearer unit-test-cook-access"}) as client:
+        def poll():
+            return client.post("/internal/v1/stage/cook/ensure", json=request).json()
+        try:
+            assert poll() == poll() == {"state": "running", "job": pkg}
+        finally:
+            release.set()
+        end = time.monotonic() + 5
+        status = poll()
+        while status["state"] == "running" and time.monotonic() < end:
+            time.sleep(0.01)
+            status = poll()
+        assert status == {"state": "ready", "job": "StagePkg_test", "cache_key": "c" * 64,
+                          "manifest_sha256": "d" * 64}
+        assert calls == [pkg]
 
 
 def test_coordinate_and_quaternion_conversion() -> None:

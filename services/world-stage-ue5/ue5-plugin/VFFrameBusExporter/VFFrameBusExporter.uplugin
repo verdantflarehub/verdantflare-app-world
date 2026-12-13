@@ -12,7 +12,7 @@
     {
       "Name": "VFFrameBusExporter",
       "Type": "Runtime",
-      "LoadingPhase": "PostConfigInit",
+      "LoadingPhase": "PostEngineInit",
       "PlatformAllowList": [
         "Linux"
       ]

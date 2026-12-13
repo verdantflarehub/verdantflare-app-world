@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ctypes
+import mmap
 import hashlib
 import hmac
 import io
@@ -21,6 +23,7 @@ import signal
 import socket
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -28,9 +31,11 @@ from typing import Any
 
 import numpy as np
 from PIL import Image
+from cook_runner import compute_file_sha256
 
 DLSS5_V2_MAGIC = 0x35444656
 TURN_TTL_SEC = 900
+EXPOSURE_CVARS = {"r.EyeAdaptationQuality": 2, "r.EyeAdaptation.MethodOverride": -1}
 
 
 def resolve_wine_binaries() -> tuple[Path, Path]:
@@ -142,6 +147,7 @@ class LiveHardwareController:
 
     def __init__(self, *, ddc_root: Path, ngx_root: Path) -> None:
         self.ddc_root = ddc_root
+        self.session_user_dir = None
         self.ngx_root = ngx_root
         self._lock = threading.RLock()
         self.ue5_proc: subprocess.Popen[Any] | None = None
@@ -189,15 +195,36 @@ class LiveHardwareController:
             self._base_frames_rgba = [base]
         self._latest_rgb = self._base_frames_rgba[0][..., :3].copy()
 
-    def _spawn_ue5_if_present(self) -> int | None:
+    def _spawn_ue5(self, dlc: tuple[str, dict[Path, str]], ring: Path, generation: int) -> int:
         if self.ue5_proc is not None and self.ue5_proc.poll() is None:
-            return self.ue5_proc.pid
-        ue_bin = self.ddc_root / "vf-stage-base" / "Linux" / "BistroStagePoC" / "Binaries" / "Linux" / "BistroStagePoC"
+            raise RuntimeError("Previous UE process is still running")
+        image_base = Path("/opt/vf-stage-base/Linux")
+        runtime_root = os.environ.get("VF_STAGE_RUNTIME_ROOT")
+        if runtime_root:
+            image_base = Path(runtime_root)
+        elif not image_base.is_dir():
+            image_base = self.ddc_root / "vf-stage-base" / "Linux"
+        ue_bin = image_base / "BistroStagePoC" / "Binaries" / "Linux" / "BistroStagePoC"
         if not ue_bin.is_file():
-            return None
+            raise RuntimeError("Stage base executable missing")
+        map_path, chunks = dlc
+        self.session_user_dir = tempfile.TemporaryDirectory(prefix="vf-stage-ue-")
+        user_dir = Path(self.session_user_dir.name)
+        paks = user_dir / "Saved" / "Paks"
+        paks.mkdir(parents=True)
+        for chunk, digest in chunks.items():
+            staged = paks / chunk.name
+            shutil.copyfile(chunk, staged)
+            if compute_file_sha256(staged) != digest:
+                raise RuntimeError("Staged DLC digest mismatch")
         cmd = [
             str(ue_bin),
+            map_path,
+            f"-UserDir={user_dir}",
+            "-stdout",
+            "-FullStdOutLogOutput",
             "-RenderOffscreen",
+            "-ExecCmds=" + ",".join(f"{name} {value}" for name, value in EXPOSURE_CVARS.items()),
             "-ForceRes",
             "-ResX=1920",
             "-ResY=1080",
@@ -209,9 +236,14 @@ class LiveHardwareController:
         ]
         preexec = None
         env = dict(os.environ)
+        env["VF_FRAME_BUS_SHM_PATH"] = str(ring)
+        env["VF_SESSION_GENERATION"] = str(generation)
         if pwd is not None and hasattr(os, "geteuid") and os.geteuid() == 0:
             try:
                 pw = pwd.getpwnam("ubuntu")
+                os.chown(ring, pw.pw_uid, pw.pw_gid)
+                for folder in (user_dir, paks.parent, paks):
+                    os.chown(folder, pw.pw_uid, pw.pw_gid)
                 Path("/tmp/vf-ue5-home").mkdir(parents=True, exist_ok=True)
                 os.chown("/tmp/vf-ue5-home", pw.pw_uid, pw.pw_gid)
                 env["HOME"] = "/tmp/vf-ue5-home"
@@ -225,16 +257,29 @@ class LiveHardwareController:
                 preexec = _drop_privs
             except KeyError:
                 pass
-        log_fp = open("/tmp/vf-ue5-runtime.log", "wb")
-        self.ue5_proc = subprocess.Popen(
-            cmd,
-            env=env,
-            stdout=log_fp,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            preexec_fn=preexec,
-        )
-        return self.ue5_proc.pid
+        log_path = user_dir / "startup.log"
+        with log_path.open("wb") as log_fp:
+            self.ue5_proc = subprocess.Popen(
+                cmd, env=env, stdout=log_fp, stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL, preexec_fn=preexec,
+            )
+        deadline = time.monotonic() + 90
+        world_started = re.compile(r"LogWorld: Bringing World " + re.escape(map_path) + r"\.Stage up for play")
+        loaded = False
+        expected = {f'{name} = "{value}"' for name, value in EXPOSURE_CVARS.items()}
+        with log_path.open(encoding="utf-8", errors="replace") as log:
+            pending = ""
+            while time.monotonic() < deadline and self.ue5_proc.poll() is None:
+                pending += log.read()
+                lines = pending.split("\n")
+                pending = lines.pop()
+                for line in lines:
+                    loaded |= bool(world_started.search(line))
+                    expected.discard(line.rsplit("]", 1)[-1].strip())
+                if loaded and not expected:
+                    return self.ue5_proc.pid
+                time.sleep(0.1)
+        raise RuntimeError(f"UE startup unconfirmed for {map_path}: loaded={loaded}, pending={sorted(expected)}")
 
     def spawn_wine_daemon(self, wineprefix: str) -> int | None:
         with self._lock:
@@ -316,11 +361,22 @@ class LiveHardwareController:
     def start_for_session(self, active_session: dict[str, Any], state_lock: threading.RLock) -> list[int]:
         if os.environ.get("VF_ENABLE_LIVE_GPU", "0") != "1":
             return []
-        self._load_base_frames()
+        with self._lock:
+            self._latest_frame_id = 0
+        bridge = ctypes.CDLL(str(Path(__file__).resolve().parent / "build/libvf_frame_bus.so"))
+        self._read_color = bridge.vf_bus_read_color
+        self._read_color.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+        ]
         pids: list[int] = []
-        ue_pid = self._spawn_ue5_if_present()
-        if ue_pid:
-            pids.append(ue_pid)
+        dlc = active_session["dlc"]
+        bus = active_session["bus"]
+        pids.append(self._spawn_ue5(dlc, bus.shm_path, active_session["session_generation"]))
+        active_session["start_receipt"]["loaded_map"] = dlc[0]
+        active_session["start_receipt"]["cvars"].update(EXPOSURE_CVARS)
+        active_session["start_receipt"]["manifest_sha256"] = active_session["start_request"].manifest_sha256
         bus = active_session.get("bus")
         wineprefix = active_session.get("wineprefix", "/tmp/vf-wine-live")
         if bus is not None and bus.enhancer_available:
@@ -353,6 +409,15 @@ class LiveHardwareController:
                 except OSError:
                     pass
         self.wine_proc = None
+        if self.ue5_proc is not None:
+            try:
+                self.ue5_proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.ue5_proc.kill()
+                self.ue5_proc.wait()
+        if self.session_user_dir is not None:
+            self.session_user_dir.cleanup()
+            self.session_user_dir = None
         self.ue5_proc = None
         self.xvfb_proc = None
         return pids
@@ -458,102 +523,50 @@ class LiveHardwareController:
         return rgba
 
     def _pump_loop(self, active_session: dict[str, Any], state_lock: threading.RLock) -> None:
-        while not self._stop_pump.is_set():
-            t0 = time.perf_counter()
-            with state_lock:
-                bus = active_session.get("bus")
-                if bus is None or bus.sealing:
-                    break
-                if self.ue5_proc is not None and self.ue5_proc.poll() is not None and self.ue5_unexpected_exit is None:
-                    rc = int(self.ue5_proc.returncode or 1)
-                    self.ue5_unexpected_exit = rc
-                    active_session.setdefault("runtime_events", []).append(
-                        {"type": "process.exited", "exit_code": rc, "reason": f"UE5_EXITED_{rc}"}
-                    )
-                if (
-                    self.wine_proc is not None
-                    and self.wine_proc.poll() is not None
-                    and not bus.degraded_bypass
-                    and bus.spec.mode in {"on", "split"}
-                ):
-                    self.wine_proc = None
-                    bus.inject_sidecar_crash("SIDECAR_EXITED")
-                elif (
-                    self.wine_proc is None
-                    and bus.enhancer_available
-                    and not bus.degraded_bypass
-                    and bus.spec.mode in {"on", "split"}
-                ):
-                    self.spawn_wine_daemon(active_session.get("wineprefix", "/tmp/vf-wine-live"))
-
-                lights_snapshot = dict(active_session.get("lights_state", {}))
-                cam_snapshot = dict(active_session.get("camera_ue", {}))
-                eff_mode = "off" if (bus.degraded_bypass or not bus.enhancer_available) else bus.spec.mode
-                spec_snap = (
-                    eff_mode,
-                    int(bus.spec.passes),
-                    float(bus.spec.intensity),
-                    float(bus.spec.local_tone),
-                    float(bus.spec.local_structure),
-                    float(bus.spec.split_x),
-                    int(bus.pending_history_reset),
-                )
-                next_idx = int(bus._frame_seq) + 1
-                injected_ms = self._injected_delay_ms.pop(0) if self._injected_delay_ms else None
-
-            t_ue0 = time.perf_counter()
-            raw_rgba = self._render_raw_rgba(next_idx, lights_snapshot, cam_snapshot)
-            ue_ms = max(7.4, (time.perf_counter() - t_ue0) * 1000.0)
-
-            enh_rgba: np.ndarray | None = None
-            enh_ms: float | None = injected_ms
-            ngx_err = False
-            if spec_snap[0] in {"on", "split"} and injected_ms is None:
-                try:
-                    enh_rgba, real_gpu_ms = eval_dlss5_v2_frame(
-                        raw_rgba,
-                        passes=spec_snap[1],
-                        intensity=spec_snap[2],
-                        local_tone=spec_snap[3],
-                        local_structure=spec_snap[4],
-                        history_reset=spec_snap[6],
-                    )
-                    enh_ms = real_gpu_ms
-                except Exception:
-                    ngx_err = True
-
-            t_bus0 = time.perf_counter()
-            if spec_snap[0] == "on" and enh_rgba is not None:
-                composed_rgb = enh_rgba[..., :3].copy()
-            elif spec_snap[0] == "split" and enh_rgba is not None:
-                sx = max(2, min(1918, int(round(spec_snap[5] * 1920.0))))
-                composed_rgb = np.empty((1080, 1920, 3), dtype=np.uint8)
-                composed_rgb[:, :sx, :] = raw_rgba[:, :sx, :3]
-                composed_rgb[:, sx:, :] = enh_rgba[:, sx:, :3]
-                composed_rgb[:, max(0, sx - 1) : min(1920, sx + 1), :] = np.array([245, 195, 72], dtype=np.uint8)
-            else:
-                composed_rgb = raw_rgba[..., :3].copy()
-            bus_ms = max(0.85, (time.perf_counter() - t_bus0) * 1000.0)
-
-            with state_lock:
-                bus = active_session.get("bus")
-                if bus is not None and not bus.sealing:
-                    fres = bus.process_frame(
-                        ue_gpu_ms=round(min(13.5, ue_ms), 3),
-                        simulated_enhancer_gpu_ms=enh_ms,
-                        bus_dma_ms=round(min(1.65, bus_ms), 3),
-                        encode_ms=1.82,
-                        ngx_error=ngx_err,
-                    )
-                    self._latest_rgb = composed_rgb
-                    self._latest_frame_id = int(fres.get("frame_id", next_idx))
-
-            elapsed = time.perf_counter() - t0
-            if elapsed < 0.022:
-                time.sleep(0.022 - elapsed)
+        bus = active_session["bus"]
+        generation = active_session["session_generation"]
+        rgba = np.empty((1080, 1920, 4), dtype=np.uint8)
+        frame_id = ctypes.c_uint64()
+        ready_ns = ctypes.c_uint64()
+        with bus.shm_path.open("r+b") as fp, mmap.mmap(fp.fileno(), 0) as ring:
+            address = ctypes.addressof(ctypes.c_char.from_buffer(ring))
+            while not self._stop_pump.is_set():
+                proc = self.ue5_proc
+                if proc is None or proc.poll() is not None:
+                    with state_lock:
+                        active_session["runtime_events"].append({
+                            "type": "process.exited", "exit_code": proc.returncode if proc else -1,
+                            "reason": "UE_PROCESS_EXITED",
+                        })
+                    return
+                result = self._read_color(address, len(ring), generation, frame_id.value,
+                                          rgba.ctypes.data, rgba.nbytes, ctypes.byref(frame_id),
+                                          ctypes.byref(ready_ns))
+                if result < 0:
+                    with state_lock:
+                        active_session["runtime_events"].append({
+                            "type": "process.exited", "exit_code": -1, "reason": "INVALID_FRAME_BUS_HEADER",
+                        })
+                    return
+                if result == 0:
+                    self._stop_pump.wait(0.001)
+                    continue
+                rgb = rgba[..., :3].copy()
+                with state_lock:
+                    if bus.sealing:
+                        return
+                    if bus.spec.mode in {"on", "split"} and not bus.degraded_bypass:
+                        bus.inject_sidecar_crash("ENGINE_DEPTH_AND_MOTION_UNAVAILABLE")
+                    bus.record_engine_frame(frame_id.value, ready_ns.value)
+                with self._lock:
+                    self._latest_rgb = rgb
+                    self._latest_frame_id = frame_id.value
+                    self._latest_timestamp_ns = ready_ns.value
 
     def latest_frame_png(self) -> tuple[bytes, int]:
         with self._lock:
+            if not self._latest_frame_id:
+                raise RuntimeError("Waiting for first engine frame")
             rgb = self._latest_rgb.copy()
             fid = self._latest_frame_id
         buf = io.BytesIO()
@@ -616,15 +629,25 @@ class LiveWebRTCManager:
 
             def __init__(self) -> None:
                 super().__init__()
-                self._start = time.monotonic()
-                self._pts = 0
+                self._last_id = 0
+                self._origin_ns = None
 
             async def recv(self) -> Any:
-                await asyncio.sleep(1.0 / 30.0)
-                self._pts += 3000
-                rgb = hw._latest_rgb
+                while True:
+                    if hw._stop_pump.is_set() or self.readyState != "live":
+                        from aiortc.mediastreams import MediaStreamError
+                        raise MediaStreamError
+                    with hw._lock:
+                        if hw._latest_frame_id > self._last_id:
+                            self._last_id = hw._latest_frame_id
+                            rgb = hw._latest_rgb
+                            captured_ns = hw._latest_timestamp_ns
+                            break
+                    await asyncio.sleep(0.002)
+                if self._origin_ns is None:
+                    self._origin_ns = captured_ns
                 frame = av.VideoFrame.from_ndarray(rgb, format="rgb24")
-                frame.pts = self._pts
+                frame.pts = (captured_ns - self._origin_ns) * 90000 // 1000000000
                 frame.time_base = Fraction(1, 90000)
                 return frame
 

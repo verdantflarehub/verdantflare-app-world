@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "SceneViewExtension.h"
 #include "Modules/ModuleManager.h"
+#include "RHIGPUReadback.h"
 
 class FVFFrameBusViewExtension final : public FSceneViewExtensionBase
 {
@@ -43,6 +44,14 @@ private:
     TAtomic<uint64> LatestAppliedCommandSeq{0};
     TAtomic<uint32> PendingHistoryReset{1};
     mutable bool bHardwareValidated = false;
+    struct FColorCapture
+    {
+        TUniquePtr<FRHIGPUTextureReadback> Readback;
+        uint64 FrameId = 0;
+        uint64 AppliedSeq = 0;
+        uint32 HistoryReset = 0;
+    };
+    FColorCapture Captures[3];
 };
 
 class FVFFrameBusExporterModule final : public IModuleInterface

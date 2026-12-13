@@ -177,6 +177,8 @@ class FrameBusCoordinator:
         # 3-slot ring state & telemetry
         self._slot_gen_seq = 0
         self._frame_seq = 0
+        self._engine_ring = allocate_full_shm
+        self._engine_frames = collections.deque(maxlen=TELEMETRY_WINDOW)
         self.dropped_frames = 0
         self.slots: list[RingSlot] = [RingSlot(slot_index=i) for i in range(VF_FRAME_BUS_RING_SLOTS)]
         self.samples: collections.deque[FrameSample] = collections.deque(maxlen=TELEMETRY_WINDOW)
@@ -197,7 +199,7 @@ class FrameBusCoordinator:
                 self._write_shm_header(idx, VF_FRAME_BUS_MAGIC, VF_FRAME_BUS_PROTO_VERSION, SlotState.FREE, 0)
 
     def _write_shm_header(self, slot_idx: int, magic: int, version: int, state: SlotState, frame_id: int) -> None:
-        if self._shm_mmap is None:
+        if self._shm_mmap is None or self._engine_ring:
             return
         stride = VF_FRAME_BUS_SLOT_BYTES if len(self._shm_mmap) >= VF_FRAME_BUS_RING_SLOTS * VF_FRAME_BUS_SLOT_BYTES else VF_FRAME_BUS_HEADER_STRIDE
         off = slot_idx * stride
@@ -496,8 +498,29 @@ class FrameBusCoordinator:
                 and slot.param_revision == param_revision
             )
 
+    def record_engine_frame(self, frame_id: int, ready_ns: int) -> None:
+        with self._lock:
+            if self._engine_frames:
+                self.dropped_frames += max(0, frame_id - self._engine_frames[-1][0] - 1)
+            self._engine_frames.append((frame_id, ready_ns))
+            self._frame_seq = frame_id
+
     def metrics_snapshot(self) -> dict[str, Any]:
         with self._lock:
+            if self._engine_ring:
+                frames = list(self._engine_frames)
+                intervals = sorted((b[1] - a[1]) / 1e6 for a, b in zip(frames, frames[1:]))
+                return {
+                    "window_frames": len(frames),
+                    "fps": 1000 * len(intervals) / sum(intervals) if sum(intervals) > 0 else 0,
+                    "p50_ms": _percentile(intervals, 50) if intervals else None,
+                    "p95_ms": _percentile(intervals, 95) if intervals else None,
+                    "p99_ms": _percentile(intervals, 99) if intervals else None,
+                    "ue_gpu_ms": None, "enhancer_gpu_ms": None, "bus_wait_ms": None, "encode_ms": None,
+                    "dropped_frames": self.dropped_frames, "active_mode": self.spec.mode,
+                    "degraded_bypass": self.degraded_bypass, "fallback_reason": self.fallback_reason,
+                    "pc_generation": self.pc_generation, "renegotiations": self.peer_renegotiations,
+                }
             items = list(self.samples)
             if not items:
                 return {
@@ -537,6 +560,12 @@ class FrameBusCoordinator:
                 "pc_generation": self.pc_generation,
                 "renegotiations": self.peer_renegotiations,
             }
+
+    @property
+    def shm_path(self) -> Path:
+        if self._shm_path is None:
+            raise RuntimeError("Session has no shared Frame Bus")
+        return self._shm_path
 
     def mark_sealing_and_close(self) -> None:
         with self._lock:

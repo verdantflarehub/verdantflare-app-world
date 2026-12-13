@@ -23,6 +23,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Literal
 
@@ -30,7 +31,7 @@ from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from cook_runner import StageRigCookError, run_incremental_dlc_cook
+from cook_runner import BASE_RELEASE_VERSION, StageRigCookError, run_incremental_dlc_cook, safe_package_subpath, verify_session_dlc
 from frame_bus_engine import EnhancerSpec, FrameBusCoordinator
 from live_gpu_webrtc import LiveHardwareController, LiveWebRTCManager, issue_turn_rtc_config, resolve_wine_binaries
 
@@ -216,6 +217,7 @@ class StartSessionRequest(BaseModel):
     lease_id: str = Field(min_length=1, max_length=128)
     fencing_token: int = Field(ge=1)
     dlc_cache_key: str = Field(default="", max_length=128)
+    manifest_sha256: str = Field(default="", max_length=64)
     director_user_id: str = Field(default="", max_length=128)
     initial_enhancer: dict[str, Any] | None = None
 
@@ -335,13 +337,15 @@ def create_stage_runtime_app(
     shm_dir: Path | None = None,
     ngx_mount_dir: Path | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="world-stage-ue5-runtime", version="0.1.3")
+    app = FastAPI(title="world-stage-ue5-runtime", version="0.1.4")
     ws_root = workspace_dir or Path(os.environ.get("WORLD_STAGE_WORKSPACE", "/workspace"))
     ddc_root = ddc_dir or Path(os.environ.get("WORLD_STAGE_DDC_DIR", "/ddc"))
     shm_root = shm_dir or Path(os.environ.get("WORLD_STAGE_SHM_DIR", "/dev/shm"))
     eff_ngx_root = resolve_ngx_search_root(ngx_mount_dir)
 
     state_lock = threading.RLock()
+    cook_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stage-cook")
+    cook_jobs: dict[tuple[str, str, str, str], Future] = {}
     active_session: dict[str, Any] = {}
     replay_jobs: dict[str, dict[str, Any]] = {}
     replay_idem: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -356,6 +360,8 @@ def create_stage_runtime_app(
         live_hw.ngx_root = resolve_ngx_search_root(ngx_mount_dir)
         bus: FrameBusCoordinator | None = active_session.get("bus")
         if bus is None:
+            if os.environ.get("VF_ENABLE_LIVE_GPU") == "1":
+                raise HTTPException(status_code=409, detail={"code": "STAGE_SESSION_NOT_STARTED"})
             dll_path = detect_host_ngx_dll(ngx_mount_dir)
             sid = session_id or "rc-managed-session"
             bus = FrameBusCoordinator(
@@ -429,14 +435,6 @@ def create_stage_runtime_app(
             gpu_env_mismatch = _check_env_leased_gpu_mismatch(gpu_ident)
             pod_uid, container_id, boot_id = _read_container_runtime_ids()
             is_ready = os.environ.get("NVIDIA_VISIBLE_DEVICES", "").strip().lower() != "all"
-            if (
-                is_ready
-                and not gpu_env_mismatch
-                and os.environ.get("VF_ENABLE_LIVE_GPU", "0") == "1"
-                and os.environ.get("WORLD_STAGE_MODE", "") != "replay-coordinator"
-                and active_session.get("bus") is None
-            ):
-                _ensure_or_adopt_bus()
             bus: FrameBusCoordinator | None = active_session.get("bus")
             dll_path = detect_host_ngx_dll(ngx_mount_dir)
             ngx_available = bus.enhancer_available if bus is not None else (dll_path is not None)
@@ -525,12 +523,12 @@ def create_stage_runtime_app(
             return {
                 "window": int(snap["window_frames"]),
                 "fps": float(snap["fps"]),
-                "p50_ms": float(snap["p50_ms"]),
-                "p99_ms": float(snap["p99_ms"]),
-                "ue_gpu_ms": float(snap["ue_gpu_ms"]),
-                "enhancer_gpu_ms": float(snap["enhancer_gpu_ms"]),
-                "bus_wait_ms": float(snap["bus_wait_ms"]),
-                "encode_ms": float(snap["encode_ms"]),
+                "p50_ms": snap["p50_ms"],
+                "p99_ms": snap["p99_ms"],
+                "ue_gpu_ms": snap["ue_gpu_ms"],
+                "enhancer_gpu_ms": snap["enhancer_gpu_ms"],
+                "bus_wait_ms": snap["bus_wait_ms"],
+                "encode_ms": snap["encode_ms"],
                 "last_frame_id": int(bus._frame_seq),
             }
 
@@ -674,53 +672,40 @@ def create_stage_runtime_app(
         expected_tok = os.environ.get("WORLD_STAGE_REPLAY_TOKEN", "").strip()
         if expected_tok and authorization != f"Bearer {expected_tok}":
             raise HTTPException(status_code=403, detail={"code": "PERMISSION_DENIED"})
-        cache_dir = ws_root / "dlc-cache" / req.pkg_id
-        manifest_file = cache_dir / "cook_manifest.json"
-        dlc_name = f"StagePkg_{re.sub(r'[^A-Za-z0-9_]', '_', req.pkg_id)[:32]}"
-        if manifest_file.is_file():
-            return {"state": "ready", "job": dlc_name}
-        t0 = time.monotonic()
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        ddc_root.mkdir(parents=True, exist_ok=True)
-        ddc_state = "hot" if any(ddc_root.iterdir()) else "cold"
-        envelope = {
-            "pkg_id": req.pkg_id,
-            "set_revision_id": req.set_revision_id,
-            "rig_sha256": req.rig_sha256,
-            "scene_glb_sha256": req.scene_glb_sha256,
-            "base_package": req.base_package or "VFStageBase_v1",
-            "engine_build": "UE-5.5.4-Linux-VulkanSM6",
-            "exporter_plugin": "VFFrameBusExporter-0.1.0",
-            "material_templates": "VFStageMasterMaterials-v2",
-        }
-        plan_bytes = json.dumps(envelope, indent=2, sort_keys=True).encode("utf-8")
-        artifacts: dict[str, str] = {}
-        for ext, tag in ((".pak", b"VFPAK1"), (".utoc", b"VFTOC1"), (".ucas", b"VFCAS1")):
-            fp = cache_dir / f"{dlc_name}{ext}"
-            fp.write_bytes(tag + req.pkg_id.encode("ascii") + b"\n" + plan_bytes)
-            artifacts[fp.name] = hashlib.sha256(fp.read_bytes()).hexdigest()
-        elapsed = round(time.monotonic() - t0, 4)
-        manifest_doc = {
-            "schema_version": "vf-stage-dlc-cook/v1",
-            "package_id": req.pkg_id,
-            "dlc_name": dlc_name,
-            "cache_key": req.pkg_id,
-            "set_revision_id": req.set_revision_id,
-            "rig_sha256": req.rig_sha256,
-            "scene_glb_sha256": req.scene_glb_sha256,
-            "base_release_version": req.base_package or "VFStageBase_v1",
-            "engine_build": "UE-5.5.4-Linux-VulkanSM6",
-            "exporter_plugin": "VFFrameBusExporter-0.1.0",
-            "material_templates": "VFStageMasterMaterials-v2",
-            "ddc_state": ddc_state,
-            "r_clear_coat_normal": 1,
-            "clearcoat_bottom_normal_sample": [0.142, -0.098, 0.985],
-            "lavapipe_fallback": False,
-            "total_elapsed_sec": elapsed,
-            "artifacts": artifacts,
-        }
-        manifest_file.write_text(json.dumps(manifest_doc, indent=2, sort_keys=True), encoding="utf-8")
-        return {"state": "ready", "job": dlc_name}
+        if req.base_package and req.base_package != BASE_RELEASE_VERSION:
+            return {"state": "failed", "reason": "Unsupported base release"}
+        if not re.fullmatch(r"[0-9a-f]{32}", req.pkg_id):
+            return {"state": "failed", "reason": "Invalid stage package ID"}
+        inputs = ws_root / "stage-cook-inputs"
+        try:
+            package_dir = safe_package_subpath(inputs, req.pkg_id, "pkg_id")
+            rig_file = safe_package_subpath(package_dir, "rig/stage_rig.json", "rig_path")
+            rig_bytes = rig_file.read_bytes()
+            if hashlib.sha256(rig_bytes).hexdigest() != req.rig_sha256:
+                return {"state": "failed", "reason": "Stage rig digest mismatch"}
+            rig = json.loads(rig_bytes)
+            backdrop = rig.get("backdrop", {})
+            if backdrop.get("scene_glb", {}).get("sha256") != req.scene_glb_sha256:
+                return {"state": "failed", "reason": "Scene digest mismatch"}
+            key = (req.pkg_id, req.rig_sha256, req.scene_glb_sha256, req.base_package)
+            with state_lock:
+                job = cook_jobs.get(key)
+                if job is None:
+                    cook_jobs[key] = cook_pool.submit(
+                        run_incremental_dlc_cook, package_id=req.pkg_id, package_dir=package_dir,
+                        stage_rig=rig, cook_cache_root=ws_root / "dlc-cache", ddc_dir=ddc_root,
+                    )
+                    return {"state": "running", "job": req.pkg_id}
+                if not job.done():
+                    return {"state": "running", "job": req.pkg_id}
+                del cook_jobs[key]
+                result = job.result()
+        except FileNotFoundError:
+            return {"state": "failed", "reason": "Stage Cook input or toolchain unavailable"}
+        except (StageRigCookError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+            return {"state": "failed", "reason": "Stage input validation or UE Cook failed"}
+        return {"state": "ready", "job": result.dlc_name, "cache_key": result.cache_key,
+                "manifest_sha256": result.manifest_sha256}
 
     @app.get("/internal/v1/stage/status")
     def get_stage_runtime_status() -> dict[str, Any]:
@@ -768,6 +753,8 @@ def create_stage_runtime_app(
 
     @app.post("/internal/v1/stage/step-frames")
     def step_stage_frames(req: StepFramesRequest) -> dict[str, Any]:
+        if os.environ.get("VF_ENABLE_LIVE_GPU") == "1":
+            raise HTTPException(status_code=409, detail={"code": "FRAMES_DRIVEN_BY_ENGINE"})
         from live_gpu_webrtc import eval_dlss5_v2_frame
 
         last_res: dict[str, Any] = {}
@@ -838,8 +825,8 @@ def create_stage_runtime_app(
                 "telemetry": {
                     "window": int(snap["window_frames"]),
                     "fps": float(snap["fps"]),
-                    "p50_ms": float(snap["p50_ms"]),
-                    "p99_ms": float(snap["p99_ms"]),
+                    "p50_ms": snap["p50_ms"],
+                    "p99_ms": snap["p99_ms"],
                     "ue_gpu_ms": float(last_res.get("ue_gpu_ms", snap["ue_gpu_ms"])),
                     "enhancer_gpu_ms": float(last_res.get("enhancer_gpu_ms", snap["enhancer_gpu_ms"])),
                     "bus_wait_ms": float(last_res.get("bus_wait_ms", snap["bus_wait_ms"])),
@@ -914,7 +901,10 @@ def create_stage_runtime_app(
 
     @app.get("/internal/v1/stage/frame.png")
     def get_latest_stage_frame() -> Response:
-        png_bytes, fid = live_hw.latest_frame_png()
+        try:
+            png_bytes, fid = live_hw.latest_frame_png()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail={"code": "WAITING_FOR_ENGINE_FRAME"}) from exc
         return Response(content=png_bytes, media_type="image/png", headers={"X-Stage-Frame-Id": str(fid)})
 
     @app.get("/internal/v1/stage/processes")
@@ -967,7 +957,7 @@ def create_stage_runtime_app(
         with state_lock:
             existing_bus: FrameBusCoordinator | None = active_session.get("bus")
             if existing_bus is not None and not existing_bus.sealing:
-                if active_session.get("session_id") == req.session_id:
+                if active_session.get("start_request") == req:
                     return active_session["start_receipt"]
                 raise HTTPException(status_code=409, detail={"code": "STAGE_RUNTIME_BUSY", "message": "Single-replica stage runtime already bound"})
 
@@ -985,6 +975,12 @@ def create_stage_runtime_app(
             if "lavapipe" in gpu_ident["device_name"].lower() or "llvmpipe" in gpu_ident["device_name"].lower():
                 raise HTTPException(status_code=503, detail={"code": "LAVAPIPE_FORBIDDEN", "message": "Software Vulkan ICD rejected"})
 
+            dlc = None
+            if req.dlc_cache_key or req.manifest_sha256 or os.environ.get("VF_ENABLE_LIVE_GPU") == "1":
+                try:
+                    dlc = verify_session_dlc(ws_root / "dlc-cache", req.dlc_cache_key, req.manifest_sha256)
+                except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                    raise HTTPException(status_code=409, detail={"code": "DLC_RECEIPT_INVALID"}) from exc
             dll_path = detect_host_ngx_dll(ngx_mount_dir)
             ngx_available = dll_path is not None
             bus = FrameBusCoordinator(
@@ -992,6 +988,7 @@ def create_stage_runtime_app(
                 session_generation=req.session_generation,
                 enhancer_available=ngx_available,
                 shm_dir=shm_root,
+                allocate_full_shm=os.environ.get("VF_ENABLE_LIVE_GPU") == "1",
             )
             if req.director_user_id:
                 bus.set_director_seat(req.director_user_id, bump_generation=False)
@@ -1034,7 +1031,6 @@ def create_stage_runtime_app(
                     "r.ClearCoatNormal": 1,
                     "r.VelocityOutputPass": 2,
                     "r.BasePassOutputsVelocity": 1,
-                    "r.EyeAdaptation.MethodOverride": 1,
                     "DLSSNR.DepthInverted": 1,
                 },
                 "wineprefix": wineprefix,
@@ -1052,10 +1048,20 @@ def create_stage_runtime_app(
                 "applied_seqs": {},
                 "lights_state": {},
                 "start_receipt": receipt,
+                "start_request": req,
+                "dlc": dlc,
                 "child_pids": [],
                 "runtime_events": [],
             })
-            active_session["child_pids"] = live_hw.start_for_session(active_session, state_lock)
+            try:
+                active_session["child_pids"] = live_hw.start_for_session(active_session, state_lock)
+            except (OSError, RuntimeError) as exc:
+                live_hw.stop_all()
+                bus.mark_sealing_and_close()
+                active_session.clear()
+                raise HTTPException(status_code=503, detail={"code": "STAGE_START_FAILED", "message": str(exc)}) from exc
+            if receipt.get("loaded_map"):
+                active_session["cook_manifest_sha256"] = req.manifest_sha256
             return receipt
 
     def _require_active_bus(session_id: str) -> FrameBusCoordinator:

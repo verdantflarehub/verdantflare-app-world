@@ -39,7 +39,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY VERSION pyproject.toml cook_runner.py frame_bus_engine.py live_gpu_webrtc.py main.py /app/
+COPY VERSION pyproject.toml cook_runner.py import_stage_scene.py frame_bus_engine.py live_gpu_webrtc.py main.py /app/
 COPY vf-frame-bus /app/vf-frame-bus
 COPY ue5-plugin /app/ue5-plugin
 
@@ -56,7 +56,9 @@ RUN mkdir -p /app/build && \
         "pydantic>=2.9.0" \
         "uvicorn>=0.30.0"
 
-ENV PATH="/opt/venv/bin:${PATH}"
+COPY --from=stage-runtime /Linux/ /opt/vf-stage-base/Linux/
+ENV PATH="/opt/venv/bin:${PATH}" \
+    VF_STAGE_RUNTIME_ROOT=/opt/vf-stage-base/Linux
 EXPOSE 8000
 ENTRYPOINT []
 CMD ["/opt/venv/bin/python3", "/app/main.py"]

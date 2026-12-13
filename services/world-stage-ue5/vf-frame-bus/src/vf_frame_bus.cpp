@@ -21,6 +21,40 @@ namespace
 
 extern "C" {
 
+// One consumer per session. UE owns a slot again only after the copy completes.
+int vf_bus_read_color(void* base, size_t bytes, uint64_t generation, uint64_t after,
+                      uint8_t* rgba, size_t capacity, uint64_t* frame, uint64_t* ready_ns)
+{
+    if (!base || bytes != VF_FRAME_BUS_TOTAL_BYTES || !rgba || capacity < VF_FRAME_BUS_PLANE_BYTES ||
+        !frame || !ready_ns || reinterpret_cast<uintptr_t>(base) % VF_FRAME_BUS_PAGE_ALIGN)
+        return -1;
+    VFFrameBusSlotHeader* next = nullptr;
+    for (unsigned i = 0; i < VF_FRAME_BUS_RING_SLOTS; ++i) {
+        auto* header = reinterpret_cast<VFFrameBusSlotHeader*>(
+            static_cast<uint8_t*>(base) + i * VF_FRAME_BUS_SLOT_BYTES);
+        if (__atomic_load_n(&header->slot_state, __ATOMIC_ACQUIRE) != VF_SLOT_RAW_READY)
+            continue;
+        if (header->magic != VF_FRAME_BUS_MAGIC || header->proto_version != VF_FRAME_BUS_PROTO_VERSION ||
+            header->session_generation != generation || header->color_offset != VF_FRAME_BUS_HEADER_STRIDE ||
+            header->width != VF_FRAME_BUS_WIDTH || header->height != VF_FRAME_BUS_HEIGHT ||
+            header->color_stride != VF_FRAME_BUS_WIDTH * 4 || header->color_format != 37)
+            return -1;
+        if (header->frame_id <= after) {
+            __atomic_store_n(&header->slot_state, VF_SLOT_FREE, __ATOMIC_RELEASE);
+            continue;
+        }
+        if (!next || header->frame_id < next->frame_id)
+            next = header;
+    }
+    if (!next)
+        return 0;
+    std::memcpy(rgba, reinterpret_cast<uint8_t*>(next) + next->color_offset, VF_FRAME_BUS_PLANE_BYTES);
+    *frame = next->frame_id;
+    *ready_ns = next->ue_gpu_done_ns;
+    __atomic_store_n(&next->slot_state, VF_SLOT_FREE, __ATOMIC_RELEASE);
+    return 1;
+}
+
 int vf_bus_init_ring(void* shm_base, size_t total_bytes, uint64_t session_generation)
 {
     if (shm_base == nullptr || total_bytes < VF_FRAME_BUS_TOTAL_BYTES)

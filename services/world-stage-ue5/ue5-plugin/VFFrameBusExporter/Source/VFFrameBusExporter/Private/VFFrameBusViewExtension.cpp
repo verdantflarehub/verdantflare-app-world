@@ -3,9 +3,12 @@
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
 #include "ScreenPass.h"
-#include "IVulkanDynamicRHI.h"
+#include "RHI.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/Paths.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
+#include "ShaderCodeLibrary.h"
 
 #if PLATFORM_LINUX
 #include <fcntl.h>
@@ -15,7 +18,9 @@
 #include <unistd.h>
 #endif
 
-#include "../../../../../vf-frame-bus/include/frame_bus_protocol.h"
+#include "frame_bus_protocol.h"
+
+DEFINE_LOG_CATEGORY_STATIC(LogVFFrameBus, Log, All);
 
 namespace
 {
@@ -75,10 +80,18 @@ bool FVFFrameBusViewExtension::OpenAndValidateSharedRing()
     ShmFd = open(PathUtf8.Get(), O_RDWR, 0600);
     if (ShmFd < 0)
     {
-        UE_LOG(LogRenderer, Warning, TEXT("[VFFrameBus] Shared ring not opened yet at %s"), *ShmPath);
+        UE_LOG(LogVFFrameBus, Warning, TEXT("[VFFrameBus] Shared ring not opened yet at %s"), *ShmPath);
         return false;
     }
     ShmTotalBytes = VF_FRAME_BUS_TOTAL_BYTES;
+    struct stat Info {};
+    if (fstat(ShmFd, &Info) != 0 || Info.st_size != static_cast<off_t>(ShmTotalBytes))
+    {
+        UE_LOG(LogVFFrameBus, Error, TEXT("Frame Bus ring has an invalid length"));
+        close(ShmFd);
+        ShmFd = -1;
+        return false;
+    }
     ShmBasePtr = mmap(nullptr, ShmTotalBytes, PROT_READ | PROT_WRITE, MAP_SHARED, ShmFd, 0);
     if (ShmBasePtr == MAP_FAILED)
     {
@@ -89,7 +102,7 @@ bool FVFFrameBusViewExtension::OpenAndValidateSharedRing()
     }
     if ((reinterpret_cast<uintptr_t>(ShmBasePtr) % VF_FRAME_BUS_PAGE_ALIGN) != 0u)
     {
-        UE_LOG(LogRenderer, Error, TEXT("[VFFrameBus] Shared ring base pointer is not 4096-byte page aligned"));
+        UE_LOG(LogVFFrameBus, Error, TEXT("[VFFrameBus] Shared ring base pointer is not 4096-byte page aligned"));
         munmap(ShmBasePtr, ShmTotalBytes);
         ShmBasePtr = nullptr;
         close(ShmFd);
@@ -168,75 +181,103 @@ FScreenPassTexture FVFFrameBusViewExtension::PostTonemapExport_RenderThread(
     );
     if (!SceneColor.IsValid() || ShmBasePtr == nullptr)
     {
-        return SceneColor;
+        return Inputs.ReturnUntouchedSceneColorForPostProcessing(GraphBuilder);
     }
 
     const FIntPoint Extent = SceneColor.ViewRect.Size();
     if (Extent.X != static_cast<int32>(VF_FRAME_BUS_WIDTH) || Extent.Y != static_cast<int32>(VF_FRAME_BUS_HEIGHT))
     {
-        return SceneColor;
+        return Inputs.ReturnUntouchedSceneColorForPostProcessing(GraphBuilder);
     }
 
     const uint64 CurFrameId = ++FrameCounter;
-    const uint32 ResetFlag = PendingHistoryReset.Exchange(0u);
-    const uint64 AppliedSeq = LatestAppliedCommandSeq.Load();
-
-    AddPass(GraphBuilder, RDG_EVENT_NAME("VFFrameBusExport(1920x1080)"), [this, CurFrameId, ResetFlag, AppliedSeq](FRHICommandListImmediate& RHICmdList)
+    FColorCapture& Capture = Captures[CurFrameId % UE_ARRAY_COUNT(Captures)];
+    if (!Capture.Readback)
     {
-        // Select a FREE slot without ever overwriting RAW_READY / ENHANCING / OUTPUT_READY / QUARANTINED GPU memory
-        uint8* BaseBytes = static_cast<uint8*>(ShmBasePtr);
-        VFFrameBusSlotHeader* ChosenHdr = nullptr;
-        for (uint32 i = 0; i < VF_FRAME_BUS_RING_SLOTS; ++i)
+        Capture.Readback = MakeUnique<FRHIGPUTextureReadback>(TEXT("VFStageColor"));
+    }
+    if (Capture.FrameId)
+    {
+        if (!Capture.Readback->IsReady())
         {
-            const uint32 SlotIdx = static_cast<uint32>((CurFrameId + i) % VF_FRAME_BUS_RING_SLOTS);
-            auto* Candidate = reinterpret_cast<VFFrameBusSlotHeader*>(BaseBytes + static_cast<size_t>(SlotIdx) * VF_FRAME_BUS_SLOT_BYTES);
-            uint32 Expected = VF_SLOT_FREE;
-            if (__atomic_compare_exchange_n(&Candidate->slot_state, &Expected, VF_SLOT_FREE, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return Inputs.ReturnUntouchedSceneColorForPostProcessing(GraphBuilder);
+        }
+
+        uint8* BaseBytes = static_cast<uint8*>(ShmBasePtr);
+        auto* ChosenHdr = reinterpret_cast<VFFrameBusSlotHeader*>(
+            BaseBytes + (Capture.FrameId % VF_FRAME_BUS_RING_SLOTS) * VF_FRAME_BUS_SLOT_BYTES);
+        if (__atomic_load_n(&ChosenHdr->slot_state, __ATOMIC_ACQUIRE) == VF_SLOT_FREE)
+        {
+            int32 Pitch = 0;
+            const uint8* Pixels = static_cast<const uint8*>(Capture.Readback->Lock(Pitch));
+            if (Pixels && Pitch >= Extent.X)
             {
-                ChosenHdr = Candidate;
-                break;
+                uint8* Color = reinterpret_cast<uint8*>(ChosenHdr) + VF_FRAME_BUS_HEADER_STRIDE;
+                for (int32 Row = 0; Row < Extent.Y; ++Row)
+                {
+                    FMemory::Memcpy(Color + Row * Extent.X * 4, Pixels + Row * Pitch * 4, Extent.X * 4);
+                }
+                ChosenHdr->magic = VF_FRAME_BUS_MAGIC;
+                ChosenHdr->proto_version = VF_FRAME_BUS_PROTO_VERSION;
+                ChosenHdr->session_generation = SessionGeneration;
+                ChosenHdr->slot_generation = ++SlotGenerationCounter;
+                ChosenHdr->frame_id = Capture.FrameId;
+                ChosenHdr->applied_command_seq = Capture.AppliedSeq;
+                ChosenHdr->width = VF_FRAME_BUS_WIDTH;
+                ChosenHdr->height = VF_FRAME_BUS_HEIGHT;
+                ChosenHdr->color_format = 37u;
+                ChosenHdr->depth_format = 0u;
+                ChosenHdr->mv_format = 0u;
+                ChosenHdr->depth_inverted = 1u;
+                ChosenHdr->history_reset = Capture.HistoryReset;
+                ChosenHdr->color_offset = VF_FRAME_BUS_HEADER_STRIDE;
+                ChosenHdr->color_stride = VF_FRAME_BUS_WIDTH * 4u;
+                ChosenHdr->depth_offset = VF_FRAME_BUS_HEADER_STRIDE + VF_FRAME_BUS_PLANE_BYTES;
+                ChosenHdr->depth_stride = VF_FRAME_BUS_WIDTH * 4u;
+                ChosenHdr->mv_offset = VF_FRAME_BUS_HEADER_STRIDE + 2u * VF_FRAME_BUS_PLANE_BYTES;
+                ChosenHdr->mv_stride = VF_FRAME_BUS_WIDTH * 4u;
+                ChosenHdr->out_offset = VF_FRAME_BUS_HEADER_STRIDE + 3u * VF_FRAME_BUS_PLANE_BYTES;
+                ChosenHdr->out_stride = VF_FRAME_BUS_WIDTH * 4u;
+                ChosenHdr->ue_gpu_done_ns = MonotonicRawNs();
+
+                __atomic_store_n(&ChosenHdr->slot_state, VF_SLOT_RAW_READY, __ATOMIC_RELEASE);
+            }
+            if (Pixels)
+            {
+                Capture.Readback->Unlock();
             }
         }
-        if (ChosenHdr == nullptr)
-        {
-            // All 3 slots busy in downstream enhancer/encoder; drop frame cleanly without corrupting in-flight GPU DMA
-            return;
-        }
+    }
 
-        // Wait RHI GPU work fence before publishing RAW_READY to downstream Vulkan/CUDA consumer
-        RHICmdList.BlockUntilGPUIdle();
+    FRDGTextureDesc Desc = FRDGTextureDesc::Create2D(Extent, PF_R8G8B8A8, FClearValueBinding::None,
+        TexCreate_ShaderResource | TexCreate_RenderTargetable);
+    FRDGTextureRef ExportColor = GraphBuilder.CreateTexture(Desc, TEXT("VFStageRGBA8"));
+    AddDrawTexturePass(GraphBuilder, View, SceneColor, FScreenPassTexture(ExportColor));
+    AddEnqueueCopyPass(GraphBuilder, Capture.Readback.Get(), ExportColor);
+    Capture.FrameId = CurFrameId;
+    Capture.HistoryReset = PendingHistoryReset.Exchange(0u);
+    Capture.AppliedSeq = LatestAppliedCommandSeq.Load();
 
-        ChosenHdr->magic = VF_FRAME_BUS_MAGIC;
-        ChosenHdr->proto_version = VF_FRAME_BUS_PROTO_VERSION;
-        ChosenHdr->session_generation = SessionGeneration;
-        ChosenHdr->slot_generation = ++SlotGenerationCounter;
-        ChosenHdr->frame_id = CurFrameId;
-        ChosenHdr->applied_command_seq = AppliedSeq;
-        ChosenHdr->width = VF_FRAME_BUS_WIDTH;
-        ChosenHdr->height = VF_FRAME_BUS_HEIGHT;
-        ChosenHdr->color_format = 37u;
-        ChosenHdr->depth_format = 100u;
-        ChosenHdr->mv_format = 83u;
-        ChosenHdr->depth_inverted = 1u;
-        ChosenHdr->history_reset = ResetFlag;
-        ChosenHdr->color_offset = VF_FRAME_BUS_HEADER_STRIDE;
-        ChosenHdr->color_stride = VF_FRAME_BUS_WIDTH * 4u;
-        ChosenHdr->depth_offset = VF_FRAME_BUS_HEADER_STRIDE + VF_FRAME_BUS_PLANE_BYTES;
-        ChosenHdr->depth_stride = VF_FRAME_BUS_WIDTH * 4u;
-        ChosenHdr->mv_offset = VF_FRAME_BUS_HEADER_STRIDE + 2u * VF_FRAME_BUS_PLANE_BYTES;
-        ChosenHdr->mv_stride = VF_FRAME_BUS_WIDTH * 4u;
-        ChosenHdr->out_offset = VF_FRAME_BUS_HEADER_STRIDE + 3u * VF_FRAME_BUS_PLANE_BYTES;
-        ChosenHdr->out_stride = VF_FRAME_BUS_WIDTH * 4u;
-        ChosenHdr->ue_gpu_done_ns = MonotonicRawNs();
-
-        __atomic_store_n(&ChosenHdr->slot_state, VF_SLOT_RAW_READY, __ATOMIC_RELEASE);
-    });
-
-    return SceneColor;
+    return Inputs.ReturnUntouchedSceneColorForPostProcessing(GraphBuilder);
 }
 
 void FVFFrameBusExporterModule::StartupModule()
 {
+    const TCHAR* Command = FCommandLine::Get();
+    FString Map;
+    while (FParse::Token(Command, Map, false))
+    {
+        if (Map.StartsWith(TEXT("/StagePkg_")) && Map.RemoveFromEnd(TEXT("/Stage")))
+        {
+            const FString Library = Map.RightChop(1);
+            const FString Content = FPaths::Combine(FPaths::ProjectPluginsDir(), Library, TEXT("Content"));
+            if (!FShaderCodeLibrary::OpenLibrary(Library, Content))
+            {
+                UE_LOG(LogVFFrameBus, Fatal, TEXT("Could not open stage shader library %s"), *Library);
+            }
+            break;
+        }
+    }
     FString ShmPath = FPlatformMisc::GetEnvironmentVariable(TEXT("VF_FRAME_BUS_SHM_PATH"));
     if (ShmPath.IsEmpty())
     {
