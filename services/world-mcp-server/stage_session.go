@@ -56,6 +56,7 @@ type StageControlPlane struct {
 	Artifacts ArtifactClient
 	Packages  StagePackageLoader
 	Leases    StageLeaseClient
+	Holds     StageHoldClient
 	Engine    StageEngineClient
 	Runtime   StageRuntimeClient
 	Cooker    StageCooker
@@ -152,6 +153,8 @@ type StageOpenRequest struct {
 	IdempotencyKey  string        `json:"idempotency_key"`
 	InitialEnhancer *EnhancerSpec `json:"initial_enhancer,omitempty"`
 	IdleTimeoutSec  int           `json:"idle_timeout_sec,omitempty"`
+	// HoldUntil keeps the stage warm on an exclusive card until this time.
+	HoldUntil *time.Time `json:"hold_until,omitempty"`
 }
 
 // StageOpenResult is returned by Open.
@@ -198,6 +201,20 @@ func (cp *StageControlPlane) Open(ctx context.Context, auth Authority, req Stage
 	}
 	if idle < 1 || idle > 86400 {
 		return StageOpenResult{}, stageFieldErr(http.StatusBadRequest, "INVALID_ARGUMENT", "idle_timeout_sec", "must be within 1..86400")
+	}
+	if req.HoldUntil != nil && !req.HoldUntil.After(cp.now().Add(time.Minute)) {
+		return StageOpenResult{}, stageFieldErr(http.StatusBadRequest, "INVALID_ARGUMENT", "hold_until", "must be at least one minute in the future")
+	}
+	configKey := stageConfigKey(req.SetRevisionID, spec)
+	if cp.Holds != nil {
+		// A held stage of the same project and revision is reattached, not restarted.
+		held, ok, err := cp.findHeldSession(ctx, auth.OrganizationID, req.ProjectID, req.SetRevisionID)
+		if err != nil {
+			return StageOpenResult{}, err
+		}
+		if ok {
+			return StageOpenResult{Session: held, Replayed: true}, nil
+		}
 	}
 	if cp.Packages == nil {
 		return StageOpenResult{}, stageErr(http.StatusServiceUnavailable, "DEPENDENCY_UNAVAILABLE", "set package loader unavailable")
@@ -251,8 +268,20 @@ func (cp *StageControlPlane) Open(ctx context.Context, auth Authority, req Stage
 			Cameras: cameras,
 		},
 	}
+	hold, err := cp.resolveHold(ctx, auth, req, configKey)
+	if err != nil {
+		return StageOpenResult{}, asStageError(err)
+	}
+	if hold != nil {
+		s.Control.Hold, s.Control.BudgetMiB = hold, hold.BudgetMiB
+	} else {
+		s.Control.BudgetMiB, _ = cp.stageBudget(ctx, configKey)
+	}
 	out, replayed, err := cp.Store.OpenSession(ctx, s)
 	if err != nil {
+		if hold != nil && req.HoldUntil != nil && cp.Holds != nil {
+			_, _ = cp.Holds.ReleaseHold(ctx, hold.HoldID, auth.UserID)
+		}
 		return StageOpenResult{}, err
 	}
 	return StageOpenResult{Session: out, Replayed: replayed}, nil
@@ -301,6 +330,7 @@ type StageStatusView struct {
 	RTCConfig         map[string]any              `json:"rtc_config,omitempty"`
 	CleanupReceipt    json.RawMessage             `json:"cleanup_receipt,omitempty"`
 	SettleOverdue     bool                        `json:"settle_overdue,omitempty"`
+	Hold              *StageHold                  `json:"hold,omitempty"`
 }
 
 // Status returns the session view (read permission only).
@@ -316,7 +346,7 @@ func (cp *StageControlPlane) Status(ctx context.Context, auth Authority, project
 	v := StageStatusView{SessionID: s.SessionID, ProjectID: s.ProjectID, SetRevisionID: s.SetRevisionID, State: s.State, Generation: s.Generation,
 		SealingReason: s.SealingReason, FailureReason: s.FailureReason, LeaseID: s.LeaseID, IdleTimeoutSec: s.IdleTimeoutSec,
 		Enhancer: s.Control.Enhancer, Seat: s.Control.Seat, Lights: s.Control.Lights, Camera: s.Control.Camera, Cameras: s.Control.Cameras,
-		CommandSeq: s.CommandSeq, RTCConfig: s.Control.RTCConfig, CleanupReceipt: s.CleanupReceipt, SettleOverdue: s.Control.Reclaim.Overdue}
+		CommandSeq: s.CommandSeq, RTCConfig: s.Control.RTCConfig, CleanupReceipt: s.CleanupReceipt, SettleOverdue: s.Control.Reclaim.Overdue, Hold: s.Control.Hold}
 	v.IdleRemainingSec = math.Max(0, float64(s.IdleTimeoutSec)-now.Sub(s.LastActivityAt).Seconds())
 	if exp, err := time.Parse(time.RFC3339Nano, s.Control.LeaseExpiresAt); err == nil && !stageTerminal(s.State) {
 		rem := math.Max(0, exp.Sub(now).Seconds())
@@ -352,13 +382,37 @@ func (cp *StageControlPlane) Touch(ctx context.Context, auth Authority, projectI
 }
 
 // Close fences the session into sealing; the reconciler settles resources.
+// A held stage stays warm unless releaseHold is set (see CloseWithHold).
 func (cp *StageControlPlane) Close(ctx context.Context, auth Authority, projectID, sessionID string) (StageSession, error) {
+	return cp.CloseWithHold(ctx, auth, projectID, sessionID, false)
+}
+
+// CloseWithHold seals the session; for a held stage it only detaches unless
+// releaseHold is true, in which case the hold is released first.
+func (cp *StageControlPlane) CloseWithHold(ctx context.Context, auth Authority, projectID, sessionID string, releaseHold bool) (StageSession, error) {
 	if err := cp.authorize(ctx, auth, projectID, true); err != nil {
 		return StageSession{}, err
+	}
+	cur, err := cp.Store.GetSession(ctx, auth.OrganizationID, projectID, sessionID)
+	if err != nil {
+		return StageSession{}, err
+	}
+	if cur.Control.Hold.active() {
+		if !releaseHold {
+			return cur, nil
+		}
+		if cp.Holds != nil {
+			if _, err := cp.Holds.ReleaseHold(ctx, cur.Control.Hold.HoldID, auth.UserID); err != nil && !errors.Is(err, errLeaseNotFound) {
+				return StageSession{}, err
+			}
+		}
 	}
 	return cp.Store.MutateSession(ctx, auth.OrganizationID, projectID, sessionID, func(s *StageSession) error {
 		if stageTerminal(s.State) || s.State == StageSealing {
 			return nil
+		}
+		if s.Control.Hold != nil {
+			s.Control.Hold.State = "ending"
 		}
 		cp.beginSealing(s, SealUserClose, "")
 		return nil

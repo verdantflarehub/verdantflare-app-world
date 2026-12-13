@@ -269,6 +269,11 @@ type StageControl struct {
 	RuntimeImage    string                      `json:"runtime_image_digest,omitempty"`
 	RTCConfig       map[string]any              `json:"rtc_config,omitempty"`
 	LastFrameID     int64                       `json:"last_frame_id"`
+
+	// Hold is set while the stage is kept warm under an exclusive card hold.
+	Hold *StageHold `json:"hold,omitempty"`
+	// BudgetMiB is the task-lease budget chosen at open (ceil(peak x 1.2) or fallback).
+	BudgetMiB int64 `json:"budget_mib,omitempty"`
 }
 
 // StageRigSummary is the subset of the validated rig persisted for commands

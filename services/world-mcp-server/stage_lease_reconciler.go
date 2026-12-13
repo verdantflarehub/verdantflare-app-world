@@ -144,7 +144,10 @@ func (cp *StageControlPlane) acquireRequest(s StageSession) StageAcquireRequest 
 	if ttl <= 0 {
 		ttl = defaultLeaseTTLSeconds
 	}
-	peak := cp.PeakBudgetMiB
+	peak := s.Control.BudgetMiB
+	if peak <= 0 {
+		peak = cp.PeakBudgetMiB
+	}
 	if peak <= 0 {
 		peak = stagePeakBudgetMiB
 	}
@@ -439,8 +442,20 @@ func (cp *StageControlPlane) stepStreaming(ctx context.Context, s StageSession) 
 	if s.State != StageStreaming {
 		return nil
 	}
-	// Business idle: only validated user activity counts.
-	if now.Sub(s.LastActivityAt) >= time.Duration(s.IdleTimeoutSec)*time.Second {
+	// A held stage ignores business idle and seals when its hold ends.
+	if s.Control.Hold != nil {
+		ended, err := cp.holdEnded(ctx, s)
+		if err != nil {
+			return err
+		}
+		if ended {
+			return cp.seal(ctx, s, SealHoldEnded, "")
+		}
+		if s, err = cp.Store.LoadSession(ctx, s.SessionID); err != nil {
+			return err
+		}
+	} else if now.Sub(s.LastActivityAt) >= time.Duration(s.IdleTimeoutSec)*time.Second {
+		// Business idle: only validated user activity counts.
 		return cp.seal(ctx, s, SealIdleTimeout, "")
 	}
 	// Scheduler heartbeat (never touches LastActivityAt).

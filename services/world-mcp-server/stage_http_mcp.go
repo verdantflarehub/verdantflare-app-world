@@ -291,7 +291,7 @@ func stageFromEnv(pool *pgxpool.Pool, projects ProjectClient, artifacts Artifact
 	return &StageControlPlane{
 		Store: NewPostgresStageStore(pool), Projects: projects, Artifacts: artifacts,
 		Packages: ProjectStagePackageLoader{Projects: projects, Artifacts: artifacts},
-		Leases:   ctrl, Engine: ctrl, Runtime: rt, Cooker: cooker,
+		Leases:   ctrl, Holds: ctrl, Engine: ctrl, Runtime: rt, Cooker: cooker,
 		BasePackage: strings.TrimSpace(os.Getenv("WORLD_STAGE_BASE_PACKAGE")),
 	}, nil
 }
@@ -419,6 +419,7 @@ type stageSessionView struct {
 	FailureReason     string                      `json:"failure_reason,omitempty"`
 	SettleOverdue     bool                        `json:"settle_overdue,omitempty"`
 	Replayed          bool                        `json:"replayed,omitempty"`
+	Hold              *StageHold                  `json:"hold,omitempty"`
 }
 
 func stageSignaling() stageSignalingView {
@@ -496,7 +497,7 @@ func (s *Server) stageView(ctx context.Context, auth Authority, projectID, sessi
 		State: v.State, Generation: v.Generation, SeatRole: seatRole(v.Seat, auth.UserID), SeatGeneration: v.Seat.Generation,
 		Signaling: stageSignaling(), Enhancer: enh, Capabilities: caps, Lights: v.Lights, Camera: v.Camera, Cameras: v.Cameras,
 		CommandSeq: v.CommandSeq, IdleTimeoutSec: v.IdleTimeoutSec, IdleRemainingSec: v.IdleRemainingSec, LeaseRemainingSec: v.LeaseRemainingSec,
-		Telemetry: telemetryView(v.Telemetry), RTCConfig: v.RTCConfig, SealingReason: v.SealingReason, FailureReason: v.FailureReason, SettleOverdue: v.SettleOverdue}, nil
+		Telemetry: telemetryView(v.Telemetry), RTCConfig: v.RTCConfig, SealingReason: v.SealingReason, FailureReason: v.FailureReason, SettleOverdue: v.SettleOverdue, Hold: v.Hold}, nil
 }
 
 type stageCommandView struct {
@@ -755,7 +756,8 @@ func (s *Server) dispatchStage(ctx context.Context, auth Authority, action strin
 	case "close":
 		var req struct {
 			stageRef
-			Reason string `json:"reason"`
+			Reason      string `json:"reason"`
+			ReleaseHold bool   `json:"release_hold"`
 		}
 		if err := decode(&req); err != nil {
 			return nil, err
@@ -767,12 +769,16 @@ func (s *Server) dispatchStage(ctx context.Context, auth Authority, action strin
 		if err != nil {
 			return nil, err
 		}
-		sess, err := s.stage.Close(ctx, auth, project, sid)
+		sess, err := s.stage.CloseWithHold(ctx, auth, project, sid, req.ReleaseHold)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"session_id": sess.SessionID, "stage_session_id": sess.SessionID, "state": sess.State,
-			"sealing_reason": sess.SealingReason, "closing": sess.State == StageSealing || stageTerminal(sess.State)}, nil
+		out := map[string]any{"session_id": sess.SessionID, "stage_session_id": sess.SessionID, "state": sess.State,
+			"sealing_reason": sess.SealingReason, "closing": sess.State == StageSealing || stageTerminal(sess.State)}
+		if h := sess.Control.Hold; h != nil {
+			out["hold"] = map[string]any{"hold_id": h.HoldID, "state": h.State, "hold_until": h.HoldUntil, "kept_warm": h.active() && !(sess.State == StageSealing || stageTerminal(sess.State))}
+		}
+		return out, nil
 	case "replay_render":
 		return s.stageReplay(ctx, auth, decode)
 	}
@@ -786,6 +792,7 @@ func (s *Server) stageOpen(ctx context.Context, auth Authority, decode func(any)
 		IdempotencyKey  string         `json:"idempotency_key"`
 		InitialEnhancer *stageSpecHTTP `json:"initial_enhancer"`
 		IdleTimeoutSec  int            `json:"idle_timeout_sec"`
+		HoldUntil       *time.Time     `json:"hold_until"`
 		// Dashboard navigation context; informational only, never identity.
 		AssetID string `json:"asset_id"`
 		SetID   string `json:"set_id"`
@@ -793,7 +800,7 @@ func (s *Server) stageOpen(ctx context.Context, auth Authority, decode func(any)
 	if err := decode(&req); err != nil {
 		return nil, err
 	}
-	open := StageOpenRequest{ProjectID: req.ProjectID, SetRevisionID: req.SetRevisionID, IdempotencyKey: req.IdempotencyKey, IdleTimeoutSec: req.IdleTimeoutSec}
+	open := StageOpenRequest{ProjectID: req.ProjectID, SetRevisionID: req.SetRevisionID, IdempotencyKey: req.IdempotencyKey, IdleTimeoutSec: req.IdleTimeoutSec, HoldUntil: req.HoldUntil}
 	if req.InitialEnhancer != nil {
 		spec, err := req.InitialEnhancer.spec("initial_enhancer")
 		if err != nil {

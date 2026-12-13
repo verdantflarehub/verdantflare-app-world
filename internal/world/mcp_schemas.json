@@ -1808,6 +1808,11 @@
           "minimum": 1,
           "maximum": 86400,
           "description": "Defaults to 300; there is no hard session duration cap."
+        },
+        "hold_until": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Keep the stage warm on an exclusive GPU hold until this RFC 3339 time. Closing the page or idling does not release it; reopening the same project and set revision reattaches. Release with world.stage.close release_hold=true."
         }
       }
     }
@@ -2333,6 +2338,10 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 256
+        },
+        "release_hold": {
+          "type": "boolean",
+          "description": "For a held stage, also release the exclusive GPU hold. Without it, closing a held stage only detaches and the stage stays warm until the hold ends."
         }
       }
     }

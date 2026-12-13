@@ -260,6 +260,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleLeases(w, r)
 		return
 	}
+	if r.URL.Path == holdProxyPrefix || strings.HasPrefix(r.URL.Path, holdProxyPrefix+"/") {
+		s.handleHolds(w, r)
+		return
+	}
 	if strings.HasPrefix(r.URL.Path, "/api/v1/engine/") {
 		s.handleEngine(w, r)
 		return

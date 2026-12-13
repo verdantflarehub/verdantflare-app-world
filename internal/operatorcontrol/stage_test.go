@@ -18,6 +18,7 @@ const testStudioToken = "stage-service-token-0123456789abcdef"
 type recordedSchedulerCall struct {
 	method, path, auth, holder string
 	body                       map[string]any
+	query                      string
 }
 
 func stageProxyFixture(t *testing.T) (*Server, *[]recordedSchedulerCall, string) {
@@ -29,7 +30,7 @@ func stageProxyFixture(t *testing.T) (*Server, *[]recordedSchedulerCall, string)
 		var body map[string]any
 		_ = json.Unmarshal(raw, &body)
 		mu.Lock()
-		calls = append(calls, recordedSchedulerCall{r.Method, r.URL.Path, r.Header.Get("Authorization"), r.Header.Get("X-GPU-Holder-App-Id"), body})
+		calls = append(calls, recordedSchedulerCall{r.Method, r.URL.Path, r.Header.Get("Authorization"), r.Header.Get("X-GPU-Holder-App-Id"), body, r.URL.RawQuery})
 		mu.Unlock()
 		status := http.StatusOK
 		if strings.HasSuffix(r.URL.Path, "/acquire") {
@@ -164,5 +165,51 @@ func TestNewLeaseProxyFromEnv(t *testing.T) {
 	}
 	if _, err := p.bearer(); err == nil {
 		t.Fatal("missing token file produced a credential")
+	}
+}
+
+func TestHoldProxyForcesHolderAndLimitsRoutes(t *testing.T) {
+	srv, calls, _ := stageProxyFixture(t)
+	if w := doStage(srv, http.MethodPost, "/api/v1/holds", `{"idempotency_key":"h1","budget_mib":29492}`, true); w.Code != http.StatusOK {
+		t.Fatal("create", w.Code, w.Body.String())
+	}
+	c := (*calls)[0]
+	if c.path != "/internal/v1/gpu-scheduler/holds" || c.body["holder_app_id"] != "world-stage-ue5" || c.holder != "world-stage-ue5" {
+		t.Fatalf("create not re-identified: %+v", c)
+	}
+	for _, tc := range []struct{ method, path, upstream, query string }{
+		{http.MethodGet, "/api/v1/holds?state=active&holder_app_id=other", "/internal/v1/gpu-scheduler/holds", "holder_app_id=world-stage-ue5&state=active"},
+		{http.MethodGet, "/api/v1/holds/suggest?config_key=rev-1", "/internal/v1/gpu-scheduler/holds/suggest", "config_key=rev-1&holder_app_id=world-stage-ue5"},
+		{http.MethodGet, "/api/v1/holds/hold-1", "/internal/v1/gpu-scheduler/holds/hold-1", "series=false"},
+	} {
+		if w := doStage(srv, tc.method, tc.path, "", true); w.Code != http.StatusOK {
+			t.Fatal(tc.path, w.Code)
+		}
+		last := (*calls)[len(*calls)-1]
+		if last.path != tc.upstream || last.query != tc.query {
+			t.Fatalf("%s forwarded as %+v", tc.path, last)
+		}
+	}
+	if w := doStage(srv, http.MethodPost, "/api/v1/holds/hold-1/release", `{"actor_user_id":"u"}`, true); w.Code != http.StatusOK || (*calls)[len(*calls)-1].path != "/internal/v1/gpu-scheduler/holds/hold-1/release" {
+		t.Fatal("release", w.Code)
+	}
+	before := len(*calls)
+	if w := doStage(srv, http.MethodPost, "/api/v1/holds", `{"holder_app_id":"app-video"}`, true); w.Code != http.StatusForbidden {
+		t.Fatal("forged holder accepted", w.Code)
+	}
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPost, "/api/v1/holds/hold-1/force-clear"},
+		{http.MethodPatch, "/api/v1/holds/hold-1"},
+		{http.MethodPost, "/api/v1/holds/../leases"},
+	} {
+		if w := doStage(srv, tc.method, tc.path, `{}`, true); w.Code != http.StatusNotFound {
+			t.Fatal("administrator route exposed to the operator", tc.path, w.Code)
+		}
+	}
+	if w := doStage(srv, http.MethodGet, "/api/v1/holds", "", false); w.Code != http.StatusForbidden {
+		t.Fatal("unauthenticated list", w.Code)
+	}
+	if len(*calls) != before {
+		t.Fatal("rejected requests reached the scheduler")
 	}
 }
