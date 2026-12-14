@@ -162,7 +162,7 @@ type projectRoundTripper func(*http.Request) (*http.Response, error)
 
 func (f projectRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 func TestWorldProjectClientVerifiesExactSourceAndFailsClosed(t *testing.T) {
-	for _, kind := range []string{"valid", "lifecycle", "read_only", "unknown", "wrong_type", "foreign", "duplicate", "denied", "offline"} {
+	for _, kind := range []string{"valid", "lifecycle", "read_only", "invalid_source", "unknown", "wrong_type", "foreign", "duplicate", "denied", "offline"} {
 		t.Run(kind, func(t *testing.T) {
 			p := Principal{OrganizationID: testID(30), SubjectID: testID(31), RequestID: testID(32)}
 			c, err := NewProjectClient("https://project.invalid", strings.Repeat("p", 32))
@@ -178,7 +178,7 @@ func TestWorldProjectClientVerifiesExactSourceAndFailsClosed(t *testing.T) {
 					opened.RevisionID = testID(90)
 				}
 				data, _ := json.Marshal(opened)
-				if kind == "lifecycle" || kind == "read_only" || kind == "unknown" || kind == "wrong_type" {
+				if kind == "lifecycle" || kind == "invalid_source" || kind == "read_only" || kind == "unknown" || kind == "wrong_type" {
 					var wire map[string]any
 					json.Unmarshal(data, &wire)
 					wire["parent_revision_id"] = ""
@@ -186,6 +186,10 @@ func TestWorldProjectClientVerifiesExactSourceAndFailsClosed(t *testing.T) {
 					wire["can_write"] = kind != "read_only"
 					wire["can_delete"] = false
 					wire["lifecycle_version"] = 0
+					wire["access_sources"] = []any{map[string]any{"kind": "ownership", "role": "owner"}, map[string]any{"kind": "group", "role": "editor", "name": "制作"}}
+					if kind == "invalid_source" {
+						wire["access_sources"] = []any{map[string]any{"kind": "direct", "role": "editor", "extra": true}}
+					}
 					if kind == "unknown" {
 						wire["unexpected"] = true
 					}
@@ -206,7 +210,10 @@ func TestWorldProjectClientVerifiesExactSourceAndFailsClosed(t *testing.T) {
 				}
 				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(string(data))), Header: http.Header{}}, nil
 			})
-			_, err = c.Open(context.Background(), p, testID(1), testID(9))
+			got, err := c.Open(context.Background(), p, testID(1), testID(9))
+			if err == nil && got.writable != (kind == "lifecycle") {
+				t.Fatal("access source metadata must not control write permission")
+			}
 			if (kind == "valid" || kind == "lifecycle" || kind == "read_only") != (err == nil) {
 				t.Fatal("source binding result", err)
 			}
@@ -305,4 +312,3 @@ func TestValidateWorldEmptySetPackageRejectsActors(t *testing.T) {
 		t.Fatalf("expected character asset to bypass empty-set check, got %v", err)
 	}
 }
-

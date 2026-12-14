@@ -138,6 +138,12 @@ func (c *ProjectClient) Open(ctx context.Context, p Principal, projectID, revisi
 		CanWrite         *bool      `json:"can_write,omitempty"`
 		CanDelete        *bool      `json:"can_delete,omitempty"`
 		LifecycleVersion *int64     `json:"lifecycle_version,omitempty"`
+		// Informational only. Neither membership labels nor roles grant access.
+		AccessSources []struct {
+			Kind string `json:"kind"`
+			Role string `json:"role"`
+			Name string `json:"name,omitempty"`
+		} `json:"access_sources,omitempty"`
 	}
 	if strictjson.Decode(bytes.NewReader(bounded), MaxManifestBytes, &wire) != nil {
 		return out, ErrDependency
