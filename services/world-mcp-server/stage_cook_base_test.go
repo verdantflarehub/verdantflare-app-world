@@ -160,13 +160,15 @@ func TestParseStageCookBaseDisabledAndInvalid(t *testing.T) {
 
 type authCapturingArtifacts struct {
 	*fakeArtifacts
-	mu    sync.Mutex
-	auths []Authority
+	mu     sync.Mutex
+	auths  []Authority
+	scopes []string
 }
 
 func (a *authCapturingArtifacts) DownloadContent(ctx context.Context, auth Authority, ref ContentRef, p, r string, w io.Writer, max int64) (int64, error) {
 	a.mu.Lock()
 	a.auths = append(a.auths, auth)
+	a.scopes = append(a.scopes, p+"|"+r)
 	a.mu.Unlock()
 	return a.fakeArtifacts.DownloadContent(ctx, auth, ref, p, r, w, max)
 }
@@ -186,6 +188,11 @@ func TestStageCookBaseSendsValidRequestIDs(t *testing.T) {
 	for _, a := range capture.auths {
 		if !validUUID(a.RequestID) || a.UserID != "u" || a.OrganizationID != "o" {
 			t.Fatalf("download authority %+v", a)
+		}
+	}
+	for _, scope := range capture.scopes {
+		if scope != "|" {
+			t.Fatalf("base download must not send a half access scope: %q", scope)
 		}
 	}
 	if capture.auths[0].RequestID == capture.auths[1].RequestID {
