@@ -1,0 +1,168 @@
+"""Translate world-mcp ApplyStageCommand payloads into UE5 Remote Control calls.
+
+The packaged stage runtime exposes the stock Remote Control HTTP API on loopback
+(``-RCWebControlEnable -HTTPPort=30010``). Lights and cameras spawned by the Cook
+importer carry their Stage Rig id as an actor tag, so commands are resolved with
+``GameplayStatics.GetAllActorsWithTag`` and applied through ordinary engine
+functions (light component setters, actor transform, camera FOV, view target).
+Calls are sent one by one: ``/remote/batch`` terminates the packaged UE 5.5.4
+runtime (``StaticShutdownAfterError``, observed on 5090 dev 2026-12-14), so a
+command may span two engine ticks; the applied frame is taken after the last call.
+"""
+from __future__ import annotations
+
+import json
+import math
+import threading
+import urllib.error
+import urllib.request
+from typing import Any, Callable
+
+GAMEPLAY_STATICS = "/Script/Engine.Default__GameplayStatics"
+LIGHT_COMPONENT = "LightComponent0"
+CAMERA_COMPONENT = "CameraComponent"
+# ueIntensityUnit (world-mcp) -> ELightUnits enum names accepted by Remote Control.
+INTENSITY_UNITS = {"Candelas": "Candelas", "Lumens": "Lumens", "Unitless": "Unitless", "EV": "EV", "Lux": "Lux"}
+
+
+class StageRCError(RuntimeError):
+    """Raised when a Remote Control call fails or a rig id cannot be resolved."""
+
+
+def quat_to_rotator(q: list[float] | tuple[float, ...]) -> dict[str, float]:
+    """UE FQuat (x, y, z, w) -> FRotator degrees, same formula as FQuat::Rotator."""
+    x, y, z, w = (float(v) for v in q)
+    n = math.sqrt(x * x + y * y + z * z + w * w) or 1.0
+    x, y, z, w = x / n, y / n, z / n, w / n
+    singularity = z * x - w * y
+    yaw_y = 2.0 * (w * z + x * y)
+    yaw_x = 1.0 - 2.0 * (y * y + z * z)
+    threshold = 0.4999995
+    rad = 180.0 / math.pi
+    yaw = math.atan2(yaw_y, yaw_x) * rad
+    if singularity < -threshold:
+        pitch = -90.0
+        roll = -yaw - 2.0 * math.atan2(x, w) * rad
+    elif singularity > threshold:
+        pitch = 90.0
+        roll = yaw - 2.0 * math.atan2(x, w) * rad
+    else:
+        pitch = math.asin(2.0 * singularity) * rad
+        roll = math.atan2(-2.0 * (w * x + y * z), 1.0 - 2.0 * (x * x + y * y)) * rad
+    return {"Pitch": pitch, "Yaw": yaw, "Roll": roll}
+
+
+def horizontal_fov_deg(sensor_width_mm: float, focal_length_mm: float) -> float:
+    if sensor_width_mm <= 0 or focal_length_mm <= 0:
+        raise StageRCError("camera sensor width and focal length must be positive")
+    return math.degrees(2.0 * math.atan(sensor_width_mm / (2.0 * focal_length_mm)))
+
+
+def _vec(v: list[float]) -> dict[str, float]:
+    return {"X": float(v[0]), "Y": float(v[1]), "Z": float(v[2])}
+
+
+def _call(path: str, fn: str, params: dict[str, Any]) -> dict[str, Any]:
+    return {"objectPath": path, "functionName": fn, "parameters": params, "generateTransaction": False}
+
+
+def light_calls(actor: str, light: dict[str, Any]) -> list[dict[str, Any]]:
+    comp = f"{actor}.{LIGHT_COMPONENT}"
+    calls = [
+        _call(actor, "K2_SetActorLocationAndRotation", {
+            "NewLocation": _vec(light["LocationCm"]), "NewRotation": quat_to_rotator(light["RotationQuatXYZW"]),
+            "bSweep": False, "bTeleport": True}),
+    ]
+    unit = light.get("IntensityUnits")
+    if unit in INTENSITY_UNITS and unit != "Lux":
+        calls.append(_call(comp, "SetIntensityUnits", {"NewIntensityUnits": INTENSITY_UNITS[unit]}))
+    calls += [
+        _call(comp, "SetIntensity", {"NewIntensity": float(light["Intensity"])}),
+        _call(comp, "SetTemperature", {"NewTemperature": float(light["TemperatureK"])}),
+        _call(comp, "SetLightColor", {"NewLightColor": {
+            "R": float(light["LinearColor"][0]), "G": float(light["LinearColor"][1]),
+            "B": float(light["LinearColor"][2]), "A": 1.0}, "bSRGB": False}),
+        _call(comp, "SetVisibility", {"bNewVisibility": bool(light["bVisible"]), "bPropagateToChildren": False}),
+    ]
+    return calls
+
+
+def camera_calls(actor: str, cam: dict[str, Any], player_controller: str) -> list[dict[str, Any]]:
+    comp = f"{actor}.{CAMERA_COMPONENT}"
+    calls = [
+        _call(actor, "K2_SetActorLocationAndRotation", {
+            "NewLocation": _vec(cam["LocationCm"]), "NewRotation": quat_to_rotator(cam["RotationQuatXYZW"]),
+            "bSweep": False, "bTeleport": True}),
+        _call(comp, "SetFieldOfView", {"InFieldOfView": horizontal_fov_deg(cam["SensorWidthMm"], cam["FocalLengthMm"])}),
+        _call(comp, "SetAspectRatio", {"InAspectRatio": float(cam["SensorWidthMm"]) / float(cam["SensorHeightMm"])}),
+        _call(player_controller, "SetViewTargetWithBlend", {"NewViewTarget": actor, "BlendTime": 0.0}),
+    ]
+    return calls
+
+
+class StageRemoteControl:
+    """Resolves tagged rig actors in the loaded stage map and applies commands."""
+
+    def __init__(self, map_path: str, base_url: str = "http://127.0.0.1:30010", timeout: float = 2.0,
+                 opener: Callable[[urllib.request.Request, float], Any] | None = None) -> None:
+        if not map_path.startswith("/StagePkg_") or ":" in map_path:
+            raise StageRCError("unexpected stage map path")
+        self.level = f"{map_path}:PersistentLevel" if "." in map_path else f"{map_path}.{map_path.rsplit('/', 1)[-1]}:PersistentLevel"
+        self.base = base_url.rstrip("/")
+        self.timeout = timeout
+        self._open = opener or (lambda req, t: urllib.request.urlopen(req, timeout=t))
+        self._actors: dict[str, str] = {}
+        self._pc: str | None = None
+        self._lock = threading.Lock()
+
+    def _put(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(), method="PUT",
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with self._open(req, self.timeout) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as exc:
+            raise StageRCError(f"remote control {path} returned HTTP {exc.code}") from exc
+        except OSError as exc:
+            raise StageRCError(f"remote control {path} unreachable") from exc
+        return json.loads(raw or b"{}")
+
+    def actor(self, tag: str) -> str:
+        with self._lock:
+            if tag in self._actors:
+                return self._actors[tag]
+        out = self._put("/remote/object/call", _call(GAMEPLAY_STATICS, "GetAllActorsWithTag",
+                                                     {"WorldContextObject": self.level, "Tag": tag}))
+        found = out.get("OutActors") or []
+        if len(found) != 1:
+            raise StageRCError(f"rig id {tag!r} resolved to {len(found)} actors")
+        with self._lock:
+            self._actors[tag] = found[0]
+        return found[0]
+
+    def player_controller(self) -> str:
+        if self._pc is None:
+            out = self._put("/remote/object/call", _call(GAMEPLAY_STATICS, "GetPlayerController",
+                                                         {"WorldContextObject": self.level, "PlayerIndex": 0}))
+            if not out.get("ReturnValue"):
+                raise StageRCError("no player controller in stage map")
+            self._pc = out["ReturnValue"]
+        return self._pc
+
+    def build(self, cmd: dict[str, Any], lights: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        calls: list[dict[str, Any]] = []
+        for light in lights:
+            calls += light_calls(self.actor(str(light["LightId"])), light)
+        cam = cmd.get("Camera")
+        if isinstance(cam, dict):
+            tag = cam.get("CameraId") or "cam_dolly_main"
+            calls += camera_calls(self.actor(str(tag)), cam, self.player_controller())
+        return calls
+
+    def run(self, calls: list[dict[str, Any]]) -> None:
+        for index, call in enumerate(calls):
+            try:
+                self._put("/remote/object/call", call)
+            except StageRCError as exc:
+                raise StageRCError(f"remote control call {index + 1} of {len(calls)} "
+                                   f"({call['functionName']}) failed: {exc}") from exc

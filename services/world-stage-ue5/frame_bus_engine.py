@@ -179,6 +179,7 @@ class FrameBusCoordinator:
         self._frame_seq = 0
         self._engine_ring = allocate_full_shm
         self._engine_frames = collections.deque(maxlen=TELEMETRY_WINDOW)
+        self._bus_wait_ms = collections.deque(maxlen=TELEMETRY_WINDOW)
         self.dropped_frames = 0
         self.slots: list[RingSlot] = [RingSlot(slot_index=i) for i in range(VF_FRAME_BUS_RING_SLOTS)]
         self.samples: collections.deque[FrameSample] = collections.deque(maxlen=TELEMETRY_WINDOW)
@@ -498,11 +499,14 @@ class FrameBusCoordinator:
                 and slot.param_revision == param_revision
             )
 
-    def record_engine_frame(self, frame_id: int, ready_ns: int) -> None:
+    def record_engine_frame(self, frame_id: int, ready_ns: int, read_ns: int | None = None) -> None:
+        """Record one engine frame; ``read_ns`` is when the pump copied it off the bus (same clock)."""
         with self._lock:
             if self._engine_frames:
                 self.dropped_frames += max(0, frame_id - self._engine_frames[-1][0] - 1)
             self._engine_frames.append((frame_id, ready_ns))
+            if read_ns is not None and read_ns >= ready_ns:
+                self._bus_wait_ms.append((read_ns - ready_ns) / 1e6)
             self._frame_seq = frame_id
 
     def metrics_snapshot(self) -> dict[str, Any]:
@@ -516,7 +520,12 @@ class FrameBusCoordinator:
                     "p50_ms": _percentile(intervals, 50) if intervals else None,
                     "p95_ms": _percentile(intervals, 95) if intervals else None,
                     "p99_ms": _percentile(intervals, 99) if intervals else None,
-                    "ue_gpu_ms": None, "enhancer_gpu_ms": None, "bus_wait_ms": None, "encode_ms": None,
+                    # Engine frame interval on the bus (upper bound of UE GPU time; no GPU timer in the
+                    # exporter yet), pump read latency, and measured encoder time.
+                    "ue_gpu_ms": _percentile(intervals, 50) if intervals else None,
+                    "enhancer_gpu_ms": 0.0 if self.spec.mode == "off" or self.degraded_bypass else None,
+                    "bus_wait_ms": _percentile(sorted(self._bus_wait_ms), 50) if self._bus_wait_ms else None,
+                    "encode_ms": None,
                     "dropped_frames": self.dropped_frames, "active_mode": self.spec.mode,
                     "degraded_bypass": self.degraded_bypass, "fallback_reason": self.fallback_reason,
                     "pc_generation": self.pc_generation, "renegotiations": self.peer_renegotiations,

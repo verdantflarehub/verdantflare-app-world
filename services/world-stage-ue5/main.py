@@ -31,9 +31,21 @@ from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from stage_rc import StageRCError, StageRemoteControl
 from cook_runner import BASE_RELEASE_VERSION, StageRigCookError, run_incremental_dlc_cook, safe_package_subpath, verify_session_dlc
 from frame_bus_engine import EnhancerSpec, FrameBusCoordinator
+import live_gpu_webrtc as _lgw
 from live_gpu_webrtc import LiveHardwareController, LiveWebRTCManager, issue_turn_rtc_config, resolve_wine_binaries
+
+# Frames between the first engine frame completed after a Remote Control batch and the first
+# frame that shows it (game -> render -> 3-slot GPU readback ring); conservative, see T3.3-r2.
+RC_APPLY_LATENCY_FRAMES = int(os.environ.get("VF_RC_APPLY_LATENCY_FRAMES", "3"))
+
+
+def _encode_ms_p50() -> float | None:
+    times = sorted(_lgw.ENCODE_TIMES_MS or [])
+    return round(times[len(times) // 2], 4) if times else None
+
 
 GPU_MISMATCH_EXIT_CODE = 77
 
@@ -528,7 +540,7 @@ def create_stage_runtime_app(
                 "ue_gpu_ms": snap["ue_gpu_ms"],
                 "enhancer_gpu_ms": snap["enhancer_gpu_ms"],
                 "bus_wait_ms": snap["bus_wait_ms"],
-                "encode_ms": snap["encode_ms"],
+                "encode_ms": snap["encode_ms"] if snap["encode_ms"] is not None else _encode_ms_p50(),
                 "last_frame_id": int(bus._frame_seq),
             }
 
@@ -608,20 +620,6 @@ def create_stage_runtime_app(
                 dup = dict(rc_receipts[key], duplicate=True)
                 return {"ReturnValue": json.dumps(dup)}
 
-            rc_loopback = os.environ.get("VF_UE5_LOOPBACK_RC_URL", "http://127.0.0.1:30010/remote/object/call").strip()
-            if rc_loopback and os.environ.get("VF_UE5_RC_FORWARD", "0") == "1":
-                try:
-                    ureq = urllib.request.Request(
-                        rc_loopback,
-                        data=json.dumps(req.model_dump()).encode("utf-8"),
-                        headers={"Content-Type": "application/json"},
-                        method="PUT",
-                    )
-                    with urllib.request.urlopen(ureq, timeout=1.5) as uresp:
-                        _ = uresp.read()
-                except urllib.error.URLError:
-                    pass
-
             if cmd.get("bHistoryReset"):
                 bus.trigger_camera_cut_reset()
             if isinstance(cmd.get("Camera"), dict):
@@ -655,16 +653,60 @@ def create_stage_runtime_app(
                     )
                 )
 
-            frame_res = bus.process_frame(applied_command_seq=cmd_seq)
-            if frame_res.get("history_reset"):
-                active_session.setdefault("history_reset_frames", set()).add(int(frame_res["frame_id"]))
+            live = os.environ.get("VF_ENABLE_LIVE_GPU") == "1" and bool(active_session.get("dlc"))
+            if not live:
+                frame_res = bus.process_frame(applied_command_seq=cmd_seq)
+                if frame_res.get("history_reset"):
+                    active_session.setdefault("history_reset_frames", set()).add(int(frame_res["frame_id"]))
+                receipt = {
+                    "applied_frame_id": int(frame_res["frame_id"]),
+                    "command_seq": cmd_seq,
+                    "session_generation": sess_gen,
+                    "duplicate": False,
+                }
+                rc_receipts[key] = receipt
+                return {"ReturnValue": json.dumps(receipt)}
+            rc = active_session.get("stage_rc")
+            if rc is None:
+                rc = StageRemoteControl(str(active_session["dlc"][0]))
+                active_session["stage_rc"] = rc
+            if isinstance(cmd.get("Camera"), dict) and not cmd["Camera"].get("CameraId"):
+                cmd["Camera"]["CameraId"] = active_session.get("active_camera_id", "cam_dolly_main")
+            lights = [l for l in cmd.get("Lights") or [] if isinstance(l, dict) and l.get("LightId")]
+            now_lights = [l for l in lights if int(l.get("StartFrameOffset", 0) or 0) <= 0]
+            later_lights = [l for l in lights if int(l.get("StartFrameOffset", 0) or 0) > 0]
+            inflight: set = active_session.setdefault("rc_inflight", set())
+            if key in inflight:
+                raise HTTPException(status_code=409, detail={"code": "COMMAND_IN_FLIGHT"})
+            inflight.add(key)
+
+        # Remote Control I/O and the wait for the first post-command engine frame run outside
+        # state_lock: the frame pump needs the lock to record engine frames.
+        try:
+            calls = rc.build(cmd, now_lights)
+            rc.run(calls)
+            applied_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW) if hasattr(time, "CLOCK_MONOTONIC_RAW") else time.monotonic_ns()
+            applied_frame = live_hw.wait_frame_after(applied_ns, timeout=1.0) + RC_APPLY_LATENCY_FRAMES
+            for light in later_lights:
+                live_hw.schedule_at_frame(applied_frame + int(light["StartFrameOffset"]) - RC_APPLY_LATENCY_FRAMES,
+                                          lambda l=light: rc.run(rc.build({}, [l])))
+        except (StageRCError, TimeoutError) as exc:
+            with state_lock:
+                active_session.get("rc_inflight", set()).discard(key)
+            raise HTTPException(status_code=502, detail={"code": "STAGE_RC_FAILED", "message": str(exc)[:200]}) from exc
+        with state_lock:
+            active_session.get("rc_inflight", set()).discard(key)
+            if isinstance(cmd.get("Camera"), dict):
+                active_session["active_camera_id"] = cmd["Camera"]["CameraId"]
+            if cmd.get("bHistoryReset"):
+                active_session.setdefault("history_reset_frames", set()).add(applied_frame)
             receipt = {
-                "applied_frame_id": int(frame_res["frame_id"]),
+                "applied_frame_id": applied_frame,
                 "command_seq": cmd_seq,
                 "session_generation": sess_gen,
                 "duplicate": False,
             }
-            rc_receipts[key] = receipt
+            active_session.setdefault("rc_receipts", {})[key] = receipt
             return {"ReturnValue": json.dumps(receipt)}
 
     @app.post("/internal/v1/stage/cook/ensure")

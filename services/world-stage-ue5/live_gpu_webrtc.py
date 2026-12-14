@@ -36,6 +36,48 @@ from cook_runner import compute_file_sha256
 DLSS5_V2_MAGIC = 0x35444656
 TURN_TTL_SEC = 900
 EXPOSURE_CVARS = {"r.EyeAdaptationQuality": 2, "r.EyeAdaptation.MethodOverride": -1}
+# Open the DLC's bundled stable PSO cache at map load (Cook packs it; the base package
+# leaves the file cache off). Same settings the T4.1 PSO probes verified.
+PSO_FILE_CACHE_INI = (
+    "[SystemSettings]\n"
+    "r.ShaderPipelineCache.Enabled=1\n"
+    "r.ShaderPipelineCache.LogPSO=0\n"
+    "r.Vulkan.EnablePSOFileCacheWhenPrecachingActive=1\n"
+    "r.Vulkan.AllowPSOPrecaching=0\n"
+    "r.PSOPrecaching=0\n"
+)
+ENCODE_TIMES_MS: "deque[float]" = None  # type: ignore[assignment]
+
+
+def monotonic_raw_ns() -> int:
+    clock = getattr(time, "CLOCK_MONOTONIC_RAW", None)
+    return time.clock_gettime_ns(clock) if clock is not None else time.monotonic_ns()
+
+
+def install_encode_timer() -> None:
+    """Wrap aiortc's video encoders so encode_ms telemetry is measured, not assumed."""
+    global ENCODE_TIMES_MS
+    from collections import deque
+    if ENCODE_TIMES_MS is not None:
+        return
+    ENCODE_TIMES_MS = deque(maxlen=240)
+    try:
+        from aiortc.codecs import h264, vpx
+    except ImportError:  # pragma: no cover - aiortc absent in unit-test env
+        return
+    for cls in (getattr(h264, "H264Encoder", None), getattr(vpx, "Vp8Encoder", None)):
+        if cls is None or getattr(cls.encode, "_vf_timed", False):
+            continue
+        original = cls.encode
+
+        def timed(self, frame, force_keyframe=False, _orig=original):
+            t0 = time.perf_counter()
+            try:
+                return _orig(self, frame, force_keyframe)
+            finally:
+                ENCODE_TIMES_MS.append((time.perf_counter() - t0) * 1000.0)
+        timed._vf_timed = True  # type: ignore[attr-defined]
+        cls.encode = timed
 
 
 def resolve_wine_binaries() -> tuple[Path, Path]:
@@ -161,6 +203,8 @@ class LiveHardwareController:
         self._base_frames_rgba: list[np.ndarray] = []
         self._latest_rgb: np.ndarray = np.zeros((1080, 1920, 3), dtype=np.uint8)
         self._latest_frame_id: int = 0
+        self._latest_timestamp_ns: int = 0
+        self._scheduled: list[tuple[int, Any]] = []
         self._injected_delay_ms: list[float] = []
 
         yy, xx = np.mgrid[0:1080, 0:1920].astype(np.float32)
@@ -212,6 +256,9 @@ class LiveHardwareController:
         user_dir = Path(self.session_user_dir.name)
         paks = user_dir / "Saved" / "Paks"
         paks.mkdir(parents=True)
+        config_dir = user_dir / "Saved" / "Config" / "Linux"
+        config_dir.mkdir(parents=True)
+        (config_dir / "Engine.ini").write_text(PSO_FILE_CACHE_INI, encoding="utf-8")
         for chunk, digest in chunks.items():
             staged = paks / chunk.name
             shutil.copyfile(chunk, staged)
@@ -242,7 +289,7 @@ class LiveHardwareController:
             try:
                 pw = pwd.getpwnam("ubuntu")
                 os.chown(ring, pw.pw_uid, pw.pw_gid)
-                for folder in (user_dir, paks.parent, paks):
+                for folder in (user_dir, paks.parent, paks, config_dir.parent, config_dir, config_dir / "Engine.ini"):
                     os.chown(folder, pw.pw_uid, pw.pw_gid)
                 Path("/tmp/vf-ue5-home").mkdir(parents=True, exist_ok=True)
                 os.chown("/tmp/vf-ue5-home", pw.pw_uid, pw.pw_gid)
@@ -363,6 +410,8 @@ class LiveHardwareController:
             return []
         with self._lock:
             self._latest_frame_id = 0
+            self._latest_timestamp_ns = 0
+            self._scheduled = []
         bridge = ctypes.CDLL(str(Path(__file__).resolve().parent / "build/libvf_frame_bus.so"))
         self._read_color = bridge.vf_bus_read_color
         self._read_color.argtypes = [
@@ -397,6 +446,8 @@ class LiveHardwareController:
 
     def stop_all(self) -> list[int]:
         self._stop_pump.set()
+        with self._lock:
+            self._scheduled = []
         if self._pump_thread is not None and self._pump_thread.is_alive():
             self._pump_thread.join(timeout=1.5)
         self._pump_thread = None
@@ -557,11 +608,38 @@ class LiveHardwareController:
                         return
                     if bus.spec.mode in {"on", "split"} and not bus.degraded_bypass:
                         bus.inject_sidecar_crash("ENGINE_DEPTH_AND_MOTION_UNAVAILABLE")
-                    bus.record_engine_frame(frame_id.value, ready_ns.value)
+                    bus.record_engine_frame(frame_id.value, ready_ns.value, monotonic_raw_ns())
                 with self._lock:
                     self._latest_rgb = rgb
                     self._latest_frame_id = frame_id.value
                     self._latest_timestamp_ns = ready_ns.value
+                    due = [fn for target, fn in self._scheduled if target <= frame_id.value]
+                    self._scheduled = [(t, fn) for t, fn in self._scheduled if t > frame_id.value]
+                for fn in due:
+                    threading.Thread(target=self._run_scheduled, args=(fn, active_session, state_lock), daemon=True).start()
+
+    def wait_frame_after(self, after_ns: int, timeout: float = 1.0) -> int:
+        """Return the id of the first engine frame whose UE GPU-done time is after ``after_ns``."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._lock:
+                if self._latest_timestamp_ns > after_ns:
+                    return self._latest_frame_id
+            time.sleep(0.001)
+        raise TimeoutError("no engine frame after command")
+
+    def schedule_at_frame(self, frame_id: int, fn: Any) -> None:
+        with self._lock:
+            self._scheduled.append((int(frame_id), fn))
+
+    @staticmethod
+    def _run_scheduled(fn: Any, active_session: dict[str, Any], state_lock: threading.RLock) -> None:
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001 - surfaced as a runtime event
+            with state_lock:
+                active_session.setdefault("runtime_events", []).append(
+                    {"type": "command.failed", "reason": "STAGE_RC_FAILED", "message": str(exc)[:200]})
 
     def latest_frame_png(self) -> tuple[bytes, int]:
         with self._lock:
@@ -578,6 +656,7 @@ class LiveWebRTCManager:
     """Dedicated asyncio thread running aiortc RTCPeerConnection (1080p video + vf-stage-control DataChannel)."""
 
     def __init__(self, hw: LiveHardwareController) -> None:
+        install_encode_timer()
         self.hw = hw
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
