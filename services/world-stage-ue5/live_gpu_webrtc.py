@@ -45,7 +45,89 @@ PSO_FILE_CACHE_INI = (
     "r.Vulkan.EnablePSOFileCacheWhenPrecachingActive=1\n"
     "r.Vulkan.AllowPSOPrecaching=0\n"
     "r.PSOPrecaching=0\n"
+    # Static geometry writes velocity too, so E1 gets camera-motion vectors (read at primitive creation).
+    "r.Velocity.ForceOutput=1\n"
+    # 60 fps leaves GPU time for the E1 NGX pass (S2 requires >= 30); uncapped UE ran ~200 fps.
+    "t.MaxFPS=60\n"
 )
+# The runtime stamps vf.Stage.* console variables over Remote Control (loopback only).
+REMOTE_CONTROL_INI = (
+    "[/Script/RemoteControlCommon.RemoteControlSettings]\n"
+    "bAllowConsoleCommandRemoteExecution=True\n"
+)
+DLSS5_V3_MAGIC = 0x33444656  # "VFD3": color + depth + raw UE velocity
+
+
+class VFFrameMeta(ctypes.Structure):
+    _fields_ = [("frame_id", ctypes.c_uint64), ("ready_ns", ctypes.c_uint64), ("applied_command_seq", ctypes.c_uint64),
+                ("depth_format", ctypes.c_uint32), ("mv_format", ctypes.c_uint32), ("mv_encoding", ctypes.c_uint32),
+                ("history_reset", ctypes.c_uint32), ("ue_gpu_ms", ctypes.c_float), ("reserved", ctypes.c_uint32)]
+
+
+def eval_dlss5_v3_frame(rgba: np.ndarray, depth: np.ndarray | None, motion: np.ndarray | None, *, mv_encoding: int,
+                        port: int = 19502, passes: int = 1, intensity: float = 0.85, local_tone: float = 0.0,
+                        local_structure: float = 0.50, history_reset: int = 0, timeout: float = 1.0) -> tuple[np.ndarray, float]:
+    """Live E1: send one engine frame with its real depth and raw UE velocity to the NGX daemon."""
+    hdr = struct.pack("<IIIIIfffIIIII", DLSS5_V3_MAGIC, 1920, 1080, int(passes), 1, float(intensity), float(local_tone),
+                      float(local_structure), int(history_reset), 1 if int(passes) == 2 else 0,
+                      1 if depth is not None else 0, 1 if motion is not None else 0, int(mv_encoding) if motion is not None else 0)
+    nbytes = 1920 * 1080 * 4
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.sendall(hdr)
+        sock.sendall(memoryview(np.ascontiguousarray(rgba)).cast("B"))
+        if depth is not None:
+            sock.sendall(memoryview(np.ascontiguousarray(depth)).cast("B"))
+        if motion is not None:
+            sock.sendall(memoryview(np.ascontiguousarray(motion)).cast("B"))
+        head = _recv_exact(sock, 8)
+        gpu_ms, status = struct.unpack("<fI", head)
+        if status != 0:
+            raise RuntimeError(f"NGX_EVAL_ERROR status=0x{status:08X}")
+        out = np.frombuffer(_recv_exact(sock, nbytes), dtype=np.uint8).reshape((1080, 1920, 4))
+    return out, float(gpu_ms)
+
+
+DLSS5_V4_MAGIC = 0x34444656  # "VFD4": E1 over the Frame Bus ring (/dev/shm), slot index only on the socket
+VF_SLOT_BYTES = 4096 + 4 * 1920 * 1080 * 4
+VF_PLANE_BYTES = 1920 * 1080 * 4
+
+
+def dlss5_v4_attach(ring_path: Path, port: int = 19502, timeout: float = 5.0) -> socket.socket:
+    """Open a persistent daemon connection and map the session's ring (Wine sees /dev/shm as Z:\\dev\\shm)."""
+    sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    wpath = ("Z:" + str(ring_path).replace("/", "\\")).encode()
+    sock.sendall(struct.pack("<III", DLSS5_V4_MAGIC, 1, len(wpath)) + wpath)
+    if struct.unpack("<I", _recv_exact(sock, 4))[0] != 1:
+        sock.close()
+        raise ConnectionError("dlss5 daemon could not map the Frame Bus ring")
+    return sock
+
+
+def dlss5_v4_enhance(sock: socket.socket, slot: int, *, passes: int, intensity: float, local_tone: float,
+                     local_structure: float, history_reset: int, has_depth: bool, has_mv: bool,
+                     mv_encoding: int) -> tuple[float, float]:
+    """Enhance one claimed slot in place (output plane); returns (gpu_ms, daemon_total_ms)."""
+    sock.sendall(struct.pack("<IIIIIIIfffIIIII", DLSS5_V4_MAGIC, 2, int(slot), 1920, 1080, int(passes), 1,
+                             float(intensity), float(local_tone), float(local_structure), int(history_reset),
+                             1 if int(passes) == 2 else 0, 1 if has_depth else 0, 1 if has_mv else 0, int(mv_encoding)))
+    gpu_ms, status, total_ms, *_ = struct.unpack("<fIfffff", _recv_exact(sock, 28))
+    if status != 0:
+        raise RuntimeError(f"NGX_EVAL_ERROR status=0x{status:08X}")
+    return float(gpu_ms), float(total_ms)
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray(n)
+    view = memoryview(buf)
+    got = 0
+    while got < n:
+        r = sock.recv_into(view[got:])
+        if r <= 0:
+            raise ConnectionError("dlss5 daemon closed the connection")
+        got += r
+    return bytes(buf)
 ENCODE_TIMES_MS: "deque[float]" = None  # type: ignore[assignment]
 
 
@@ -204,6 +286,13 @@ class LiveHardwareController:
         self._latest_rgb: np.ndarray = np.zeros((1080, 1920, 3), dtype=np.uint8)
         self._latest_frame_id: int = 0
         self._latest_timestamp_ns: int = 0
+        self._latest_engine_frame_id: int = 0
+        self._latest_engine_ready_ns: int = 0
+        self._latest_applied_seq: int = 0
+        self._seq_first_frame: dict[int, int] = {}
+        self._enhancer_busy = threading.Event()
+        self._v4_sock: socket.socket | None = None
+        self.last_output_mode = "e0"
         self._scheduled: list[tuple[int, Any]] = []
         self._injected_delay_ms: list[float] = []
 
@@ -259,6 +348,7 @@ class LiveHardwareController:
         config_dir = user_dir / "Saved" / "Config" / "Linux"
         config_dir.mkdir(parents=True)
         (config_dir / "Engine.ini").write_text(PSO_FILE_CACHE_INI, encoding="utf-8")
+        (config_dir / "RemoteControl.ini").write_text(REMOTE_CONTROL_INI, encoding="utf-8")
         for chunk, digest in chunks.items():
             staged = paks / chunk.name
             shutil.copyfile(chunk, staged)
@@ -289,7 +379,8 @@ class LiveHardwareController:
             try:
                 pw = pwd.getpwnam("ubuntu")
                 os.chown(ring, pw.pw_uid, pw.pw_gid)
-                for folder in (user_dir, paks.parent, paks, config_dir.parent, config_dir, config_dir / "Engine.ini"):
+                for folder in (user_dir, paks.parent, paks, config_dir.parent, config_dir, config_dir / "Engine.ini",
+                               config_dir / "RemoteControl.ini"):
                     os.chown(folder, pw.pw_uid, pw.pw_gid)
                 Path("/tmp/vf-ue5-home").mkdir(parents=True, exist_ok=True)
                 os.chown("/tmp/vf-ue5-home", pw.pw_uid, pw.pw_gid)
@@ -334,7 +425,8 @@ class LiveHardwareController:
                 return self.wine_proc.pid
             wine_bin, _ = resolve_wine_binaries()
             dll = self.ngx_root / "nvngx_dlssnr.dll"
-            exe = self.ngx_root / "dlss5_stream_daemon.exe"
+            image_exe = Path(__file__).resolve().parent / "dlss5-daemon" / "dlss5_stream_daemon.exe"
+            exe = image_exe if image_exe.is_file() else self.ngx_root / "dlss5_stream_daemon.exe"
             if not (wine_bin.is_file() and dll.is_file() and exe.is_file()):
                 return None
 
@@ -344,10 +436,11 @@ class LiveHardwareController:
             bin_dir.mkdir(parents=True, exist_ok=True)
             home_dir.mkdir(parents=True, exist_ok=True)
             Path(wineprefix).mkdir(parents=True, exist_ok=True)
-            for fname in ("nvngx_dlssnr.dll", "nvngx.dll", "dlss5_stream_daemon.exe"):
+            for fname in ("nvngx_dlssnr.dll", "nvngx.dll"):
                 src = self.ngx_root / fname
                 if src.is_file() and not (bin_dir / fname).is_file():
                     shutil.copy2(src, bin_dir / fname)
+            shutil.copy2(exe, bin_dir / "dlss5_stream_daemon.exe")
             try:
                 work_rt = Path("/work/runtime")
                 work_rt.mkdir(parents=True, exist_ok=True)
@@ -411,13 +504,21 @@ class LiveHardwareController:
         with self._lock:
             self._latest_frame_id = 0
             self._latest_timestamp_ns = 0
+            self._latest_engine_frame_id = 0
+            self._latest_engine_ready_ns = 0
+            self._latest_applied_seq = 0
+            self._seq_first_frame = {}
             self._scheduled = []
         bridge = ctypes.CDLL(str(Path(__file__).resolve().parent / "build/libvf_frame_bus.so"))
-        self._read_color = bridge.vf_bus_read_color
-        self._read_color.argtypes = [
+        self._claim_frame = bridge.vf_bus_claim_frame
+        self._claim_frame.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64, ctypes.c_uint64,
+                                      ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(VFFrameMeta)]
+        self._release_slot = bridge.vf_bus_release_slot
+        self._release_slot.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        self._read_frame = bridge.vf_bus_read_frame
+        self._read_frame.argtypes = [
             ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64, ctypes.c_uint64,
-            ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64),
-            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(VFFrameMeta),
         ]
         pids: list[int] = []
         dlc = active_session["dlc"]
@@ -446,6 +547,7 @@ class LiveHardwareController:
 
     def stop_all(self) -> list[int]:
         self._stop_pump.set()
+        self._close_v4()
         with self._lock:
             self._scheduled = []
         if self._pump_thread is not None and self._pump_thread.is_alive():
@@ -577,8 +679,9 @@ class LiveHardwareController:
         bus = active_session["bus"]
         generation = active_session["session_generation"]
         rgba = np.empty((1080, 1920, 4), dtype=np.uint8)
-        frame_id = ctypes.c_uint64()
-        ready_ns = ctypes.c_uint64()
+        depth = np.empty((1080, 1920), dtype=np.float32)
+        motion = np.empty((1080, 1920), dtype=np.uint32)
+        meta = VFFrameMeta()
         with bus.shm_path.open("r+b") as fp, mmap.mmap(fp.fileno(), 0) as ring:
             address = ctypes.addressof(ctypes.c_char.from_buffer(ring))
             while not self._stop_pump.is_set():
@@ -590,41 +693,126 @@ class LiveHardwareController:
                             "reason": "UE_PROCESS_EXITED",
                         })
                     return
-                result = self._read_color(address, len(ring), generation, frame_id.value,
-                                          rgba.ctypes.data, rgba.nbytes, ctypes.byref(frame_id),
-                                          ctypes.byref(ready_ns))
-                if result < 0:
+                with state_lock:
+                    want_e1 = (bus.spec.mode in {"on", "split"} and not bus.degraded_bypass and bus.enhancer_available)
+                claim = want_e1 and not self._enhancer_busy.is_set()
+                if claim:
+                    result = self._claim_frame(address, len(ring), generation, meta.frame_id, rgba.ctypes.data,
+                                               rgba.nbytes, ctypes.byref(meta))
+                    result = -3 if result == -2 else result
+                else:
+                    result = self._read_frame(address, len(ring), generation, meta.frame_id, rgba.ctypes.data,
+                                              None, None, rgba.nbytes, ctypes.byref(meta))
+                if result == -1 or result < -3:
                     with state_lock:
                         active_session["runtime_events"].append({
                             "type": "process.exited", "exit_code": -1, "reason": "INVALID_FRAME_BUS_HEADER",
                         })
                     return
-                if result == 0:
+                if result in (0, -3):
                     self._stop_pump.wait(0.001)
                     continue
-                rgb = rgba[..., :3].copy()
+                slot = int(result) if claim else -1
+                fid, ready = meta.frame_id, meta.ready_ns
                 with state_lock:
                     if bus.sealing:
+                        if slot >= 0:
+                            self._release_slot(address, len(ring), slot)
                         return
-                    if bus.spec.mode in {"on", "split"} and not bus.degraded_bypass:
+                    if claim and not (meta.depth_format and meta.mv_format):
                         bus.inject_sidecar_crash("ENGINE_DEPTH_AND_MOTION_UNAVAILABLE")
-                    bus.record_engine_frame(frame_id.value, ready_ns.value, monotonic_raw_ns())
+                        self._release_slot(address, len(ring), slot)
+                        slot, claim, want_e1 = -1, False, False
+                    bus.record_engine_frame(fid, ready, monotonic_raw_ns(), ue_gpu_ms=meta.ue_gpu_ms or None)
+                    spec = bus.spec
+                if claim:
+                    self._enhancer_busy.set()
+                    job = (fid, ready, slot, rgba.copy(), int(meta.mv_encoding), int(meta.history_reset), spec,
+                           address, len(ring), ring, bus.shm_path)
+                    threading.Thread(target=self._enhance_slot, args=(job, active_session, state_lock), daemon=True).start()
+                published = want_e1  # E1 frames are published by the worker; skipped frames are dropped
                 with self._lock:
-                    self._latest_rgb = rgb
-                    self._latest_frame_id = frame_id.value
-                    self._latest_timestamp_ns = ready_ns.value
-                    due = [fn for target, fn in self._scheduled if target <= frame_id.value]
-                    self._scheduled = [(t, fn) for t, fn in self._scheduled if t > frame_id.value]
+                    if not published:
+                        self._latest_rgb = rgba[..., :3].copy()
+                        self._latest_frame_id = fid
+                        self._latest_timestamp_ns = ready
+                    self._latest_engine_frame_id = fid
+                    self._latest_engine_ready_ns = ready
+                    self._latest_applied_seq = max(self._latest_applied_seq, int(meta.applied_command_seq))
+                    if meta.applied_command_seq and int(meta.applied_command_seq) not in self._seq_first_frame:
+                        self._seq_first_frame[int(meta.applied_command_seq)] = fid
+                    due = [fn for target, fn in self._scheduled if target <= fid]
+                    self._scheduled = [(t, fn) for t, fn in self._scheduled if t > fid]
                 for fn in due:
                     threading.Thread(target=self._run_scheduled, args=(fn, active_session, state_lock), daemon=True).start()
+
+    def _enhance_slot(self, job: tuple, active_session: dict[str, Any], state_lock: threading.RLock) -> None:
+        fid, ready, slot, rgba, mv_encoding, reset, spec, address, ring_bytes, ring, ring_path = job
+        bus = active_session["bus"]
+        t0 = time.perf_counter()
+        out_rgb = rgba[..., :3]
+        try:
+            enhanced = None
+            try:
+                if self._v4_sock is None:
+                    self._v4_sock = dlss5_v4_attach(ring_path)
+                gpu_ms, _ = dlss5_v4_enhance(self._v4_sock, slot, passes=spec.passes, intensity=spec.intensity,
+                                             local_tone=spec.local_tone, local_structure=spec.local_structure,
+                                             history_reset=reset, has_depth=True, has_mv=True, mv_encoding=mv_encoding)
+                offset = slot * VF_SLOT_BYTES + 4096 + 3 * VF_PLANE_BYTES
+                enhanced = np.frombuffer(ring, np.uint8, VF_PLANE_BYTES, offset).reshape(1080, 1920, 4)[..., :3].copy()
+                wall_ms = (time.perf_counter() - t0) * 1000.0
+                mode = bus.record_live_enhancement(fid, ok=True, wall_ms=wall_ms, gpu_ms=gpu_ms)
+            except RuntimeError:
+                mode = bus.record_live_enhancement(fid, ok=False, wall_ms=0.0, error="NGX_EVAL_ERROR")
+            except (OSError, ValueError):
+                self._close_v4()
+                with state_lock:
+                    bus.inject_sidecar_crash("SIDECAR_EXITED")
+                mode = "e0"
+            if mode == "e1" and enhanced is not None:
+                if spec.mode == "split":
+                    cut = int(round(max(0.0, min(1.0, spec.split_x)) * 1920))
+                    out_rgb = np.concatenate([rgba[:, :cut, :3], enhanced[:, cut:]], axis=1)
+                else:
+                    out_rgb = enhanced
+            with self._lock:
+                if fid > self._latest_frame_id:
+                    self._latest_rgb = np.ascontiguousarray(out_rgb)
+                    self._latest_frame_id = fid
+                    self._latest_timestamp_ns = ready
+                    self.last_output_mode = mode
+        finally:
+            self._release_slot(address, ring_bytes, slot)
+            self._enhancer_busy.clear()
+
+    def _close_v4(self) -> None:
+        sock, self._v4_sock = self._v4_sock, None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def wait_command_seq(self, seq: int, timeout: float = 1.0) -> int | None:
+        """First engine frame whose header carries ``applied_command_seq >= seq``; None if the
+        exporter does not stamp sequences (older runtime package) within ``timeout``."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._lock:
+                hits = [f for s, f in self._seq_first_frame.items() if s >= seq]
+                if hits:
+                    return min(hits)
+            time.sleep(0.001)
+        return None
 
     def wait_frame_after(self, after_ns: int, timeout: float = 1.0) -> int:
         """Return the id of the first engine frame whose UE GPU-done time is after ``after_ns``."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with self._lock:
-                if self._latest_timestamp_ns > after_ns:
-                    return self._latest_frame_id
+                if self._latest_engine_ready_ns > after_ns:
+                    return self._latest_engine_frame_id
             time.sleep(0.001)
         raise TimeoutError("no engine frame after command")
 

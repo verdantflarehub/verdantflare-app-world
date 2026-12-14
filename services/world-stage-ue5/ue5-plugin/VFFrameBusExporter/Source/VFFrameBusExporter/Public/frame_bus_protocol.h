@@ -79,7 +79,7 @@ typedef struct alignas(64) VFFrameBusSlotHeader {
     uint32_t height;                // 1080
     uint32_t color_format;          // VK_FORMAT_R8G8B8A8_UNORM = 37
     uint32_t depth_format;          // VK_FORMAT_R32_SFLOAT = 100
-    uint32_t mv_format;             // VK_FORMAT_R16G16_SFLOAT = 83
+    uint32_t mv_format;             // VK_FORMAT_R16G16_SFLOAT = 83, or R16G16_UNORM = 77 with mv_encoding = 1
     uint32_t depth_inverted;        // Hard-locked 1 (UE5 Reversed-Z: near=1.0, inf=0.0)
     uint32_t history_reset;         // 1 on camera cut, preset change, or sidecar recovery frame
     uint32_t ngx_eval_status;       // 0 = OK, non-zero = NVSDK_NGX_Result failure
@@ -105,7 +105,9 @@ typedef struct alignas(64) VFFrameBusSlotHeader {
     uint64_t enhancer_done_ns;      // Timestamp when OUTPUT_READY published
     uint64_t encode_done_ns;        // Timestamp when CUDA split_x + NVENC completed
 
-    uint8_t  reserved_pad[48];      // Pad struct to exact 256 Bytes (4 cache lines)
+    float    ue_gpu_ms;             // UE5 GPU frame time (RHIGetGPUFrameCycles) when this frame was captured
+    uint32_t mv_encoding;           // 0 = none, 1 = raw UE GBufferVelocity (R16G16_UNORM, EncodeVelocityToTexture)
+    uint8_t  reserved_pad[40];      // Pad struct to exact 256 Bytes (4 cache lines)
 } VFFrameBusSlotHeader;
 #pragma pack(pop)
 

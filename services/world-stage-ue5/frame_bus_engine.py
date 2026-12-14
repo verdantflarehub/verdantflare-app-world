@@ -180,6 +180,10 @@ class FrameBusCoordinator:
         self._engine_ring = allocate_full_shm
         self._engine_frames = collections.deque(maxlen=TELEMETRY_WINDOW)
         self._bus_wait_ms = collections.deque(maxlen=TELEMETRY_WINDOW)
+        self._enhancer_gpu_ms = collections.deque(maxlen=TELEMETRY_WINDOW)
+        self._ue_gpu_ms = collections.deque(maxlen=TELEMETRY_WINDOW)
+        self._enhancer_wall_ms = collections.deque(maxlen=TELEMETRY_WINDOW)
+        self.live_enhanced_frames = 0
         self.dropped_frames = 0
         self.slots: list[RingSlot] = [RingSlot(slot_index=i) for i in range(VF_FRAME_BUS_RING_SLOTS)]
         self.samples: collections.deque[FrameSample] = collections.deque(maxlen=TELEMETRY_WINDOW)
@@ -499,9 +503,38 @@ class FrameBusCoordinator:
                 and slot.param_revision == param_revision
             )
 
-    def record_engine_frame(self, frame_id: int, ready_ns: int, read_ns: int | None = None) -> None:
-        """Record one engine frame; ``read_ns`` is when the pump copied it off the bus (same clock)."""
+    def record_live_enhancement(self, frame_id: int, *, ok: bool, wall_ms: float, gpu_ms: float = 0.0,
+                                error: str | None = None) -> str:
+        """Apply the E1 fallback rules to one real enhancement attempt on an engine frame.
+
+        Returns the output mode for this frame: ``"e1"`` (use the enhanced image) or ``"e0"``.
+        An NGX error degrades immediately; a frame over the per-frame budget is shown as E0
+        and three consecutive overruns lock ``degraded_bypass`` (``FRAME_TIMEOUT``).
+        """
         with self._lock:
+            if self.degraded_bypass or self.sealing:
+                return "e0"
+            if not ok:
+                self._trigger_degraded_bypass(frame_id, error or "NGX_EVAL_ERROR")
+                return "e0"
+            if wall_ms > ENHANCER_MAX_WAIT_MS:
+                self.consecutive_timeouts += 1
+                if self.consecutive_timeouts >= CONSECUTIVE_TIMEOUT_THRESHOLD:
+                    self._trigger_degraded_bypass(frame_id, "FRAME_TIMEOUT")
+                return "e0"
+            self.consecutive_timeouts = 0
+            self._enhancer_gpu_ms.append(float(gpu_ms))
+            self._enhancer_wall_ms.append(float(wall_ms))
+            self.live_enhanced_frames += 1
+            return "e1"
+
+    def record_engine_frame(self, frame_id: int, ready_ns: int, read_ns: int | None = None,
+                            ue_gpu_ms: float | None = None) -> None:
+        """Record one engine frame; ``read_ns`` is when the pump copied it off the bus (same clock),
+        ``ue_gpu_ms`` the exporter-reported UE GPU frame time when available."""
+        with self._lock:
+            if ue_gpu_ms:
+                self._ue_gpu_ms.append(float(ue_gpu_ms))
             if self._engine_frames:
                 self.dropped_frames += max(0, frame_id - self._engine_frames[-1][0] - 1)
             self._engine_frames.append((frame_id, ready_ns))
@@ -522,8 +555,12 @@ class FrameBusCoordinator:
                     "p99_ms": _percentile(intervals, 99) if intervals else None,
                     # Engine frame interval on the bus (upper bound of UE GPU time; no GPU timer in the
                     # exporter yet), pump read latency, and measured encoder time.
-                    "ue_gpu_ms": _percentile(intervals, 50) if intervals else None,
-                    "enhancer_gpu_ms": 0.0 if self.spec.mode == "off" or self.degraded_bypass else None,
+                    "ue_gpu_ms": (_percentile(sorted(self._ue_gpu_ms), 50) if self._ue_gpu_ms
+                                  else (_percentile(intervals, 50) if intervals else None)),
+                    "ue_gpu_ms_source": "exporter_gpu_timer" if self._ue_gpu_ms else "engine_frame_interval",
+                    "enhancer_gpu_ms": (0.0 if self.spec.mode == "off" or self.degraded_bypass
+                                        else (_percentile(sorted(self._enhancer_gpu_ms), 50) if self._enhancer_gpu_ms else None)),
+                    "live_enhanced_frames": self.live_enhanced_frames,
                     "bus_wait_ms": _percentile(sorted(self._bus_wait_ms), 50) if self._bus_wait_ms else None,
                     "encode_ms": None,
                     "dropped_frames": self.dropped_frames, "active_mode": self.spec.mode,

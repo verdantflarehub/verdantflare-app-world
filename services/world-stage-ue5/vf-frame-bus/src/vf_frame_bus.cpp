@@ -55,6 +55,116 @@ int vf_bus_read_color(void* base, size_t bytes, uint64_t generation, uint64_t af
     return 1;
 }
 
+// Per-frame metadata returned with vf_bus_read_frame (layout mirrored by ctypes in live_gpu_webrtc.py).
+struct VFFrameMeta {
+    uint64_t frame_id;
+    uint64_t ready_ns;
+    uint64_t applied_command_seq;
+    uint32_t depth_format;
+    uint32_t mv_format;
+    uint32_t mv_encoding;
+    uint32_t history_reset;
+    float    ue_gpu_ms;
+    uint32_t reserved;
+};
+
+// Like vf_bus_read_color, but also copies the depth and motion planes when the exporter
+// published them (depth_format / mv_format non-zero); planes are left untouched otherwise.
+int vf_bus_read_frame(void* base, size_t bytes, uint64_t generation, uint64_t after,
+                      uint8_t* rgba, uint8_t* depth, uint8_t* motion, size_t capacity, VFFrameMeta* meta)
+{
+    if (!base || bytes != VF_FRAME_BUS_TOTAL_BYTES || !rgba || !meta ||
+        capacity < VF_FRAME_BUS_PLANE_BYTES || reinterpret_cast<uintptr_t>(base) % VF_FRAME_BUS_PAGE_ALIGN)
+        return -1;
+    VFFrameBusSlotHeader* next = nullptr;
+    for (unsigned i = 0; i < VF_FRAME_BUS_RING_SLOTS; ++i) {
+        auto* header = reinterpret_cast<VFFrameBusSlotHeader*>(
+            static_cast<uint8_t*>(base) + i * VF_FRAME_BUS_SLOT_BYTES);
+        if (__atomic_load_n(&header->slot_state, __ATOMIC_ACQUIRE) != VF_SLOT_RAW_READY)
+            continue;
+        if (header->magic != VF_FRAME_BUS_MAGIC || header->proto_version != VF_FRAME_BUS_PROTO_VERSION ||
+            header->session_generation != generation || header->color_offset != VF_FRAME_BUS_HEADER_STRIDE ||
+            header->width != VF_FRAME_BUS_WIDTH || header->height != VF_FRAME_BUS_HEIGHT ||
+            header->color_stride != VF_FRAME_BUS_WIDTH * 4 || header->color_format != 37)
+            return -1;
+        if (header->frame_id <= after) {
+            __atomic_store_n(&header->slot_state, VF_SLOT_FREE, __ATOMIC_RELEASE);
+            continue;
+        }
+        if (!next || header->frame_id < next->frame_id)
+            next = header;
+    }
+    if (!next)
+        return 0;
+    auto* slot = reinterpret_cast<uint8_t*>(next);
+    std::memcpy(rgba, slot + next->color_offset, VF_FRAME_BUS_PLANE_BYTES);
+    // depth / motion may be null when the caller does not need them (E0): skips 16.6 MB of copies.
+    if (depth && next->depth_format)
+        std::memcpy(depth, slot + next->depth_offset, VF_FRAME_BUS_PLANE_BYTES);
+    if (motion && next->mv_format)
+        std::memcpy(motion, slot + next->mv_offset, VF_FRAME_BUS_PLANE_BYTES);
+    meta->frame_id = next->frame_id;
+    meta->ready_ns = next->ue_gpu_done_ns;
+    meta->applied_command_seq = next->applied_command_seq;
+    meta->depth_format = next->depth_format;
+    meta->mv_format = next->mv_format;
+    meta->mv_encoding = next->mv_encoding;
+    meta->history_reset = next->history_reset;
+    meta->ue_gpu_ms = next->ue_gpu_ms;
+    meta->reserved = 0;
+    __atomic_store_n(&next->slot_state, VF_SLOT_FREE, __ATOMIC_RELEASE);
+    return 1;
+}
+
+// Like vf_bus_read_frame for color/meta, but keeps the slot ENHANCING for the E1 daemon (which reads
+// color/depth/motion and writes the output plane in place). Returns the slot index, -1 on error, -2 if none.
+int vf_bus_claim_frame(void* base, size_t bytes, uint64_t generation, uint64_t after,
+                       uint8_t* rgba, size_t capacity, VFFrameMeta* meta)
+{
+    if (!base || bytes != VF_FRAME_BUS_TOTAL_BYTES || !rgba || !meta || capacity < VF_FRAME_BUS_PLANE_BYTES ||
+        reinterpret_cast<uintptr_t>(base) % VF_FRAME_BUS_PAGE_ALIGN)
+        return -1;
+    int chosen = -2;
+    VFFrameBusSlotHeader* next = nullptr;
+    for (unsigned i = 0; i < VF_FRAME_BUS_RING_SLOTS; ++i) {
+        auto* header = reinterpret_cast<VFFrameBusSlotHeader*>(static_cast<uint8_t*>(base) + i * VF_FRAME_BUS_SLOT_BYTES);
+        if (__atomic_load_n(&header->slot_state, __ATOMIC_ACQUIRE) != VF_SLOT_RAW_READY)
+            continue;
+        if (header->magic != VF_FRAME_BUS_MAGIC || header->session_generation != generation)
+            return -1;
+        if (header->frame_id <= after) {
+            __atomic_store_n(&header->slot_state, VF_SLOT_FREE, __ATOMIC_RELEASE);
+            continue;
+        }
+        if (!next || header->frame_id < next->frame_id) {
+            next = header;
+            chosen = static_cast<int>(i);
+        }
+    }
+    if (!next)
+        return -2;
+    std::memcpy(rgba, reinterpret_cast<uint8_t*>(next) + next->color_offset, VF_FRAME_BUS_PLANE_BYTES);
+    meta->frame_id = next->frame_id;
+    meta->ready_ns = next->ue_gpu_done_ns;
+    meta->applied_command_seq = next->applied_command_seq;
+    meta->depth_format = next->depth_format;
+    meta->mv_format = next->mv_format;
+    meta->mv_encoding = next->mv_encoding;
+    meta->history_reset = next->history_reset;
+    meta->ue_gpu_ms = next->ue_gpu_ms;
+    meta->reserved = 0;
+    __atomic_store_n(&next->slot_state, VF_SLOT_ENHANCING, __ATOMIC_RELEASE);
+    return chosen;
+}
+
+void vf_bus_release_slot(void* base, size_t bytes, int slot)
+{
+    if (!base || bytes != VF_FRAME_BUS_TOTAL_BYTES || slot < 0 || slot >= static_cast<int>(VF_FRAME_BUS_RING_SLOTS))
+        return;
+    auto* header = reinterpret_cast<VFFrameBusSlotHeader*>(static_cast<uint8_t*>(base) + slot * VF_FRAME_BUS_SLOT_BYTES);
+    __atomic_store_n(&header->slot_state, VF_SLOT_FREE, __ATOMIC_RELEASE);
+}
+
 int vf_bus_init_ring(void* shm_base, size_t total_bytes, uint64_t session_generation)
 {
     if (shm_base == nullptr || total_bytes < VF_FRAME_BUS_TOTAL_BYTES)

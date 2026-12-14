@@ -97,11 +97,51 @@ jobs:
           # The runtime drops to the ubuntu user: every directory must be traversable.
           if find "$RUNNER_TEMP/stage-runtime" -type d ! -perm -0055 | grep -q .; then echo "runtime directories not world-traversable"; exit 1; fi
           test -x "$RUNNER_TEMP/stage-runtime/Linux/BistroStagePoC/Binaries/Linux/BistroStagePoC"
+      - name: Fetch the T3.3-r3 game binary from Google Drive
+        shell: bash
+        env:
+          GDRIVE_SA_KEY_B64: ${{ secrets.GDRIVE_SA_KEY_B64 }}
+          # BistroStagePoC (UE 5.5.4 Development) rebuilt with the depth/velocity exporter, overlaid on the
+          # frozen package; stored as .gdrive/managed/ci-inputs/world-stage-ue5/world-stage-ue5-game-b799dad8.gz.
+          BINARY_FILE_ID: 1MF7fsqNthF4pZGitxAQ7NGyzZhLmjjy1
+          BINARY_GZ_SHA256: 63332fef74901005335e95d689d03c8888aeb9ee21bbe8857d0019b2b5b2707d
+          BINARY_SHA256: b799dad87399e3908bca0a97ea8e8ce2e1e8bfa6e2c2329c41f0771c7acb9649
+        run: |
+          set -euo pipefail
+          [[ "$BINARY_FILE_ID" =~ ^[A-Za-z0-9_-]{20,}$ ]] || exit 1
+          b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+          key="$RUNNER_TEMP/gdrive-sa-bin.pem"
+          ( umask 077; printf '%s' "$GDRIVE_SA_KEY_B64" | base64 -d | jq -r .private_key > "$key" )
+          email="$(printf '%s' "$GDRIVE_SA_KEY_B64" | base64 -d | jq -r .client_email)"
+          now="$(date +%s)"
+          header="$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)"
+          claims="$(jq -nc --arg iss "$email" --argjson iat "$now" \
+            '{iss:$iss,scope:"https://www.googleapis.com/auth/drive.readonly",aud:"https://oauth2.googleapis.com/token",iat:$iat,exp:($iat+3600)}' | b64url)"
+          signature="$(printf '%s.%s' "$header" "$claims" | openssl dgst -sha256 -sign "$key" | b64url)"
+          rm -f "$key"
+          token="$(curl --fail --silent --show-error \
+            --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer' \
+            --data-urlencode "assertion=$header.$claims.$signature" \
+            https://oauth2.googleapis.com/token | jq -r .access_token)"
+          echo "::add-mask::$token"
+          archive="$RUNNER_TEMP/stage-binary.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            --header "Authorization: Bearer $token" \
+            --output "$archive" \
+            "https://www.googleapis.com/drive/v3/files/$BINARY_FILE_ID?alt=media"
+          echo "$BINARY_GZ_SHA256  $archive" | sha256sum --check
+          mkdir "$RUNNER_TEMP/stage-binary"
+          gzip -dc "$archive" > "$RUNNER_TEMP/stage-binary/BistroStagePoC"
+          echo "$BINARY_SHA256  $RUNNER_TEMP/stage-binary/BistroStagePoC" | sha256sum --check
+          chmod 0755 "$RUNNER_TEMP/stage-binary/BistroStagePoC"
+          rm -f "$archive"
       - name: Build and publish versioned image
         uses: docker/build-push-action@v6
         with:
           context: services/world-stage-ue5
-          build-contexts: stage-runtime=${{ runner.temp }}/stage-runtime
+          build-contexts: |
+            stage-runtime=${{ runner.temp }}/stage-runtime
+            stage-binary=${{ runner.temp }}/stage-binary
           push: true
           platforms: linux/amd64
           tags: ${{ steps.image.outputs.tag }}

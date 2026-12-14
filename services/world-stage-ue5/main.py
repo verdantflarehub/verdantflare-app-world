@@ -684,9 +684,17 @@ def create_stage_runtime_app(
         # state_lock: the frame pump needs the lock to record engine frames.
         try:
             calls = rc.build(cmd, now_lights)
+            if cmd.get("bHistoryReset"):
+                cut_generation = active_session.get("cut_generation", 0) + 1
+                active_session["cut_generation"] = cut_generation
+                calls.append(rc.console_call(f"vf.Stage.HistoryReset {cut_generation}"))
+            # Stamp last: the exporter copies this into every frame rendered after the command.
+            calls.append(rc.console_call(f"vf.Stage.AppliedCommandSeq {cmd_seq}"))
             rc.run(calls)
             applied_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW) if hasattr(time, "CLOCK_MONOTONIC_RAW") else time.monotonic_ns()
-            applied_frame = live_hw.wait_frame_after(applied_ns, timeout=1.0) + RC_APPLY_LATENCY_FRAMES
+            stamped = live_hw.wait_command_seq(cmd_seq, timeout=0.5)
+            applied_frame = (stamped if stamped is not None
+                             else live_hw.wait_frame_after(applied_ns, timeout=1.0) + RC_APPLY_LATENCY_FRAMES)
             for light in later_lights:
                 live_hw.schedule_at_frame(applied_frame + int(light["StartFrameOffset"]) - RC_APPLY_LATENCY_FRAMES,
                                           lambda l=light: rc.run(rc.build({}, [l])))

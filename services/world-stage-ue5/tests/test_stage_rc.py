@@ -135,10 +135,13 @@ def test_wait_frame_after_and_frame_scheduling(tmp_path):
         import time as _t
         for fid in range(1, 6):
             with hw._lock:
-                hw._latest_frame_id, hw._latest_timestamp_ns = fid, fid * 100
+                hw._latest_engine_frame_id, hw._latest_engine_ready_ns = fid, fid * 100
+                hw._seq_first_frame.setdefault(fid // 2, fid)
             _t.sleep(0.01)
     threading.Thread(target=publish).start()
     assert hw.wait_frame_after(250, timeout=1.0) == 3
+    assert hw.wait_command_seq(2, timeout=1.0) == 4
+    assert hw.wait_command_seq(99, timeout=0.05) is None
     ran = []
     hw.schedule_at_frame(7, lambda: ran.append(7))
     assert hw._scheduled and hw._scheduled[0][0] == 7
@@ -161,3 +164,71 @@ def test_images_copy_every_local_module_main_imports():
         copied = " ".join(l for l in (root / dockerfile).read_text(encoding="utf-8").splitlines() if l.startswith("COPY"))
         missing = sorted(m for m in imported if f"{m}.py" not in copied)
         assert not missing, f"{dockerfile} does not copy {missing}"
+
+
+def test_live_enhancement_fallback_rules(tmp_path):
+    bus = FrameBusCoordinator(session_id="s", session_generation=1, enhancer_available=True, shm_dir=tmp_path,
+                              allocate_full_shm=True)
+    from frame_bus_engine import EnhancerSpec
+    bus.update_enhancer(EnhancerSpec(mode="on", passes=1, intensity=0.85, local_tone=0.0, local_structure=0.5,
+                                     split_x=0.5, transport="e1"))
+    assert bus.record_live_enhancement(1, ok=True, wall_ms=8.0, gpu_ms=3.1) == "e1"
+    # two overruns are shown as E0 but do not lock bypass; the third does
+    assert bus.record_live_enhancement(2, ok=True, wall_ms=40.0) == "e0"
+    assert bus.record_live_enhancement(3, ok=True, wall_ms=40.0) == "e0"
+    assert not bus.degraded_bypass
+    assert bus.record_live_enhancement(4, ok=True, wall_ms=40.0) == "e0"
+    assert bus.degraded_bypass and bus.fallback_reason == "FRAME_TIMEOUT"
+    assert bus.record_live_enhancement(5, ok=True, wall_ms=5.0) == "e0", "locked bypass stays E0"
+    bus2 = FrameBusCoordinator(session_id="t", session_generation=1, enhancer_available=True, shm_dir=tmp_path,
+                               allocate_full_shm=True)
+    bus2.update_enhancer(EnhancerSpec(mode="split", passes=2, intensity=0.85, local_tone=0.0, local_structure=0.5,
+                                      split_x=0.5, transport="e1"))
+    assert bus2.record_live_enhancement(1, ok=False, wall_ms=0.0, error="NGX_EVAL_ERROR") == "e0"
+    assert bus2.degraded_bypass and bus2.fallback_reason == "NGX_EVAL_ERROR"
+
+
+def test_console_stamps_are_restricted():
+    rc = StageRemoteControl(MAP, opener=FakeRC({}))
+    call = rc.console_call("vf.Stage.AppliedCommandSeq 12")
+    assert call["functionName"] == "ExecuteConsoleCommand" and call["parameters"]["WorldContextObject"] == LEVEL
+    for bad in ("quit", "vf.Stage.AppliedCommandSeq 1; quit", "r.ScreenPercentage 50"):
+        with pytest.raises(StageRCError):
+            rc.console_call(bad)
+
+
+def test_dlss5_v4_client_protocol():
+    import socket
+    import struct
+    import threading
+    import live_gpu_webrtc as lgw
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    seen = {}
+
+    def daemon():
+        conn, _ = srv.accept()
+        magic, kind, n = struct.unpack("<III", lgw._recv_exact(conn, 12))
+        seen["attach"] = (magic, kind, lgw._recv_exact(conn, n).decode())
+        conn.sendall(struct.pack("<I", 1))
+        for status in (0, 0xBAD00005):
+            magic, kind = struct.unpack("<II", lgw._recv_exact(conn, 8))
+            body = struct.unpack("<IIIIIfffIIIII", lgw._recv_exact(conn, 52))
+            seen.setdefault("frames", []).append((magic, kind, body))
+            conn.sendall(struct.pack("<fIfffff", 3.5, status, 9.0, 1, 2, 3, 4))
+        conn.close()
+    threading.Thread(target=daemon, daemon=True).start()
+    sock = lgw.dlss5_v4_attach(Path("/dev/shm/vf_frame_bus_s1"), port=port)
+    assert seen["attach"] == (0x34444656, 1, "Z:\\dev\\shm\\vf_frame_bus_s1")
+    assert lgw.dlss5_v4_enhance(sock, 2, passes=2, intensity=0.85, local_tone=0.0, local_structure=0.5,
+                                history_reset=1, has_depth=True, has_mv=True, mv_encoding=1) == (3.5, 9.0)
+    magic, kind, body = seen["frames"][0]
+    assert (magic, kind) == (0x34444656, 2)
+    assert body[0] == 2 and body[1:5] == (1920, 1080, 2, 1) and body[8:] == (1, 1, 1, 1, 1)
+    with pytest.raises(RuntimeError, match="NGX_EVAL_ERROR"):
+        lgw.dlss5_v4_enhance(sock, 0, passes=1, intensity=0.85, local_tone=0.0, local_structure=0.5,
+                             history_reset=0, has_depth=True, has_mv=True, mv_encoding=1)
+    sock.close()
+    srv.close()

@@ -3,6 +3,15 @@
 # Hard redline (CL05 / Section 7.2): ZERO proprietary nvngx_dlssnr.dll weights or Epic credentials
 # are ever baked into this image; NGX DLLs are mounted read-only from controlled 5090 host volumes.
 
+# Our own NGX daemon (no NVIDIA binaries) cross-compiled for Wine; the NGX DLLs stay on the host volume.
+FROM ubuntu:24.04 AS dlss5-daemon
+RUN apt-get update && apt-get install -y --no-install-recommends g++-mingw-w64-x86-64 libvulkan-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY dlss5-daemon/dlss5_stream_daemon.cpp /src/
+RUN mkdir -p /opt/vkinc && cp -r /usr/include/vulkan /usr/include/vk_video /opt/vkinc/ \
+    && x86_64-w64-mingw32-g++ -std=c++17 -O2 -static -I/opt/vkinc /src/dlss5_stream_daemon.cpp -lws2_32 \
+       -o /src/dlss5_stream_daemon.exe
+
 FROM registry.cn-qingdao.aliyuncs.com/wod/verdantflare-app:dlss5-nr-0.1.2
 
 ARG APP_VERSION=0.1.2
@@ -57,6 +66,9 @@ RUN mkdir -p /app/build && \
         "uvicorn>=0.30.0"
 
 COPY --from=stage-runtime /Linux/ /opt/vf-stage-base/Linux/
+# T3.3-r3 game binary (exporter with depth, velocity, GPU timestamps and command stamps) over the frozen package.
+COPY --from=stage-binary /BistroStagePoC /opt/vf-stage-base/Linux/BistroStagePoC/Binaries/Linux/BistroStagePoC
+COPY --from=dlss5-daemon /src/dlss5_stream_daemon.exe /app/dlss5-daemon/dlss5_stream_daemon.exe
 ENV PATH="/opt/venv/bin:${PATH}" \
     VF_STAGE_RUNTIME_ROOT=/opt/vf-stage-base/Linux
 EXPOSE 8000

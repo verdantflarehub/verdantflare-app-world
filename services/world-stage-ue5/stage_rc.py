@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import threading
 import urllib.error
 import urllib.request
 from typing import Any, Callable
 
 GAMEPLAY_STATICS = "/Script/Engine.Default__GameplayStatics"
+KISMET_SYSTEM = "/Script/Engine.Default__KismetSystemLibrary"
 LIGHT_COMPONENT = "LightComponent0"
 CAMERA_COMPONENT = "CameraComponent"
 # ueIntensityUnit (world-mcp) -> ELightUnits enum names accepted by Remote Control.
@@ -148,6 +150,12 @@ class StageRemoteControl:
                 raise StageRCError("no player controller in stage map")
             self._pc = out["ReturnValue"]
         return self._pc
+
+    def console_call(self, command: str) -> dict[str, Any]:
+        """Console command in the stage world, e.g. the exporter's ``vf.Stage.*`` stamps."""
+        if not re.fullmatch(r"vf\.Stage\.[A-Za-z]+ -?\d+", command):
+            raise StageRCError("only vf.Stage.* integer stamps are sent as console commands")
+        return _call(KISMET_SYSTEM, "ExecuteConsoleCommand", {"WorldContextObject": self.level, "Command": command})
 
     def build(self, cmd: dict[str, Any], lights: list[dict[str, Any]]) -> list[dict[str, Any]]:
         calls: list[dict[str, Any]] = []

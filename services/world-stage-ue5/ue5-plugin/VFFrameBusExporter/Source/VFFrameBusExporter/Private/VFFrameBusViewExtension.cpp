@@ -9,6 +9,8 @@
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "ShaderCodeLibrary.h"
+#include "SceneRenderTargetParameters.h"
+#include "RHIGPUReadback.h"
 
 #if PLATFORM_LINUX
 #include <fcntl.h>
@@ -21,6 +23,17 @@
 #include "frame_bus_protocol.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogVFFrameBus, Log, All);
+
+// Set by the stage runtime over Remote Control after it applies a command, so the
+// first frame rendered after the command carries its sequence in the slot header.
+static TAutoConsoleVariable<int32> CVarVFStageAppliedCommandSeq(
+    TEXT("vf.Stage.AppliedCommandSeq"), 0,
+    TEXT("Latest stage command_seq applied by the VerdantFlare stage runtime."), ECVF_Default);
+// Camera-cut counter bumped by the runtime; each new value marks the next exported frame
+// with history_reset (the render thread never writes console variables).
+static TAutoConsoleVariable<int32> CVarVFStageHistoryReset(
+    TEXT("vf.Stage.HistoryReset"), 0,
+    TEXT("Camera-cut generation; a changed value sets history_reset on the next exported frame."), ECVF_Default);
 
 namespace
 {
@@ -145,6 +158,25 @@ void FVFFrameBusViewExtension::BeginRenderViewFamily(FSceneViewFamily& InViewFam
     }
 }
 
+// GPU timestamp at the start of the view family (before the scene renders); paired with one after
+// tonemap. -RenderOffscreen never presents, so the engine's own GPU frame timer stays at 0.
+void FVFFrameBusViewExtension::PreRenderViewFamily_RenderThread(FRDGBuilder& GraphBuilder, FSceneViewFamily& InViewFamily)
+{
+    if (!GSupportsTimestampRenderQueries)
+    {
+        return;
+    }
+    FColorCapture& Next = Captures[(FrameCounter.Load() + 1) % UE_ARRAY_COUNT(Captures)];
+    if (!Next.GpuStart)
+    {
+        Next.GpuStart = RHICreateRenderQuery(RQT_AbsoluteTime);
+        Next.GpuEnd = RHICreateRenderQuery(RQT_AbsoluteTime);
+    }
+    FRHIRenderQuery* Query = Next.GpuStart.GetReference();
+    GraphBuilder.AddPass(RDG_EVENT_NAME("VFStageGpuStart"), ERDGPassFlags::NeverCull,
+        [Query](FRHICommandListImmediate& RHICmdList) { RHICmdList.EndRenderQuery(Query); });
+}
+
 void FVFFrameBusViewExtension::TriggerHistoryReset()
 {
     PendingHistoryReset.Store(1u);
@@ -196,11 +228,28 @@ FScreenPassTexture FVFFrameBusViewExtension::PostTonemapExport_RenderThread(
     {
         Capture.Readback = MakeUnique<FRHIGPUTextureReadback>(TEXT("VFStageColor"));
     }
+    if (!Capture.DepthReadback)
+    {
+        Capture.DepthReadback = MakeUnique<FRHIGPUTextureReadback>(TEXT("VFStageDepth"));
+        Capture.VelocityReadback = MakeUnique<FRHIGPUTextureReadback>(TEXT("VFStageVelocity"));
+    }
     if (Capture.FrameId)
     {
-        if (!Capture.Readback->IsReady())
+        if (!Capture.Readback->IsReady()
+            || (Capture.bHasDepth && !Capture.DepthReadback->IsReady())
+            || (Capture.bHasVelocity && !Capture.VelocityReadback->IsReady()))
         {
             return Inputs.ReturnUntouchedSceneColorForPostProcessing(GraphBuilder);
+        }
+
+        if (Capture.bGpuTimed)
+        {
+            uint64 StartUs = 0, EndUs = 0;
+            if (RHIGetRenderQueryResult(Capture.GpuStart.GetReference(), StartUs, false)
+                && RHIGetRenderQueryResult(Capture.GpuEnd.GetReference(), EndUs, false) && EndUs > StartUs)
+            {
+                Capture.UeGpuMs = static_cast<float>(EndUs - StartUs) / 1000.0f;
+            }
         }
 
         uint8* BaseBytes = static_cast<uint8*>(ShmBasePtr);
@@ -208,15 +257,44 @@ FScreenPassTexture FVFFrameBusViewExtension::PostTonemapExport_RenderThread(
             BaseBytes + (Capture.FrameId % VF_FRAME_BUS_RING_SLOTS) * VF_FRAME_BUS_SLOT_BYTES);
         if (__atomic_load_n(&ChosenHdr->slot_state, __ATOMIC_ACQUIRE) == VF_SLOT_FREE)
         {
-            int32 Pitch = 0;
-            const uint8* Pixels = static_cast<const uint8*>(Capture.Readback->Lock(Pitch));
-            if (Pixels && Pitch >= Extent.X)
+            uint8* SlotBytes = reinterpret_cast<uint8*>(ChosenHdr);
+            const SIZE_T RowBytes = static_cast<SIZE_T>(Extent.X) * 4u;
+            // Copies Extent rows from a locked readback into a tightly packed 4-byte plane. For
+            // 8-byte source texels (A16B16G16R16 velocity) only the first 4 bytes (R16,G16) are kept.
+            auto CopyPlane = [&](FRHIGPUTextureReadback* Readback, uint32 Offset, uint32 SrcTexelBytes) -> bool
             {
-                uint8* Color = reinterpret_cast<uint8*>(ChosenHdr) + VF_FRAME_BUS_HEADER_STRIDE;
-                for (int32 Row = 0; Row < Extent.Y; ++Row)
+                int32 Pitch = 0;  // in texels
+                const uint8* Pixels = static_cast<const uint8*>(Readback->Lock(Pitch));
+                const bool bOk = Pixels && Pitch >= Extent.X;
+                if (bOk)
                 {
-                    FMemory::Memcpy(Color + Row * Extent.X * 4, Pixels + Row * Pitch * 4, Extent.X * 4);
+                    for (int32 Row = 0; Row < Extent.Y; ++Row)
+                    {
+                        const uint8* Src = Pixels + static_cast<SIZE_T>(Row) * Pitch * SrcTexelBytes;
+                        uint8* Dst = SlotBytes + Offset + Row * RowBytes;
+                        if (SrcTexelBytes == 4u)
+                        {
+                            FMemory::Memcpy(Dst, Src, RowBytes);
+                        }
+                        else
+                        {
+                            for (int32 X = 0; X < Extent.X; ++X)
+                            {
+                                FMemory::Memcpy(Dst + X * 4, Src + static_cast<SIZE_T>(X) * SrcTexelBytes, 4);
+                            }
+                        }
+                    }
                 }
+                Readback->Unlock();
+                return bOk;
+            };
+            const uint32 DepthOffset = VF_FRAME_BUS_HEADER_STRIDE + VF_FRAME_BUS_PLANE_BYTES;
+            const uint32 MotionOffset = VF_FRAME_BUS_HEADER_STRIDE + 2u * VF_FRAME_BUS_PLANE_BYTES;
+            if (CopyPlane(Capture.Readback.Get(), VF_FRAME_BUS_HEADER_STRIDE, 4u))
+            {
+                const bool bDepth = Capture.bHasDepth && CopyPlane(Capture.DepthReadback.Get(), DepthOffset, 4u);
+                const bool bVelocity = Capture.bHasVelocity
+                    && CopyPlane(Capture.VelocityReadback.Get(), MotionOffset, Capture.VelocityTexelBytes);
                 ChosenHdr->magic = VF_FRAME_BUS_MAGIC;
                 ChosenHdr->proto_version = VF_FRAME_BUS_PROTO_VERSION;
                 ChosenHdr->session_generation = SessionGeneration;
@@ -226,25 +304,23 @@ FScreenPassTexture FVFFrameBusViewExtension::PostTonemapExport_RenderThread(
                 ChosenHdr->width = VF_FRAME_BUS_WIDTH;
                 ChosenHdr->height = VF_FRAME_BUS_HEIGHT;
                 ChosenHdr->color_format = 37u;
-                ChosenHdr->depth_format = 0u;
-                ChosenHdr->mv_format = 0u;
+                ChosenHdr->depth_format = bDepth ? 100u : 0u;      // VK_FORMAT_R32_SFLOAT, device Z
+                ChosenHdr->mv_format = bVelocity ? 77u : 0u;       // VK_FORMAT_R16G16_UNORM, raw UE velocity
+                ChosenHdr->mv_encoding = bVelocity ? 1u : 0u;
                 ChosenHdr->depth_inverted = 1u;
                 ChosenHdr->history_reset = Capture.HistoryReset;
                 ChosenHdr->color_offset = VF_FRAME_BUS_HEADER_STRIDE;
                 ChosenHdr->color_stride = VF_FRAME_BUS_WIDTH * 4u;
-                ChosenHdr->depth_offset = VF_FRAME_BUS_HEADER_STRIDE + VF_FRAME_BUS_PLANE_BYTES;
+                ChosenHdr->depth_offset = DepthOffset;
                 ChosenHdr->depth_stride = VF_FRAME_BUS_WIDTH * 4u;
-                ChosenHdr->mv_offset = VF_FRAME_BUS_HEADER_STRIDE + 2u * VF_FRAME_BUS_PLANE_BYTES;
+                ChosenHdr->mv_offset = MotionOffset;
                 ChosenHdr->mv_stride = VF_FRAME_BUS_WIDTH * 4u;
                 ChosenHdr->out_offset = VF_FRAME_BUS_HEADER_STRIDE + 3u * VF_FRAME_BUS_PLANE_BYTES;
                 ChosenHdr->out_stride = VF_FRAME_BUS_WIDTH * 4u;
+                ChosenHdr->ue_gpu_ms = Capture.UeGpuMs;
                 ChosenHdr->ue_gpu_done_ns = MonotonicRawNs();
 
                 __atomic_store_n(&ChosenHdr->slot_state, VF_SLOT_RAW_READY, __ATOMIC_RELEASE);
-            }
-            if (Pixels)
-            {
-                Capture.Readback->Unlock();
             }
         }
     }
@@ -254,9 +330,51 @@ FScreenPassTexture FVFFrameBusViewExtension::PostTonemapExport_RenderThread(
     FRDGTextureRef ExportColor = GraphBuilder.CreateTexture(Desc, TEXT("VFStageRGBA8"));
     AddDrawTexturePass(GraphBuilder, View, SceneColor, FScreenPassTexture(ExportColor));
     AddEnqueueCopyPass(GraphBuilder, Capture.Readback.Get(), ExportColor);
+
+    Capture.bHasDepth = false;
+    Capture.bHasVelocity = false;
+    if (Inputs.SceneTextures.SceneTextures)
+    {
+        const FSceneTextureUniformParameters* Scene = Inputs.SceneTextures.SceneTextures->GetParameters().GetContents();
+        if (Scene && Scene->SceneDepthTexture)
+        {
+            FRDGTextureDesc DepthDesc = FRDGTextureDesc::Create2D(Extent, PF_R32_FLOAT, FClearValueBinding::None,
+                TexCreate_ShaderResource | TexCreate_RenderTargetable);
+            FRDGTextureRef ExportDepth = GraphBuilder.CreateTexture(DepthDesc, TEXT("VFStageDepthR32F"));
+            AddDrawTexturePass(GraphBuilder, View, FScreenPassTexture(Scene->SceneDepthTexture, SceneColor.ViewRect),
+                FScreenPassTexture(ExportDepth));
+            AddEnqueueCopyPass(GraphBuilder, Capture.DepthReadback.Get(), ExportDepth);
+            Capture.bHasDepth = true;
+        }
+        const FRDGTextureRef Velocity = Scene ? Scene->GBufferVelocityTexture : nullptr;
+        const EPixelFormat VelocityFormat = Velocity ? Velocity->Desc.Format : PF_Unknown;
+        if (Velocity && (VelocityFormat == PF_G16R16 || VelocityFormat == PF_A16B16G16R16)
+            && Velocity->Desc.Extent.X >= Extent.X && Velocity->Desc.Extent.Y >= Extent.Y)
+        {
+            AddEnqueueCopyPass(GraphBuilder, Capture.VelocityReadback.Get(), Velocity);
+            Capture.VelocityTexelBytes = VelocityFormat == PF_G16R16 ? 4u : 8u;
+            Capture.bHasVelocity = true;
+        }
+    }
     Capture.FrameId = CurFrameId;
     Capture.HistoryReset = PendingHistoryReset.Exchange(0u);
-    Capture.AppliedSeq = LatestAppliedCommandSeq.Load();
+    const int32 CutGeneration = CVarVFStageHistoryReset.GetValueOnRenderThread();
+    if (CutGeneration != LastCutGeneration)
+    {
+        LastCutGeneration = CutGeneration;
+        Capture.HistoryReset = 1u;
+    }
+    const uint64 CVarSeq = static_cast<uint64>(FMath::Max(0, CVarVFStageAppliedCommandSeq.GetValueOnRenderThread()));
+    Capture.AppliedSeq = FMath::Max(LatestAppliedCommandSeq.Load(), CVarSeq);
+    Capture.UeGpuMs = 0.0f;
+    Capture.bGpuTimed = false;
+    if (GSupportsTimestampRenderQueries && Capture.GpuEnd)
+    {
+        FRHIRenderQuery* Query = Capture.GpuEnd.GetReference();
+        GraphBuilder.AddPass(RDG_EVENT_NAME("VFStageGpuEnd"), ERDGPassFlags::NeverCull,
+            [Query](FRHICommandListImmediate& RHICmdList) { RHICmdList.EndRenderQuery(Query); });
+        Capture.bGpuTimed = true;
+    }
 
     return Inputs.ReturnUntouchedSceneColorForPostProcessing(GraphBuilder);
 }

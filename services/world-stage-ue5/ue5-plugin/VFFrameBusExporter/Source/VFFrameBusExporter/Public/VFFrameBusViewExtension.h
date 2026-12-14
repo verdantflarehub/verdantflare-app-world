@@ -14,6 +14,7 @@ public:
     virtual void SetupViewFamily(FSceneViewFamily& InViewFamily) override {}
     virtual void SetupView(FSceneViewFamily& InViewFamily, FSceneView& InView) override {}
     virtual void BeginRenderViewFamily(FSceneViewFamily& InViewFamily) override;
+    virtual void PreRenderViewFamily_RenderThread(FRDGBuilder& GraphBuilder, FSceneViewFamily& InViewFamily) override;
     virtual void SubscribeToPostProcessingPass(
         EPostProcessingPass PassId,
         const FSceneView& View,
@@ -43,13 +44,23 @@ private:
     TAtomic<uint64> SlotGenerationCounter{0};
     TAtomic<uint64> LatestAppliedCommandSeq{0};
     TAtomic<uint32> PendingHistoryReset{1};
+    int32   LastCutGeneration = 0;
     mutable bool bHardwareValidated = false;
     struct FColorCapture
     {
         TUniquePtr<FRHIGPUTextureReadback> Readback;
+        TUniquePtr<FRHIGPUTextureReadback> DepthReadback;
+        TUniquePtr<FRHIGPUTextureReadback> VelocityReadback;
+        bool bHasDepth = false;
+        bool bHasVelocity = false;
         uint64 FrameId = 0;
         uint64 AppliedSeq = 0;
         uint32 HistoryReset = 0;
+        float UeGpuMs = 0.0f;
+        FRenderQueryRHIRef GpuStart;
+        FRenderQueryRHIRef GpuEnd;
+        bool bGpuTimed = false;
+        uint32 VelocityTexelBytes = 4u;
     };
     FColorCapture Captures[3];
 };
