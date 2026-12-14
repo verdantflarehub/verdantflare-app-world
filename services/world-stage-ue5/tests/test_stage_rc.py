@@ -232,3 +232,14 @@ def test_dlss5_v4_client_protocol():
                              history_reset=0, has_depth=True, has_mv=True, mv_encoding=1)
     sock.close()
     srv.close()
+
+
+def test_bus_frame_codes_treat_slot_zero_as_a_claim():
+    from live_gpu_webrtc import bus_frame_code
+    assert bus_frame_code(True, 0) == (True, False, 0), "slot 0 is a claimed frame, not 'no frame'"
+    assert bus_frame_code(True, 2) == (True, False, 2)
+    assert bus_frame_code(True, -2) == (False, False, -1)
+    assert bus_frame_code(True, -1) == (False, True, -1)
+    assert bus_frame_code(False, 1) == (True, False, -1)
+    assert bus_frame_code(False, 0) == (False, False, -1)
+    assert bus_frame_code(False, -1) == (False, True, -1)

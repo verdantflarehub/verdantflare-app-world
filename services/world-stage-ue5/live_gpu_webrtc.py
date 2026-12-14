@@ -127,6 +127,17 @@ def dlss5_v4_enhance(sock: socket.socket, slot: int, *, passes: int, intensity: 
     return float(gpu_ms), float(total_ms)
 
 
+def bus_frame_code(claimed: bool, code: int) -> tuple[bool, bool, int]:
+    """Interpret Frame Bus bridge return codes -> (got_frame, bad_header, claimed_slot).
+
+    vf_bus_claim_frame returns the slot index 0..2 (0 is a valid slot), -2 for no frame, -1 for a bad
+    header; vf_bus_read_frame returns 1 for a copied frame, 0 for none, -1 for a bad header.
+    """
+    if claimed:
+        return code >= 0, code == -1, (int(code) if code >= 0 else -1)
+    return code == 1, code == -1, -1
+
+
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
     buf = bytearray(n)
     view = memoryview(buf)
@@ -707,22 +718,24 @@ class LiveHardwareController:
                     want_e1 = (bus.spec.mode in {"on", "split"} and not bus.degraded_bypass and bus.enhancer_available)
                 claim = want_e1 and not self._enhancer_busy.is_set()
                 if claim:
-                    result = self._claim_frame(address, len(ring), generation, meta.frame_id, rgba.ctypes.data,
-                                               rgba.nbytes, ctypes.byref(meta))
-                    result = -3 if result == -2 else result
+                    # vf_bus_claim_frame: slot index (0..2) on success, -2 = no frame, -1 = bad header.
+                    code = self._claim_frame(address, len(ring), generation, meta.frame_id, rgba.ctypes.data,
+                                             rgba.nbytes, ctypes.byref(meta))
+                    got_frame, bad_header, slot = bus_frame_code(True, code)
                 else:
-                    result = self._read_frame(address, len(ring), generation, meta.frame_id, rgba.ctypes.data,
-                                              None, None, rgba.nbytes, ctypes.byref(meta))
-                if result == -1 or result < -3:
+                    # vf_bus_read_frame: 1 = frame copied and slot freed, 0 = no frame, -1 = bad header.
+                    code = self._read_frame(address, len(ring), generation, meta.frame_id, rgba.ctypes.data,
+                                            None, None, rgba.nbytes, ctypes.byref(meta))
+                    got_frame, bad_header, slot = bus_frame_code(False, code)
+                if bad_header:
                     with state_lock:
                         active_session["runtime_events"].append({
                             "type": "process.exited", "exit_code": -1, "reason": "INVALID_FRAME_BUS_HEADER",
                         })
                     return
-                if result in (0, -3):
+                if not got_frame:
                     self._stop_pump.wait(0.001)
                     continue
-                slot = int(result) if claim else -1
                 fid, ready = meta.frame_id, meta.ready_ns
                 with state_lock:
                     if bus.sealing:
