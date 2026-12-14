@@ -174,6 +174,20 @@ def _pct(values: list[float], p: float) -> float | None:
     return round(v[min(len(v) - 1, max(0, math.ceil(p / 100.0 * len(v)) - 1))], 3)
 
 
+def next_output_frame(frames: Any, last_id: int, now_ns: int, pace_ms: float) -> tuple[int, Any, int] | None:
+    """Pick the next published frame after ``last_id`` in order. Skip ahead only when the frame after
+    the candidate is itself already due (the sender is more than a frame behind)."""
+    newer = [f for f in frames if f[0] > last_id]
+    if not newer:
+        return None
+    if pace_ms <= 0:
+        return newer[-1]
+    i = 0
+    while i + 1 < len(newer) and newer[i + 1][2] + pace_ms * 1e6 <= now_ns:
+        i += 1
+    return newer[i]
+
+
 def stream_stats() -> dict[str, Any]:
     """Send-side stream telemetry over the last window: what the encoder actually got and emitted."""
     frames = list(STREAM_FRAMES or [])
@@ -383,6 +397,10 @@ class LiveHardwareController:
         self._pump_thread: threading.Thread | None = None
         self._base_frames_rgba: list[np.ndarray] = []
         self._latest_rgb: np.ndarray = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        # Published output frames in order (frame_id, rgb, engine_ready_ns); the paced sender takes
+        # them one by one instead of jumping to the newest, so pacing never skips a frame.
+        from collections import deque as _deque
+        self._out_frames: "_deque[tuple[int, np.ndarray, int]]" = _deque(maxlen=4)
         self._latest_frame_id: int = 0
         self._latest_timestamp_ns: int = 0
         self._latest_engine_frame_id: int = 0
@@ -605,6 +623,7 @@ class LiveHardwareController:
             return []
         with self._lock:
             self._latest_frame_id = 0
+            self._out_frames.clear()
             self._latest_timestamp_ns = 0
             self._latest_engine_frame_id = 0
             self._latest_engine_ready_ns = 0
@@ -865,6 +884,7 @@ class LiveHardwareController:
                     self._latest_rgb = rgba[..., :3].copy()
                     self._latest_frame_id = fid
                     self._latest_timestamp_ns = ready
+                    self._out_frames.append((fid, self._latest_rgb, ready))
                 self._latest_engine_frame_id = fid
                 self._latest_engine_ready_ns = ready
                 self._latest_applied_seq = max(self._latest_applied_seq, int(meta.applied_command_seq))
@@ -938,6 +958,7 @@ class LiveHardwareController:
                         self._latest_frame_id = fid
                         self._latest_timestamp_ns = ready
                         self.last_output_mode = mode
+                        self._out_frames.append((fid, out_rgb, ready))
             except (ValueError, BufferError):
                 pass  # ring already unmapped at session end
             finally:
@@ -1066,10 +1087,10 @@ class LiveWebRTCManager:
                         from aiortc.mediastreams import MediaStreamError
                         raise MediaStreamError
                     with hw._lock:
-                        if hw._latest_frame_id > self._last_id:
-                            self._last_id = hw._latest_frame_id
-                            rgb = hw._latest_rgb
-                            captured_ns = hw._latest_timestamp_ns
+                        picked = next_output_frame(hw._out_frames, self._last_id, monotonic_raw_ns(),
+                                                   STREAM_PACE_MS)
+                        if picked is not None:
+                            self._last_id, rgb, captured_ns = picked
                             break
                     await asyncio.sleep(0.002)
                 if STREAM_PACE_MS > 0:
