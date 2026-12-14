@@ -1,11 +1,11 @@
 # World Stage replay coordinator with the UE 5.5.4 editor toolchain for real
 # incremental -DLCName Cook. Built FROM Epic's editor image, so the result
 # contains the full Unreal Editor and must only be pushed to a PRIVATE registry.
-# Base: Epic Unreal Engine 5.5.4 (dev-slim), pinned by tag AND digest. The tag
-# documents the version; the digest is enforced, so a re-pushed tag cannot
-# change the build. Same digest is mirrored in the private Aliyun repo as
-# unreal-engine-dev-slim-5.5.4, so pushing this image only uploads new layers.
-ARG UE_BASE_IMAGE=ghcr.io/epicgames/unreal-engine:dev-slim-5.5.4@sha256:8c460bfcd89609108a73127c44d8f680e533629f9306d1c6d30f17c4c3dab452
+# Base: set by the workflow from env UE_BASE_IMAGE (<repo>:<tag>@sha256:<digest>)
+# (tag documents the version, digest is enforced). No default on purpose: an
+# empty value fails the build ("base name should not be blank"), so
+# the version is only defined in .github/workflows/world-stage-replay.yml.
+ARG UE_BASE_IMAGE
 
 # Epic's image ships Python 3.10 without pip; resolve cp310 wheels separately.
 FROM python:3.10-slim AS deps

@@ -21,6 +21,10 @@ env:
   REGISTRY_ENDPOINT: ${{ secrets.REGISTRY_ENDPOINT_ALIYUN }}
   # Must be a PRIVATE repository: the image contains the full Unreal Editor.
   IMAGE_NAME: ${{ vars.WORLD_STAGE_REPLAY_IMAGE_REPOSITORY }}
+  # Unreal Engine base image: Epic version tag + enforced manifest digest.
+  # The same digest is mirrored in the private Aliyun repo as
+  # unreal-engine-<tag>, so the push only uploads the replay layers.
+  UE_BASE_IMAGE: ghcr.io/epicgames/unreal-engine:dev-slim-5.5.4@sha256:8c460bfcd89609108a73127c44d8f680e533629f9306d1c6d30f17c4c3dab452
 
 jobs:
   image:
@@ -57,6 +61,8 @@ jobs:
           version="$(tr -d '\r\n' < services/world-stage-ue5/VERSION)"
           [[ "$endpoint" =~ ^[a-zA-Z0-9.-]+(:[0-9]+)?$ ]] || exit 1
           [[ "$version" =~ ^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$ ]] || exit 1
+          # Require both a version tag and a digest: <repo>:<tag>@sha256:<64 hex>.
+          [[ "$UE_BASE_IMAGE" =~ ^[a-z0-9./-]+:[A-Za-z0-9][A-Za-z0-9._-]{0,127}@sha256:[0-9a-f]{64}$ ]] || { echo "UE_BASE_IMAGE must be <repo>:<tag>@sha256:<digest>"; exit 1; }
           echo "endpoint=$endpoint" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$endpoint/$IMAGE_NAME:world-stage-replay-v$version" >> "$GITHUB_OUTPUT"
@@ -100,6 +106,8 @@ jobs:
           push: true
           platforms: linux/amd64
           tags: ${{ steps.image.outputs.tag }}
-          build-args: APP_VERSION=${{ steps.image.outputs.version }}
+          build-args: |
+            APP_VERSION=${{ steps.image.outputs.version }}
+            UE_BASE_IMAGE=${{ env.UE_BASE_IMAGE }}
           provenance: false
           sbom: false
