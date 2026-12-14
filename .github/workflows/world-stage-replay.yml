@@ -1,0 +1,105 @@
+name: World Stage Replay
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [release]
+    paths:
+      - services/world-stage-ue5/Dockerfile.replay
+      - services/world-stage-ue5/VERSION
+      - services/world-stage-ue5/*.py
+      - .github/workflows/world-stage-replay.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: world-stage-replay-release
+  cancel-in-progress: false
+
+env:
+  REGISTRY_ENDPOINT: ${{ secrets.REGISTRY_ENDPOINT_ALIYUN }}
+  # Must be a PRIVATE repository: the image contains the full Unreal Editor.
+  IMAGE_NAME: ${{ vars.WORLD_STAGE_REPLAY_IMAGE_REPOSITORY }}
+
+jobs:
+  image:
+    name: Build and publish world-stage-replay (UE editor based)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Free runner disk for the 40 GB editor base
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift || true
+          sudo docker image prune --all --force >/dev/null || true
+          # Put Docker storage on the larger temporary disk.
+          sudo systemctl stop docker
+          sudo mkdir -p /mnt/docker
+          echo '{"data-root":"/mnt/docker"}' | sudo tee /etc/docker/daemon.json >/dev/null
+          sudo systemctl start docker
+          df -h / /mnt
+      - uses: docker/setup-buildx-action@v3
+      - name: Configure release destination
+        id: image
+        shell: bash
+        run: |
+          set -euo pipefail
+          endpoint="${REGISTRY_ENDPOINT%/}"
+          : "${IMAGE_NAME:?Set WORLD_STAGE_REPLAY_IMAGE_REPOSITORY to the private repository path}"
+          component='[a-z0-9]+(([.]|_{1,2}|-+)[a-z0-9]+)*'
+          [[ "$IMAGE_NAME" =~ ^${component}(/${component})*$ ]] || exit 1
+          [[ "$IMAGE_NAME" != "wod/verdantflare-app" ]] || { echo "Refusing to publish the UE editor image to the public repository"; exit 1; }
+          version="$(tr -d '\r\n' < services/world-stage-ue5/VERSION)"
+          [[ "$endpoint" =~ ^[a-zA-Z0-9.-]+(:[0-9]+)?$ ]] || exit 1
+          [[ "$version" =~ ^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$ ]] || exit 1
+          echo "endpoint=$endpoint" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$endpoint/$IMAGE_NAME:world-stage-replay-v$version" >> "$GITHUB_OUTPUT"
+      - name: Confirm the destination repository is private
+        shell: bash
+        env:
+          ENDPOINT: ${{ steps.image.outputs.endpoint }}
+        run: |
+          set -euo pipefail
+          # Anonymous registry access must be refused before any editor layer is pushed.
+          code="$(curl --silent --output /dev/null --write-out '%{http_code}' "https://$ENDPOINT/v2/$IMAGE_NAME/tags/list")"
+          [[ "$code" == "401" ]] || { echo "Expected 401 for anonymous access, got $code"; exit 1; }
+          realm_header="$(curl --silent --head "https://$ENDPOINT/v2/$IMAGE_NAME/tags/list" | tr -d '\r' | grep -i '^www-authenticate:' || true)"
+          realm="$(sed -n 's/.*realm="\([^"]*\)".*/\1/p' <<<"$realm_header")"
+          service="$(sed -n 's/.*service="\([^"]*\)".*/\1/p' <<<"$realm_header")"
+          [[ -n "$realm" && -n "$service" ]] || { echo "Registry did not advertise a token realm"; exit 1; }
+          anon_token="$(curl --silent --get "$realm" --data-urlencode "service=$service" --data-urlencode "scope=repository:$IMAGE_NAME:pull" | jq -r '.token // empty')"
+          code="$(curl --silent --output /dev/null --write-out '%{http_code}' --header "Authorization: Bearer $anon_token" "https://$ENDPOINT/v2/$IMAGE_NAME/tags/list")"
+          [[ "$code" == "401" || "$code" == "403" ]] || { echo "Repository allows anonymous pull ($code); it must be private"; exit 1; }
+      - name: Log in to the private release registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ steps.image.outputs.endpoint }}
+          username: ${{ secrets.REGISTRY_USER_ALIYUN }}
+          password: ${{ secrets.REGISTRY_PASSWORD_ALIYUN }}
+      - name: Log in to Epic's GHCR (Epic-linked account, read:packages)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ secrets.GHCR_PULL_USERNAME }}
+          password: ${{ secrets.GHCR_PULL_TOKEN }}
+      - name: Refuse an existing release tag
+        env:
+          IMAGE: ${{ steps.image.outputs.tag }}
+        run: bash scripts/check-image-absent.sh
+      - name: Build and publish versioned image
+        uses: docker/build-push-action@v6
+        with:
+          context: services/world-stage-ue5
+          file: services/world-stage-ue5/Dockerfile.replay
+          push: true
+          platforms: linux/amd64
+          tags: ${{ steps.image.outputs.tag }}
+          build-args: APP_VERSION=${{ steps.image.outputs.version }}
+          provenance: false
+          sbom: false
