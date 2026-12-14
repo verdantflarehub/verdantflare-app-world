@@ -199,3 +199,21 @@ func TestStageCookBaseSendsValidRequestIDs(t *testing.T) {
 		t.Fatal("request IDs reused across downloads")
 	}
 }
+
+func TestRuntimeErrorDetailIsShortAndSingleLine(t *testing.T) {
+	cases := map[string]string{
+		`{"detail":{"code":"STAGE_START_FAILED","message":"UE exited\nwith 1"}}`: ": STAGE_START_FAILED UE exited with 1",
+		`{"detail":"NVIDIA_VISIBLE_DEVICES=all is forbidden"}`:                   ": NVIDIA_VISIBLE_DEVICES=all is forbidden",
+		`not json`: "",
+		`{}`:       "",
+	}
+	for body, want := range cases {
+		if got := runtimeErrorDetail(strings.NewReader(body)); got != want {
+			t.Errorf("%q: got %q want %q", body, got, want)
+		}
+	}
+	long := `{"detail":{"code":"X","message":"` + strings.Repeat("a", 500) + `"}}`
+	if got := runtimeErrorDetail(strings.NewReader(long)); len([]rune(got)) > 250 {
+		t.Fatalf("detail not truncated: %d", len(got))
+	}
+}

@@ -328,7 +328,7 @@ func (h *HTTPStageRuntime) Start(ctx context.Context, s StageSession, gpuUUID st
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("runtime start returned HTTP %d", resp.StatusCode)
+		return fmt.Errorf("runtime start returned HTTP %d%s", resp.StatusCode, runtimeErrorDetail(resp.Body))
 	}
 	var receipt struct {
 		SessionID  string `json:"session_id"`
@@ -556,3 +556,37 @@ func (h *HTTPStageRuntime) Apply(ctx context.Context, cmd StageRuntimeCommand) (
 }
 
 var _ StageRuntimeClient = (*HTTPStageRuntime)(nil)
+
+// runtimeErrorDetail extracts the runtime's {"detail":{"code","message"}} (or a
+// string detail) as a short, single-line suffix for the session failure reason.
+func runtimeErrorDetail(body io.Reader) string {
+	raw, _ := io.ReadAll(io.LimitReader(body, 8<<10))
+	var parsed struct {
+		Detail json.RawMessage `json:"detail"`
+	}
+	if json.Unmarshal(raw, &parsed) != nil || len(parsed.Detail) == 0 {
+		return ""
+	}
+	var detail struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	text := ""
+	if json.Unmarshal(parsed.Detail, &detail) == nil && (detail.Code != "" || detail.Message != "") {
+		text = strings.TrimSpace(detail.Code + " " + detail.Message)
+	} else {
+		var plain string
+		if json.Unmarshal(parsed.Detail, &plain) != nil {
+			return ""
+		}
+		text = plain
+	}
+	text = strings.Join(strings.Fields(text), " ")
+	if r := []rune(text); len(r) > 240 {
+		text = string(r[:240]) + "..."
+	}
+	if text == "" {
+		return ""
+	}
+	return ": " + text
+}
