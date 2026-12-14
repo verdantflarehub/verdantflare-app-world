@@ -1,7 +1,9 @@
 # World Stage replay coordinator with the UE 5.5.4 editor toolchain for real
 # incremental -DLCName Cook. Built FROM Epic's editor image, so the result
 # contains the full Unreal Editor and must only be pushed to a PRIVATE registry.
-ARG EPIC_EDITOR_IMAGE=ghcr.io/epicgames/unreal-engine@sha256:8c460bfcd89609108a73127c44d8f680e533629f9306d1c6d30f17c4c3dab452
+# Base: Epic unreal-engine:dev-slim-5.5.4 mirrored into the private Aliyun repo
+# (manifest sha256:8c460bfcd89609108a73127c44d8f680e533629f9306d1c6d30f17c4c3dab452).
+ARG UE_BASE_IMAGE=registry.cn-qingdao.aliyuncs.com/wod/verdantflare-app-world:unreal-engine-dev-slim-5.5.4
 
 # Epic's image ships Python 3.10 without pip; resolve cp310 wheels separately.
 FROM python:3.10-slim AS deps
@@ -12,7 +14,7 @@ RUN pip install --no-cache-dir --only-binary=:all: --target /deps \
         "numpy==1.26.4" \
         "pillow==11.2.1"
 
-FROM ${EPIC_EDITOR_IMAGE}
+FROM ${UE_BASE_IMAGE}
 ARG APP_VERSION=0.0.0
 COPY --from=deps --chown=1000:1000 /deps /opt/vf-replay-deps
 COPY --chown=1000:1000 VERSION pyproject.toml cook_runner.py import_stage_scene.py frame_bus_engine.py live_gpu_webrtc.py main.py /app/
