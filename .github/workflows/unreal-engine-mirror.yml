@@ -1,0 +1,93 @@
+name: Unreal Engine Base Mirror
+
+# Mirrors a pinned Epic Unreal Engine container tag into the PRIVATE Aliyun
+# repository so later builds pull the engine from Aliyun, not from ghcr.io.
+on:
+  workflow_dispatch:
+    inputs:
+      ue_tag:
+        description: "Epic unreal-engine tag to mirror"
+        required: true
+        default: dev-slim-5.5.4
+  push:
+    branches: [release]
+    paths:
+      - .github/workflows/unreal-engine-mirror.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unreal-engine-mirror
+  cancel-in-progress: false
+
+env:
+  REGISTRY_ENDPOINT: ${{ secrets.REGISTRY_ENDPOINT_ALIYUN }}
+  # Must be a PRIVATE repository: the image is the full Unreal Editor.
+  IMAGE_NAME: ${{ vars.WORLD_STAGE_REPLAY_IMAGE_REPOSITORY }}
+  UE_TAG: ${{ inputs.ue_tag || 'dev-slim-5.5.4' }}
+
+jobs:
+  mirror:
+    name: Mirror ghcr.io/epicgames/unreal-engine to the private Aliyun repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Configure mirror destination
+        id: dest
+        shell: bash
+        run: |
+          set -euo pipefail
+          endpoint="${REGISTRY_ENDPOINT%/}"
+          [[ "$endpoint" =~ ^[a-zA-Z0-9.-]+(:[0-9]+)?$ ]] || exit 1
+          : "${IMAGE_NAME:?Set WORLD_STAGE_REPLAY_IMAGE_REPOSITORY to the private repository path}"
+          [[ "$IMAGE_NAME" != "wod/verdantflare-app" ]] || { echo "Refusing the public repository"; exit 1; }
+          [[ "$UE_TAG" =~ ^[a-z0-9][a-z0-9.-]{0,63}$ ]] || exit 1
+          echo "endpoint=$endpoint" >> "$GITHUB_OUTPUT"
+          echo "tag=$endpoint/$IMAGE_NAME:unreal-engine-$UE_TAG" >> "$GITHUB_OUTPUT"
+      - name: Confirm the destination repository is private
+        shell: bash
+        env:
+          ENDPOINT: ${{ steps.dest.outputs.endpoint }}
+        run: |
+          set -euo pipefail
+          realm_header="$(curl --silent --head "https://$ENDPOINT/v2/$IMAGE_NAME/tags/list" | tr -d '\r' | grep -i '^www-authenticate:' || true)"
+          realm="$(sed -n 's/.*realm="\([^"]*\)".*/\1/p' <<<"$realm_header")"
+          service="$(sed -n 's/.*service="\([^"]*\)".*/\1/p' <<<"$realm_header")"
+          [[ -n "$realm" && -n "$service" ]] || { echo "Registry did not advertise a token realm"; exit 1; }
+          anon_token="$(curl --silent --get "$realm" --data-urlencode "service=$service" --data-urlencode "scope=repository:$IMAGE_NAME:pull" | jq -r '.token // empty')"
+          code="$(curl --silent --output /dev/null --write-out '%{http_code}' --header "Authorization: Bearer $anon_token" "https://$ENDPOINT/v2/$IMAGE_NAME/tags/list")"
+          [[ "$code" == "401" || "$code" == "403" ]] || { echo "Repository allows anonymous pull ($code); it must be private"; exit 1; }
+      - name: Log in to the private Aliyun repository
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ steps.dest.outputs.endpoint }}
+          username: ${{ secrets.REGISTRY_USER_ALIYUN }}
+          password: ${{ secrets.REGISTRY_PASSWORD_ALIYUN }}
+      - name: Log in to Epic's GHCR (Epic-linked account, read:packages)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ secrets.GHCR_PULL_USERNAME }}
+          password: ${{ secrets.GHCR_PULL_TOKEN }}
+      - name: Copy the engine image without unpacking
+        shell: bash
+        env:
+          DEST: ${{ steps.dest.outputs.tag }}
+        run: |
+          set -euo pipefail
+          src="ghcr.io/epicgames/unreal-engine:$UE_TAG"
+          src_digest="$(docker buildx imagetools inspect "$src" --format '{{json .Manifest}}' | jq -r .digest)"
+          echo "source $src -> $src_digest"
+          if dest_digest="$(docker buildx imagetools inspect "$DEST" --format '{{json .Manifest}}' 2>/dev/null | jq -r .digest)"; then
+            [[ "$dest_digest" == "$src_digest" ]] && { echo "already mirrored $DEST@$dest_digest"; exit 0; }
+            echo "Destination tag exists with a different digest ($dest_digest); refusing to overwrite"; exit 1
+          fi
+          docker buildx imagetools create --tag "$DEST" "$src@$src_digest"
+          dest_digest="$(docker buildx imagetools inspect "$DEST" --format '{{json .Manifest}}' | jq -r .digest)"
+          [[ "$dest_digest" == "$src_digest" ]] || { echo "mirror digest mismatch: $dest_digest"; exit 1; }
+          echo "mirrored $DEST@$dest_digest"
