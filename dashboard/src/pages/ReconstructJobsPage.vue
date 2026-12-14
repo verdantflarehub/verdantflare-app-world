@@ -121,11 +121,27 @@ const statusChips = [
   { key: 'cancelled', label: '已取消', icon: '' },
 ]
 
-const modelCatalog = [
+interface ModelCatalogItem {
+  id: string
+  category: string
+  name: string
+  operatorAppId: string | null
+  desc: string
+  badge: string
+  vram: string
+  output: string
+  adapterStatus: string
+  ready: boolean
+  chips: string[]
+  specDetail: string
+}
+
+const modelCatalog: ModelCatalogItem[] = [
   {
     id: 'worldmirror2',
     category: '3D 场景重建',
     name: 'HY-WorldMirror-2.0',
+    operatorAppId: 'world-mirror',
     desc: '多视角参考图与空间先验联合重建高保真 3D Gaussian Splatting 写实片场层，自动通过 set-package v1.2 审计。',
     badge: '3DGS 神经渲染',
     vram: '10,240 MiB VRAM',
@@ -136,30 +152,60 @@ const modelCatalog = [
     specDetail: '引擎镜像 world-reconstruct-v0.1.0，经 station-runtime GPU 租约准入，单卡峰值预算 10,240 MiB，单 .spz 上限 128 MiB。',
   },
   {
+    id: 'world_3dgs',
+    category: '3D 场景重建',
+    name: 'World 3DGS',
+    operatorAppId: 'world-3dgs',
+    desc: '5090 OptiX Cycles Dual-UV 与 gsplat 迭代 3DGS 双层片场模型算子（路线 B · AAA），联合交付写实高斯层与物理网格底模。',
+    badge: 'Cycles + 3DGS',
+    vram: '24,576 MiB VRAM',
+    output: 'set-package v1.2 (.spz + .glb)',
+    adapterStatus: '执行适配已就绪',
+    ready: true,
+    chips: ['Route B', '.spz', 'Dual-UV'],
+    specDetail: '经 station-runtime GPU 租约按需调度，执行 OptiX 光追烘焙与 gsplat 迭代重建并通过 G0–G5 双层片场审计。',
+  },
+  {
+    id: 'world_dlss5',
+    category: '神经渲染增强',
+    name: 'World DLSS 5',
+    operatorAppId: 'world-dlss5',
+    desc: 'RTX 5090 DLSS 5 (honest_tench) Sim2Real 停帧、6-Cam BEV 与 1080p Take Log 逐帧神经渲染增强算子（路线 C）。',
+    badge: 'DLSS 5 Sim2Real',
+    vram: '16,384 MiB VRAM',
+    output: '1080p Enhanced Frames',
+    adapterStatus: '执行适配已就绪',
+    ready: true,
+    chips: ['Route C', 'DLSS 5', 'RTX 5090'],
+    specDetail: '支持单帧停帧增强、六机位环视增强与 L2 封存 Take 稠密相机轨迹逐帧确定性回放增强。',
+  },
+  {
+    id: 'world_stage_ue5',
+    category: '实时活片场',
+    name: 'World Live Stage UE5',
+    operatorAppId: 'world-stage-ue5',
+    desc: 'RTX 5090 数字世界 L1 云端实时活片场运行时算子（UE5.5.4 Nanite + Hardware Lumen + 原生 Frame Bus 可插拔实时 DLSS 5）。',
+    badge: 'UE5.5.4 Live Stage',
+    vram: '28,672 MiB VRAM',
+    output: 'WebRTC Stream + Take Log',
+    adapterStatus: '执行适配已就绪',
+    ready: true,
+    chips: ['L1 Stage', 'Lumen', 'Nanite'],
+    specDetail: '经受控会话租约按需连接 UE5.5.4 实时调灯、切机位、split_x 同轴对比卷轴与封存 Take 录制。',
+  },
+  {
     id: 'dual_uv',
     category: '几何与光照烘焙',
     name: 'Blender Dual-UV Baker',
+    operatorAppId: null,
     desc: '与 3DGS 写实层配对生成可碰撞、可布光的 Dual-UV 高精 Mesh 物理底模，支持片场查看器九机位核对。',
     badge: 'Dual-UV Mesh',
     vram: '共享 RTX 5090',
     output: 'scene.glb (4K Baked)',
-    adapterStatus: '执行适配已就绪',
+    adapterStatus: '中枢内建管线·已就绪',
     ready: true,
     chips: ['Dual-UV', '.glb', '4K'],
-    specDetail: '无头 Blender 4.x 管线在 Linux K8s 5090 节点执行双层 UV 展开与光线追踪烘焙，交付可编辑物理底模。',
-  },
-  {
-    id: 'route_b_proj',
-    category: '多视角贴图',
-    name: 'Multi-View Projection',
-    desc: '面向多机位重投影自动贴图的扩展引擎槽位，与 Route A 共享统一作业表与 GPU 租约治理。',
-    badge: 'UV 重投影',
-    vram: '12,288 MiB VRAM',
-    output: 'UV-Projected Texture',
-    adapterStatus: '仅目录收录·暂不可提交',
-    ready: false,
-    chips: ['Route B', 'Phase 2'],
-    specDetail: 'Phase 1 仅保留接口槽位（route_b），待后续阶段接入后统一开放提交流程。',
+    specDetail: '无头 Blender 4.x 内建管线在 Linux K8s 5090 节点执行双层 UV 展开与光线追踪烘焙，交付可编辑物理底模。',
   },
 ]
 
@@ -395,6 +441,11 @@ async function act(job: Job, action: 'cancel' | 'publish' | 'viewer') {
   } finally {
     if (current === generation) busy.value = false
   }
+}
+
+async function openOperator(appId?: string | null) {
+  if (!appId) return
+  await appSDK.capabilities.call('navigation.openApp', { appId, path: '/' })
 }
 
 watch([selectedProject, selectedStatus, selectedRoute, searchQuery], () => {
@@ -671,8 +722,9 @@ watch([selectedProject, selectedStatus, selectedRoute, searchQuery], () => {
           <select v-model="modelCategory">
             <option value="all">全部业务</option>
             <option value="3D 场景重建">3D 场景重建</option>
+            <option value="神经渲染增强">神经渲染增强</option>
+            <option value="实时活片场">实时活片场</option>
             <option value="几何与光照烘焙">几何与光照烘焙</option>
-            <option value="多视角贴图">多视角贴图</option>
           </select>
         </label>
         <label class="vmp-field vmp-field-select">
@@ -704,7 +756,7 @@ watch([selectedProject, selectedStatus, selectedRoute, searchQuery], () => {
         </div>
 
         <div class="vmp-model-grid">
-          <article v-for="m in filteredModels" :key="m.id" class="vmp-model-card">
+          <article v-for="m in filteredModels" :key="m.id" class="vmp-model-card" :data-model-id="m.id">
             <div class="vmp-model-cat">{{ m.category }}</div>
             <h3 class="vmp-model-name">{{ m.name }}</h3>
             <p class="vmp-model-desc">{{ m.desc }}</p>
@@ -722,10 +774,19 @@ watch([selectedProject, selectedStatus, selectedRoute, searchQuery], () => {
             <div class="vmp-model-status" :class="{ muted: !m.ready }">{{ m.adapterStatus }}</div>
 
             <div class="vmp-model-foot">
-              <span class="vmp-model-foot-label">输出规格</span>
+              <span v-if="!m.operatorAppId" class="vmp-model-foot-label">输出规格</span>
               <div class="vmp-tags">
                 <span v-for="c in m.chips" :key="c" class="vmp-tag">{{ c }}</span>
               </div>
+              <button
+                v-if="m.operatorAppId"
+                type="button"
+                class="vmp-open-operator-btn"
+                :data-open-operator="m.operatorAppId"
+                @click.stop="openOperator(m.operatorAppId)"
+              >
+                打开算子 ↗
+              </button>
             </div>
 
             <button type="button" class="vmp-spec-toggle" @click="expandedModel[m.id] = !expandedModel[m.id]">
@@ -1407,6 +1468,27 @@ watch([selectedProject, selectedStatus, selectedRoute, searchQuery], () => {
   gap: 8px;
 }
 .vmp-model-foot-label { font-size: 11px; color: var(--muted, #6b7a73); }
+.vmp-open-operator-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: rgba(20, 150, 110, 0.12);
+  color: var(--accent, #14966e);
+  border: 1px solid rgba(20, 150, 110, 0.3);
+  transition: all 0.14s ease;
+  white-space: nowrap;
+  flex: none;
+}
+.vmp-open-operator-btn:hover {
+  background: var(--accent, #14966e);
+  color: #ffffff;
+  border-color: var(--accent, #14966e);
+}
 .vmp-spec-toggle {
   text-align: left;
   font-size: 11.5px;
