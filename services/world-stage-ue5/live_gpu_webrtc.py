@@ -161,6 +161,10 @@ SENT_MARKER_NS: "deque[int]" = None  # type: ignore[assignment]
 # The pump, E1 daemon/publish threads and the aiortc event loop share the GIL; the default 5 ms
 # switch interval lets one of them delay the packet sender by several milliseconds per frame.
 GIL_SWITCH_INTERVAL_S = float(os.environ.get("VF_GIL_SWITCH_INTERVAL_S", "0.001"))
+# Sender pacing (T3.3-r4): each frame is handed to the encoder at engine-ready time + this delay, so the
+# stream keeps the engine's cadence instead of the event loop's. Must exceed the E1 capture->publish time.
+STREAM_PACE_MS = float(os.environ.get("VF_STREAM_PACE_MS", "30"))
+PACE_LATE_FRAMES = 0
 
 
 def _pct(values: list[float], p: float) -> float | None:
@@ -199,6 +203,8 @@ def stream_stats() -> dict[str, Any]:
                     "sent_interval_p50_ms": _pct(siv, 50), "sent_interval_p99_ms": _pct(siv, 99),
                     "sent_interval_max_ms": round(max(siv), 3)})
     out["gil_switch_interval_s"] = sys.getswitchinterval()
+    out["stream_pace_ms"] = STREAM_PACE_MS
+    out["pace_late_frames"] = PACE_LATE_FRAMES
     if enc:
         out.update({"encode_p50_ms": _pct(enc, 50), "encode_p99_ms": _pct(enc, 99)})
     return out
@@ -1054,6 +1060,7 @@ class LiveWebRTCManager:
                 self._origin_ns = None
 
             async def recv(self) -> Any:
+                global PACE_LATE_FRAMES
                 while True:
                     if hw._stop_pump.is_set() or self.readyState != "live":
                         from aiortc.mediastreams import MediaStreamError
@@ -1063,10 +1070,16 @@ class LiveWebRTCManager:
                             self._last_id = hw._latest_frame_id
                             rgb = hw._latest_rgb
                             captured_ns = hw._latest_timestamp_ns
-                            if STREAM_FRAMES is not None:
-                                STREAM_FRAMES.append((self._last_id, captured_ns, monotonic_raw_ns()))
                             break
                     await asyncio.sleep(0.002)
+                if STREAM_PACE_MS > 0:
+                    wait_s = (captured_ns + STREAM_PACE_MS * 1e6 - monotonic_raw_ns()) / 1e9
+                    if wait_s > 0:
+                        await asyncio.sleep(wait_s)
+                    else:
+                        PACE_LATE_FRAMES += 1
+                if STREAM_FRAMES is not None:
+                    STREAM_FRAMES.append((self._last_id, captured_ns, monotonic_raw_ns()))
                 if self._origin_ns is None:
                     self._origin_ns = captured_ns
                 # The 6 MB RGB copy into an AVFrame runs off the event loop so packet sending is not held.
