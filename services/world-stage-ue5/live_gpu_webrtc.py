@@ -509,15 +509,18 @@ class LiveHardwareController:
                 stdin=subprocess.DEVNULL,
             )
             self.wine_worker_gen += 1
-            for _ in range(80):
-                if self.wine_proc.poll() is not None:
+            proc = self.wine_proc
+        # Wait for the daemon's port without holding the controller lock: the frame pump publishes
+        # under it, and a respawn (NGX context creation) takes seconds.
+        for _ in range(80):
+            if proc.poll() is not None:
+                break
+            try:
+                with socket.create_connection(("127.0.0.1", 19502), timeout=0.3):
                     break
-                try:
-                    with socket.create_connection(("127.0.0.1", 19502), timeout=0.3):
-                        break
-                except OSError:
-                    time.sleep(0.2)
-            return self.wine_proc.pid
+            except OSError:
+                time.sleep(0.2)
+        return proc.pid
 
     def start_for_session(self, active_session: dict[str, Any], state_lock: threading.RLock) -> list[int]:
         if os.environ.get("VF_ENABLE_LIVE_GPU", "0") != "1":

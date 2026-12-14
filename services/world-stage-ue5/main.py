@@ -657,18 +657,34 @@ def create_stage_runtime_app(
                     )
                 )
                 if recovering:
-                    # Same contract as /internal/v1/stage/enhancer/recover: restart a dead daemon and
-                    # tell the control plane, which keeps its fallback flag until enhancer.recovered.
-                    if bus.enhancer_available and os.environ.get("VF_ENABLE_LIVE_GPU", "0") == "1":
-                        # Off the state lock: a respawn can take seconds and the frame pump needs the lock.
-                        threading.Thread(target=live_hw.spawn_wine_daemon,
-                                         args=(active_session.get("wineprefix", "/tmp/vf-wine-live"),), daemon=True).start()
-                    active_session.setdefault("runtime_events", []).append({
-                        "type": "enhancer.recovered",
-                        "frame_id": int(bus._frame_seq) + 1,
-                        "active_mode": str(enh.get("Mode", "off")),
-                        "worker_generation": int(bus.worker_generation),
-                    })
+                    # Same contract as /internal/v1/stage/enhancer/recover, but the bypass is only lifted
+                    # once the daemon accepts connections (a respawn takes seconds; frames sent earlier
+                    # hit a dead socket and fell straight back). Done off the state lock: the pump needs it.
+                    bus.degraded_bypass = True
+                    bus.fallback_reason = "RECOVERING"
+                    target_mode = str(enh.get("Mode", "off"))
+
+                    def _finish_recovery(mode: str = target_mode) -> None:
+                        ok = True
+                        if bus.enhancer_available and os.environ.get("VF_ENABLE_LIVE_GPU", "0") == "1":
+                            pid = live_hw.spawn_wine_daemon(active_session.get("wineprefix", "/tmp/vf-wine-live"))
+                            ok = pid is not None and live_hw.wine_proc is not None and live_hw.wine_proc.poll() is None
+                        with state_lock:
+                            if bus.sealing:
+                                return
+                            if ok:
+                                bus.degraded_bypass = False
+                                bus.fallback_reason = None
+                                bus.consecutive_timeouts = 0
+                                event = {"type": "enhancer.recovered", "frame_id": int(bus._frame_seq) + 1,
+                                         "active_mode": mode, "worker_generation": int(bus.worker_generation)}
+                            else:
+                                bus.fallback_reason = "SIDECAR_RESTART_FAILED"
+                                event = {"type": "enhancer.recover_failed", "frame_id": int(bus._frame_seq) + 1,
+                                         "reason": "SIDECAR_RESTART_FAILED"}
+                            active_session.setdefault("runtime_events", []).append(event)
+
+                    threading.Thread(target=_finish_recovery, daemon=True).start()
 
             live = os.environ.get("VF_ENABLE_LIVE_GPU") == "1" and bool(active_session.get("dlc"))
             if not live:
