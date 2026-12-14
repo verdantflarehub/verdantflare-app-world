@@ -288,11 +288,17 @@ func stageFromEnv(pool *pgxpool.Pool, projects ProjectClient, artifacts Artifact
 	if c, cerr := NewHTTPStageCooker(os.Getenv("WORLD_STAGE_REPLAY_URL"), os.Getenv("WORLD_STAGE_REPLAY_TOKEN"), os.Getenv("WORLD_STAGE_REPLAY_CA_FILE")); cerr == nil && c != nil {
 		cooker = c
 	}
+	cookBase, err := ParseStageCookBase(os.Getenv("WORLD_STAGE_COOK_BASE_DIR"), os.Getenv("WORLD_STAGE_COOK_BASE"), artifacts)
+	if err != nil {
+		return nil, err
+	}
 	return &StageControlPlane{
 		Store: NewPostgresStageStore(pool), Projects: projects, Artifacts: artifacts,
 		Packages: ProjectStagePackageLoader{Projects: projects, Artifacts: artifacts},
 		Leases:   ctrl, Holds: ctrl, Engine: ctrl, Runtime: rt, Cooker: cooker,
-		BasePackage: strings.TrimSpace(os.Getenv("WORLD_STAGE_BASE_PACKAGE")),
+		BasePackage:  strings.TrimSpace(os.Getenv("WORLD_STAGE_BASE_PACKAGE")),
+		CookInputDir: strings.TrimSpace(os.Getenv("WORLD_STAGE_COOK_INPUT_DIR")),
+		CookBase:     cookBase,
 	}, nil
 }
 

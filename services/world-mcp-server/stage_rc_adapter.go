@@ -232,14 +232,14 @@ type StageAppliedReceipt struct {
 
 // StageRuntimeIdentity is reported by the in-Pod stage-supervisor.
 type StageRuntimeIdentity struct {
-	ProtocolVersion    string   `json:"protocol_version"`
-	Ready              bool     `json:"ready"`
-	NodeUID            string   `json:"node_uid"`
-	PodUID             string   `json:"pod_uid"`
-	ContainerID        string   `json:"container_id"`
-	BootID             string   `json:"boot_id"`
-	GPUUUIDs           []string `json:"gpu_uuids"`
-	ExitCode           *int     `json:"exit_code,omitempty"`
+	ProtocolVersion    string         `json:"protocol_version"`
+	Ready              bool           `json:"ready"`
+	NodeUID            string         `json:"node_uid"`
+	PodUID             string         `json:"pod_uid"`
+	ContainerID        string         `json:"container_id"`
+	BootID             string         `json:"boot_id"`
+	GPUUUIDs           []string       `json:"gpu_uuids"`
+	ExitCode           *int           `json:"exit_code,omitempty"`
 	ImageDigest        string         `json:"image_digest,omitempty"`
 	CookManifestSHA256 string         `json:"cook_manifest_sha256,omitempty"`
 	RTCConfig          map[string]any `json:"rtc_config,omitempty"`
@@ -294,12 +294,55 @@ type StageCameraSample struct {
 
 // StageRuntimeClient is the in-Pod runtime surface used by the control plane.
 type StageRuntimeClient interface {
+	Start(context.Context, StageSession, string) error
 	Identity(ctx context.Context) (StageRuntimeIdentity, error)
 	Events(ctx context.Context, after int64) ([]StageRuntimeEvent, error)
 	Telemetry(ctx context.Context) (StageTelemetry, error)
 	Apply(ctx context.Context, cmd StageRuntimeCommand) (StageAppliedReceipt, error)
 	CameraSamples(ctx context.Context, generation, startFrame, endFrame int64) ([]StageCameraSample, error)
 	SetSplitX(ctx context.Context, generation, seatGeneration, seq int64, x float64) error
+}
+
+func (h *HTTPStageRuntime) Start(ctx context.Context, s StageSession, gpuUUID string) error {
+	if len(s.Control.CookCacheKey) != 64 || len(s.Control.CookManifest) != 64 {
+		return errors.New("missing Cook receipt")
+	}
+	raw, err := json.Marshal(map[string]any{
+		"session_id": s.SessionID, "session_generation": s.Generation, "leased_gpu_uuid": gpuUUID,
+		"lease_id": s.LeaseID, "fencing_token": s.FencingToken, "director_user_id": s.Control.Seat.DirectorUserID,
+		"dlc_cache_key": s.Control.CookCacheKey, "manifest_sha256": s.Control.CookManifest,
+	})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.supervisorURL+"/internal/v1/stage/start", bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	startClient := *h.client
+	startClient.Timeout = 2 * time.Minute
+	resp, err := startClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errDependency, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("runtime start returned HTTP %d", resp.StatusCode)
+	}
+	var receipt struct {
+		SessionID  string `json:"session_id"`
+		Generation int64  `json:"session_generation"`
+		Manifest   string `json:"manifest_sha256"`
+		LoadedMap  string `json:"loaded_map"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&receipt); err != nil {
+		return err
+	}
+	if receipt.SessionID != s.SessionID || receipt.Generation != s.Generation || receipt.Manifest != s.Control.CookManifest || !strings.HasPrefix(receipt.LoadedMap, "/StagePkg_") || !strings.HasSuffix(receipt.LoadedMap, "_"+s.Control.CookCacheKey[:12]+"/Stage") {
+		return errors.New("runtime did not confirm session DLC")
+	}
+	return nil
 }
 
 // buildUECommand converts an engine-neutral command into the UE wire payload.

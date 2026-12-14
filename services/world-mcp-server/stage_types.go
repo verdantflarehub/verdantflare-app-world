@@ -263,6 +263,7 @@ type StageControl struct {
 	HeartbeatSeq    int64                       `json:"heartbeat_seq"`
 	EventCursor     int64                       `json:"event_cursor"`
 	CookJob         string                      `json:"cook_job,omitempty"`
+	CookCacheKey    string                      `json:"cook_cache_key,omitempty"`
 	CookManifest    string                      `json:"cook_manifest_sha256,omitempty"`
 	Reclaim         StageReclaimProgress        `json:"reclaim"`
 	NodeUID         string                      `json:"node_uid,omitempty"`

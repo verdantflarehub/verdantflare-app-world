@@ -116,7 +116,24 @@ func (cp *StageControlPlane) stepPrepare(ctx context.Context, s StageSession) er
 		})
 		return err
 	}
-	pkgID := sha256Hex([]byte(strings.Join([]string{s.SetRevisionID, s.Control.Rig.RigSHA256, s.Control.Rig.SceneGLBSHA256, cp.BasePackage}, "\x00")))[:32]
+	if cp.CookBase != nil {
+		// Fixed Cook inputs (mother project + PSO recordings) are fetched by
+		// Artifact version under the requesting user's authority before Cook.
+		state, reason := cp.CookBase.Ensure(Authority{UserID: s.RequestedBy, OrganizationID: s.OrganizationID, RequestID: "stage-cook-base-" + s.SessionID})
+		if state != "ready" {
+			_, _, err := cp.mutateCAS(ctx, s, func(n *StageSession) error {
+				if state == "failed" {
+					n.State, n.NeverAllocated = StageFailed, true
+					n.FailureReason = "COOK_FAILED: " + reason
+				} else {
+					n.State = StageCooking
+				}
+				return nil
+			})
+			return err
+		}
+	}
+	pkgID := stageCookPackageID(s.SetRevisionID, s.Control.Rig.RigSHA256, s.Control.Rig.SceneGLBSHA256, cp.BasePackage)
 	st, err := cp.Cooker.Ensure(ctx, StageCookRequest{PackageID: pkgID, SetRevisionID: s.SetRevisionID, RigSHA256: s.Control.Rig.RigSHA256, SceneGLBSHA256: s.Control.Rig.SceneGLBSHA256, BasePackage: cp.BasePackage})
 	if err != nil {
 		return err
@@ -125,6 +142,8 @@ func (cp *StageControlPlane) stepPrepare(ctx context.Context, s StageSession) er
 		n.Control.CookJob = st.Job
 		switch st.State {
 		case "ready":
+			n.Control.CookCacheKey = st.CacheKey
+			n.Control.CookManifest = st.ManifestSHA256
 			n.State, n.ResourcesAllocated = StageAcquiring, true
 		case "running":
 			n.State = StageCooking
@@ -277,6 +296,9 @@ func (cp *StageControlPlane) stepAcquiring(ctx context.Context, s StageSession) 
 	if cp.Runtime == nil {
 		return stageErr(503, "DEPENDENCY_UNAVAILABLE", "stage runtime unavailable")
 	}
+	if s.BoundAt != nil {
+		return cp.startBoundRuntime(ctx, s)
+	}
 	id, err := cp.Runtime.Identity(ctx)
 	if err != nil {
 		return nil // Pod not reachable yet; the bind deadline still runs.
@@ -323,7 +345,7 @@ func (cp *StageControlPlane) stepAcquiring(ctx context.Context, s StageSession) 
 		return cp.seal(ctx, s, SealGPUMismatch, "ACTUAL_GPU_UUID_MISMATCH")
 	}
 	caps := negotiateEnhancer(id)
-	s2, ok, err := cp.mutateCAS(ctx, s, func(n *StageSession) error {
+	bound, ok, err := cp.mutateCAS(ctx, s, func(n *StageSession) error {
 		recordLease(n, dec, now)
 		n.FencingToken = dec.FencingToken
 		n.GPUUUIDs = append([]string(nil), dec.GPUUUIDs...)
@@ -331,7 +353,9 @@ func (cp *StageControlPlane) stepAcquiring(ctx context.Context, s StageSession) 
 		n.PodUID, n.ContainerID, n.BootID, n.BoundAt = id.PodUID, id.ContainerID, id.BootID, &t
 		n.Control.NodeUID = resolvedNodeUID
 		n.Control.RuntimeImage = id.ImageDigest
-		n.Control.CookManifest = id.CookManifestSHA256
+		if n.Control.CookManifest == "" {
+			n.Control.CookManifest = id.CookManifestSHA256
+		}
 		if len(id.RTCConfig) > 0 {
 			n.Control.RTCConfig = id.RTCConfig
 		}
@@ -341,6 +365,22 @@ func (cp *StageControlPlane) stepAcquiring(ctx context.Context, s StageSession) 
 		if !caps.Available && n.Control.Enhancer.Spec.Mode != "off" {
 			n.Control.Enhancer.Spec.Mode = "off"
 		}
+		return nil
+	})
+	if err != nil || !ok {
+		return err
+	}
+	return cp.startBoundRuntime(ctx, bound)
+}
+
+func (cp *StageControlPlane) startBoundRuntime(ctx context.Context, s StageSession) error {
+	if err := cp.Runtime.Start(ctx, s, s.GPUUUIDs[0]); err != nil {
+		if errors.Is(err, errDependency) {
+			return err
+		}
+		return cp.seal(ctx, s, SealWarmRejected, "STAGE_START_FAILED: "+err.Error())
+	}
+	s2, ok, err := cp.mutateCAS(ctx, s, func(n *StageSession) error {
 		n.State = StageStreaming
 		return nil
 	})

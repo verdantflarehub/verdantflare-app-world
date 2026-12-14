@@ -32,9 +32,11 @@ type StageCookRequest struct {
 
 // StageCookStatus is the cook pipeline state: ready | running | failed.
 type StageCookStatus struct {
-	State  string `json:"state"`
-	Job    string `json:"job,omitempty"`
-	Reason string `json:"reason,omitempty"`
+	State          string `json:"state"`
+	Job            string `json:"job,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+	CacheKey       string `json:"cache_key,omitempty"`
+	ManifestSHA256 string `json:"manifest_sha256,omitempty"`
 }
 
 // StageCooker ensures the -DLCName incremental package exists (cooking only
@@ -63,6 +65,8 @@ type StageControlPlane struct {
 
 	Slot              string
 	BasePackage       string
+	CookInputDir      string
+	CookBase          *StageCookBase
 	IdleTimeout       time.Duration
 	BindDeadline      time.Duration
 	SettleDeadline    time.Duration
@@ -230,6 +234,12 @@ func (cp *StageControlPlane) Open(ctx context.Context, auth Authority, req Stage
 	rig, rerr := ValidateStageRigPackage(src, rigPath)
 	if rerr != nil {
 		return StageOpenResult{}, rerr.StageError()
+	}
+	if cp.CookInputDir != "" {
+		id := stageCookPackageID(req.SetRevisionID, rig.RigSHA256, rig.Backdrop.SceneGLB.SHA256, cp.BasePackage)
+		if err := publishStageCookInputs(cp.CookInputDir, id, src, rigPath, rig); err != nil {
+			return StageOpenResult{}, stageErr(http.StatusServiceUnavailable, "DEPENDENCY_UNAVAILABLE", "unable to stage verified Cook inputs")
+		}
 	}
 	digest, _, err := canonicalDigest(map[string]any{
 		"project_id": req.ProjectID, "set_revision_id": req.SetRevisionID, "initial_enhancer": spec,

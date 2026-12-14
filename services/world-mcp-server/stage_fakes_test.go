@@ -299,6 +299,9 @@ func (f *fakeScheduler) BindTarget(_ context.Context, id string, req StageBindRe
 		l.dec.FencingToken++
 	}
 	l.dec.State = "running"
+	if !sameGPUSet(l.dec.GPUUUIDs, req.ActualGPUUUIDs) {
+		l.dec.FencingToken++
+	}
 	l.dec.GPUUUIDs = append([]string(nil), req.ActualGPUUUIDs...)
 	l.dec.GPUUUID = req.ActualGPUUUIDs[0]
 	l.dec.PodUID, l.dec.ContainerID, l.dec.BootID = req.PodUID, req.ContainerID, req.BootID
@@ -432,6 +435,8 @@ func newFakeRuntime(gpus []string) *fakeRuntime {
 	r.identity.Enhancer.Preset = StagePreset
 	return r
 }
+
+func (r *fakeRuntime) Start(context.Context, StageSession, string) error { return nil }
 
 func (r *fakeRuntime) Identity(context.Context) (StageRuntimeIdentity, error) {
 	r.mu.Lock()
