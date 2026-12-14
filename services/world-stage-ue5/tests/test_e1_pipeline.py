@@ -1,0 +1,98 @@
+"""T3.3-r4: the E1 pipeline keeps the DLSS daemon fed back to back and publishes every claimed frame."""
+from __future__ import annotations
+
+import mmap
+import queue
+import sys
+import threading
+import time
+from collections import deque
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+SERVICE_DIR = Path(__file__).resolve().parents[1]
+if str(SERVICE_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVICE_DIR))
+
+import live_gpu_webrtc as lgw  # noqa: E402
+from live_gpu_webrtc import VF_PLANE_BYTES, VF_SLOT_BYTES, LiveHardwareController  # noqa: E402
+
+
+def _ring() -> mmap.mmap:
+    ring = mmap.mmap(-1, 4096 + 3 * VF_SLOT_BYTES)
+    for slot in range(3):
+        base = slot * VF_SLOT_BYTES + 4096
+        ring[base:base + VF_PLANE_BYTES] = bytes([10 + slot]) * VF_PLANE_BYTES  # color
+        out = base + 3 * VF_PLANE_BYTES
+        ring[out:out + VF_PLANE_BYTES] = bytes([200 + slot]) * VF_PLANE_BYTES  # enhanced
+    return ring
+
+
+def _hw(tmp_path: Path) -> tuple[LiveHardwareController, list[int]]:
+    hw = LiveHardwareController(ddc_root=tmp_path, ngx_root=tmp_path)
+    released: list[int] = []
+    hw._release_slot = lambda _addr, _n, slot: released.append(slot)
+    return hw, released
+
+
+def test_daemon_loop_runs_jobs_back_to_back_and_publishes_all(tmp_path: Path, monkeypatch) -> None:
+    hw, released = _hw(tmp_path)
+    ring = _ring()
+    calls: list[tuple[int, float]] = []
+    monkeypatch.setattr(lgw, "dlss5_v4_attach", lambda _p: object())
+
+    def enhance(_sock, slot, **_kw):
+        calls.append((slot, time.perf_counter()))
+        time.sleep(0.012)  # daemon round trip
+        return 6.0, None
+    monkeypatch.setattr(lgw, "dlss5_v4_enhance", enhance)
+    bus = SimpleNamespace(record_live_enhancement=lambda fid, **kw: "e1")
+    spec = SimpleNamespace(mode="on", passes=1, intensity=0.85, local_tone=0.0, local_structure=0.5, split_x=0.5)
+    pending: queue.Queue = queue.Queue(maxsize=1)
+    publish: queue.Queue = queue.Queue()
+    stop = threading.Event()
+    lock = threading.RLock()
+    d = threading.Thread(target=hw._e1_daemon_loop, args=(pending, publish, stop, {"bus": bus}, lock))
+    p = threading.Thread(target=hw._e1_publish_loop, args=(publish,))
+    d.start(); p.start()
+    seen: list[int] = []
+    for fid in range(1, 31):  # 30 engine frames at 60 fps, none skipped by the producer
+        pending.put((fid, fid * 1000, fid % 3, 1, 0, spec, 0, len(ring), ring, Path("x")))
+        time.sleep(1 / 60)
+        with hw._lock:
+            seen.append(hw._latest_frame_id)
+    stop.set(); d.join(2); p.join(2)
+    assert len(calls) == 30, "every claimed frame reaches the daemon"
+    assert hw._latest_frame_id == 30 and hw.last_output_mode == "e1"
+    assert sorted(released) == sorted(f % 3 for f in range(1, 31)), "every slot is released once"
+    assert int(hw._latest_rgb[0, 0, 0]) == 200 + 30 % 3, "enhanced plane is published"
+    assert hw._latest_rgb.shape == (1080, 1920, 3) and hw._latest_rgb.flags["C_CONTIGUOUS"]
+
+
+def test_publish_split_and_e0_fallback_read_from_held_slot(tmp_path: Path) -> None:
+    hw, released = _hw(tmp_path)
+    ring = _ring()
+    publish: queue.Queue = queue.Queue()
+    split = SimpleNamespace(mode="split", split_x=0.5)
+    publish.put(((5, 1, 1, 1, 0, split, 0, len(ring), ring, Path("x")), "e1"))
+    publish.put(None)
+    hw._e1_publish_loop(publish)
+    assert int(hw._latest_rgb[0, 0, 0]) == 11 and int(hw._latest_rgb[0, 1919, 0]) == 201
+    publish.put(((6, 1, 2, 1, 0, split, 0, len(ring), ring, Path("x")), "e0"))
+    publish.put(None)
+    hw._e1_publish_loop(publish)
+    assert int(hw._latest_rgb[0, 1919, 0]) == 12 and hw.last_output_mode == "e0"
+    assert released == [1, 2]
+
+
+def test_stream_stats_reports_output_rate_not_engine_rate(monkeypatch) -> None:
+    frames = deque((i * 2, i * 33_333_333, i * 33_333_333 + 2_000_000) for i in range(1, 101))
+    monkeypatch.setattr(lgw, "STREAM_FRAMES", frames)
+    monkeypatch.setattr(lgw, "ENCODE_DONE_NS", deque(i * 33_333_333 for i in range(100)))
+    monkeypatch.setattr(lgw, "ENCODE_TIMES_MS", deque([3.0] * 100))
+    s = lgw.stream_stats()
+    assert 29.9 < s["stream_fps"] < 30.1
+    assert s["stream_frame_gaps"] == 99, "every other engine frame missing is visible"
+    assert s["capture_to_track_p99_ms"] == 2.0 and s["encode_p99_ms"] == 3.0

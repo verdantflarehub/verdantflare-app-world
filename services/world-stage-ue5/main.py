@@ -545,6 +545,9 @@ def create_stage_runtime_app(
                 "live_enhanced_frames": snap.get("live_enhanced_frames"),
                 "ue_gpu_ms_source": snap.get("ue_gpu_ms_source"),
                 "last_frame_id": int(bus._frame_seq),
+                # Send-side stream timing (T3.3-r4): output frame rate as handed to the encoder,
+                # distinct from the engine frame rate in "fps".
+                **_lgw.stream_stats(),
             }
 
     @app.get("/internal/v1/stage/camera-samples")

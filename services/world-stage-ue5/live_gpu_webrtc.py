@@ -13,6 +13,7 @@ import io
 import json
 import math
 import os
+import queue
 try:
     import pwd
 except ImportError:  # pragma: no cover - Windows local test runner
@@ -149,6 +150,45 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
         got += r
     return bytes(buf)
 ENCODE_TIMES_MS: "deque[float]" = None  # type: ignore[assignment]
+# Per-frame send-side timing (T3.3-r4): (frame_id, engine_ready_ns, track_recv_ns) for every frame the
+# WebRTC track hands to the encoder, and the monotonic-raw time each encode finished. These give the
+# stream (not engine) frame rate and show where inter-frame jitter enters.
+STREAM_FRAMES: "deque[tuple[int, int, int]]" = None  # type: ignore[assignment]
+ENCODE_DONE_NS: "deque[int]" = None  # type: ignore[assignment]
+
+
+def _pct(values: list[float], p: float) -> float | None:
+    if not values:
+        return None
+    v = sorted(values)
+    return round(v[min(len(v) - 1, max(0, math.ceil(p / 100.0 * len(v)) - 1))], 3)
+
+
+def stream_stats() -> dict[str, Any]:
+    """Send-side stream telemetry over the last window: what the encoder actually got and emitted."""
+    frames = list(STREAM_FRAMES or [])
+    done = list(ENCODE_DONE_NS or [])
+    enc = list(ENCODE_TIMES_MS or [])
+    out: dict[str, Any] = {"stream_window": len(frames)}
+    if len(frames) >= 2:
+        iv = [(b[2] - a[2]) / 1e6 for a, b in zip(frames, frames[1:])]
+        src = [(b[1] - a[1]) / 1e6 for a, b in zip(frames, frames[1:])]
+        span = sum(iv)
+        out.update({
+            "stream_fps": round(1000.0 * len(iv) / span, 2) if span > 0 else 0.0,
+            "stream_interval_p50_ms": _pct(iv, 50), "stream_interval_p99_ms": _pct(iv, 99),
+            "stream_interval_max_ms": round(max(iv), 3),
+            "stream_source_interval_p99_ms": _pct(src, 99),
+            "stream_frame_gaps": sum(max(0, b[0] - a[0] - 1) for a, b in zip(frames, frames[1:])),
+            "capture_to_track_p50_ms": _pct([(f[2] - f[1]) / 1e6 for f in frames], 50),
+            "capture_to_track_p99_ms": _pct([(f[2] - f[1]) / 1e6 for f in frames], 99),
+        })
+    if len(done) >= 2:
+        div = [(b - a) / 1e6 for a, b in zip(done, done[1:])]
+        out.update({"encoded_interval_p99_ms": _pct(div, 99), "encoded_interval_max_ms": round(max(div), 3)})
+    if enc:
+        out.update({"encode_p50_ms": _pct(enc, 50), "encode_p99_ms": _pct(enc, 99)})
+    return out
 
 
 def monotonic_raw_ns() -> int:
@@ -158,11 +198,13 @@ def monotonic_raw_ns() -> int:
 
 def install_encode_timer() -> None:
     """Wrap aiortc's video encoders so encode_ms telemetry is measured, not assumed."""
-    global ENCODE_TIMES_MS
+    global ENCODE_TIMES_MS, STREAM_FRAMES, ENCODE_DONE_NS
     from collections import deque
     if ENCODE_TIMES_MS is not None:
         return
-    ENCODE_TIMES_MS = deque(maxlen=240)
+    ENCODE_TIMES_MS = deque(maxlen=600)
+    STREAM_FRAMES = deque(maxlen=600)
+    ENCODE_DONE_NS = deque(maxlen=600)
     try:
         from aiortc.codecs import h264, vpx
     except ImportError:  # pragma: no cover - aiortc absent in unit-test env
@@ -178,6 +220,7 @@ def install_encode_timer() -> None:
                 return _orig(self, frame, force_keyframe)
             finally:
                 ENCODE_TIMES_MS.append((time.perf_counter() - t0) * 1000.0)
+                ENCODE_DONE_NS.append(monotonic_raw_ns())
         timed._vf_timed = True  # type: ignore[attr-defined]
         cls.encode = timed
 
@@ -310,7 +353,6 @@ class LiveHardwareController:
         self._latest_engine_ready_ns: int = 0
         self._latest_applied_seq: int = 0
         self._seq_first_frame: dict[int, int] = {}
-        self._enhancer_busy = threading.Event()
         self._v4_sock: socket.socket | None = None
         self.last_output_mode = "e0"
         self._scheduled: list[tuple[int, Any]] = []
@@ -708,112 +750,165 @@ class LiveHardwareController:
         meta = VFFrameMeta()
         with bus.shm_path.open("r+b") as fp, mmap.mmap(fp.fileno(), 0) as ring:
             address = ctypes.addressof(ctypes.c_char.from_buffer(ring))
-            while not self._stop_pump.is_set():
-                proc = self.ue5_proc
-                if proc is None or proc.poll() is not None:
-                    with state_lock:
-                        active_session["runtime_events"].append({
-                            "type": "process.exited", "exit_code": proc.returncode if proc else -1,
-                            "reason": "UE_PROCESS_EXITED",
-                        })
-                    return
-                with state_lock:
-                    want_e1 = (bus.spec.mode in {"on", "split"} and not bus.degraded_bypass and bus.enhancer_available)
-                claim = want_e1 and not self._enhancer_busy.is_set()
-                if claim:
-                    # vf_bus_claim_frame: slot index (0..2) on success, -2 = no frame, -1 = bad header.
-                    code = self._claim_frame(address, len(ring), generation, meta.frame_id, rgba.ctypes.data,
-                                             rgba.nbytes, ctypes.byref(meta))
-                    got_frame, bad_header, slot = bus_frame_code(True, code)
-                else:
-                    # vf_bus_read_frame: 1 = frame copied and slot freed, 0 = no frame, -1 = bad header.
-                    code = self._read_frame(address, len(ring), generation, meta.frame_id, rgba.ctypes.data,
-                                            None, None, rgba.nbytes, ctypes.byref(meta))
-                    got_frame, bad_header, slot = bus_frame_code(False, code)
-                if bad_header:
-                    with state_lock:
-                        active_session["runtime_events"].append({
-                            "type": "process.exited", "exit_code": -1, "reason": "INVALID_FRAME_BUS_HEADER",
-                        })
-                    return
-                if not got_frame:
-                    self._stop_pump.wait(0.001)
-                    continue
-                fid, ready = meta.frame_id, meta.ready_ns
-                with state_lock:
-                    if bus.sealing:
-                        if slot >= 0:
-                            self._release_slot(address, len(ring), slot)
-                        return
-                    if claim and not (meta.depth_format and meta.mv_format):
-                        bus.inject_sidecar_crash("ENGINE_DEPTH_AND_MOTION_UNAVAILABLE")
-                        self._release_slot(address, len(ring), slot)
-                        slot, claim, want_e1 = -1, False, False
-                    bus.record_engine_frame(fid, ready, monotonic_raw_ns(), ue_gpu_ms=meta.ue_gpu_ms or None)
-                    spec = bus.spec
-                if claim:
-                    self._enhancer_busy.set()
-                    job = (fid, ready, slot, rgba.copy(), int(meta.mv_encoding), int(meta.history_reset), spec,
-                           address, len(ring), ring, bus.shm_path)
-                    threading.Thread(target=self._enhance_slot, args=(job, active_session, state_lock), daemon=True).start()
-                published = want_e1  # E1 frames are published by the worker; skipped frames are dropped
-                with self._lock:
-                    if not published:
-                        self._latest_rgb = rgba[..., :3].copy()
-                        self._latest_frame_id = fid
-                        self._latest_timestamp_ns = ready
-                    self._latest_engine_frame_id = fid
-                    self._latest_engine_ready_ns = ready
-                    self._latest_applied_seq = max(self._latest_applied_seq, int(meta.applied_command_seq))
-                    if meta.applied_command_seq and int(meta.applied_command_seq) not in self._seq_first_frame:
-                        self._seq_first_frame[int(meta.applied_command_seq)] = fid
-                    due = [fn for target, fn in self._scheduled if target <= fid]
-                    self._scheduled = [(t, fn) for t, fn in self._scheduled if t > fid]
-                for fn in due:
-                    threading.Thread(target=self._run_scheduled, args=(fn, active_session, state_lock), daemon=True).start()
-
-    def _enhance_slot(self, job: tuple, active_session: dict[str, Any], state_lock: threading.RLock) -> None:
-        fid, ready, slot, rgba, mv_encoding, reset, spec, address, ring_bytes, ring, ring_path = job
-        bus = active_session["bus"]
-        t0 = time.perf_counter()
-        out_rgb = rgba[..., :3]
-        try:
-            enhanced = None
+            # E1 pipeline (T3.3-r4): one claimed frame may wait while the daemon works on the previous
+            # one; while that queue is full the pump leaves new frames in the ring instead of discarding
+            # them, so the daemon is never idle waiting for the pump and no engine frame is thrown away.
+            pending: "queue.Queue[tuple]" = queue.Queue(maxsize=1)
+            publish: "queue.Queue[tuple | None]" = queue.Queue()
+            stop = threading.Event()
+            workers = [
+                threading.Thread(target=self._e1_daemon_loop, args=(pending, publish, stop, active_session, state_lock),
+                                 name="vf-e1-daemon", daemon=True),
+                threading.Thread(target=self._e1_publish_loop, args=(publish,), name="vf-e1-publish", daemon=True),
+            ]
+            for t in workers:
+                t.start()
             try:
-                if self._v4_sock is None:
-                    self._v4_sock = dlss5_v4_attach(ring_path)
-                t_send = time.perf_counter()
-                gpu_ms, _ = dlss5_v4_enhance(self._v4_sock, slot, passes=spec.passes, intensity=spec.intensity,
-                                             local_tone=spec.local_tone, local_structure=spec.local_structure,
-                                             history_reset=reset, has_depth=True, has_mv=True, mv_encoding=mv_encoding)
-                # The 22 ms rule bounds the enhancer's per-frame latency (request -> enhanced plane ready);
-                # composing the output for the encoder happens after it.
-                wall_ms = (time.perf_counter() - t_send) * 1000.0
-                offset = slot * VF_SLOT_BYTES + 4096 + 3 * VF_PLANE_BYTES
-                enhanced = np.frombuffer(ring, np.uint8, VF_PLANE_BYTES, offset).reshape(1080, 1920, 4).copy()[..., :3]
-                mode = bus.record_live_enhancement(fid, ok=True, wall_ms=wall_ms, gpu_ms=gpu_ms)
-            except RuntimeError:
-                mode = bus.record_live_enhancement(fid, ok=False, wall_ms=0.0, error="NGX_EVAL_ERROR")
-            except (OSError, ValueError):
-                self._close_v4()
+                self._pump_frames(bus, generation, rgba, meta, ring, address, pending, active_session, state_lock)
+            finally:
+                stop.set()
+                for t in workers:
+                    t.join(timeout=2.0)
+
+    def _pump_frames(self, bus: Any, generation: int, rgba: np.ndarray, meta: "VFFrameMeta", ring: mmap.mmap,
+                     address: int, pending: "queue.Queue[tuple]", active_session: dict[str, Any],
+                     state_lock: threading.RLock) -> None:
+        while not self._stop_pump.is_set():
+            proc = self.ue5_proc
+            if proc is None or proc.poll() is not None:
                 with state_lock:
-                    bus.inject_sidecar_crash("SIDECAR_EXITED")
-                mode = "e0"
-            if mode == "e1" and enhanced is not None:
-                if spec.mode == "split":
-                    cut = int(round(max(0.0, min(1.0, spec.split_x)) * 1920))
-                    out_rgb = np.concatenate([rgba[:, :cut, :3], enhanced[:, cut:]], axis=1)
-                else:
-                    out_rgb = enhanced
+                    active_session["runtime_events"].append({
+                        "type": "process.exited", "exit_code": proc.returncode if proc else -1,
+                        "reason": "UE_PROCESS_EXITED",
+                    })
+                return
+            with state_lock:
+                want_e1 = (bus.spec.mode in {"on", "split"} and not bus.degraded_bypass and bus.enhancer_available)
+            if want_e1 and pending.full():
+                # Daemon busy and one frame already queued: leave new frames in the ring.
+                self._stop_pump.wait(0.0005)
+                continue
+            claim = want_e1
+            if claim:
+                # vf_bus_claim_frame: slot index (0..2) on success, -2 = no frame, -1 = bad header.
+                code = self._claim_frame(address, len(ring), generation, meta.frame_id, rgba.ctypes.data,
+                                         rgba.nbytes, ctypes.byref(meta))
+                got_frame, bad_header, slot = bus_frame_code(True, code)
+            else:
+                # vf_bus_read_frame: 1 = frame copied and slot freed, 0 = no frame, -1 = bad header.
+                code = self._read_frame(address, len(ring), generation, meta.frame_id, rgba.ctypes.data,
+                                        None, None, rgba.nbytes, ctypes.byref(meta))
+                got_frame, bad_header, slot = bus_frame_code(False, code)
+            if bad_header:
+                with state_lock:
+                    active_session["runtime_events"].append({
+                        "type": "process.exited", "exit_code": -1, "reason": "INVALID_FRAME_BUS_HEADER",
+                    })
+                return
+            if not got_frame:
+                self._stop_pump.wait(0.001)
+                continue
+            fid, ready = meta.frame_id, meta.ready_ns
+            with state_lock:
+                if bus.sealing:
+                    if slot >= 0:
+                        self._release_slot(address, len(ring), slot)
+                    return
+                if claim and not (meta.depth_format and meta.mv_format):
+                    bus.inject_sidecar_crash("ENGINE_DEPTH_AND_MOTION_UNAVAILABLE")
+                    self._release_slot(address, len(ring), slot)
+                    slot, claim, want_e1 = -1, False, False
+                bus.record_engine_frame(fid, ready, monotonic_raw_ns(), ue_gpu_ms=meta.ue_gpu_ms or None)
+                spec = bus.spec
+            if claim:
+                pending.put_nowait((fid, ready, slot, int(meta.mv_encoding), int(meta.history_reset), spec,
+                                    address, len(ring), ring, bus.shm_path))
+            published = claim  # claimed frames are published by the E1 publish thread
             with self._lock:
-                if fid > self._latest_frame_id:
-                    self._latest_rgb = np.ascontiguousarray(out_rgb)
+                if not published:
+                    self._latest_rgb = rgba[..., :3].copy()
                     self._latest_frame_id = fid
                     self._latest_timestamp_ns = ready
-                    self.last_output_mode = mode
+                self._latest_engine_frame_id = fid
+                self._latest_engine_ready_ns = ready
+                self._latest_applied_seq = max(self._latest_applied_seq, int(meta.applied_command_seq))
+                if meta.applied_command_seq and int(meta.applied_command_seq) not in self._seq_first_frame:
+                    self._seq_first_frame[int(meta.applied_command_seq)] = fid
+                due = [fn for target, fn in self._scheduled if target <= fid]
+                self._scheduled = [(t, fn) for t, fn in self._scheduled if t > fid]
+            for fn in due:
+                threading.Thread(target=self._run_scheduled, args=(fn, active_session, state_lock), daemon=True).start()
+
+    def _e1_daemon_loop(self, pending: "queue.Queue[tuple]", publish: "queue.Queue[tuple | None]",
+                        stop: threading.Event, active_session: dict[str, Any], state_lock: threading.RLock) -> None:
+        """Send claimed slots to the DLSS daemon back to back; hand results to the publish thread."""
+        bus = active_session["bus"]
+        try:
+            while True:
+                try:
+                    job = pending.get(timeout=0.05)
+                except queue.Empty:
+                    if stop.is_set():
+                        return
+                    continue
+                fid, ready, slot, mv_encoding, reset, spec, address, ring_bytes, ring, ring_path = job
+                try:
+                    if self._v4_sock is None:
+                        self._v4_sock = dlss5_v4_attach(ring_path)
+                    t_send = time.perf_counter()
+                    gpu_ms, _ = dlss5_v4_enhance(self._v4_sock, slot, passes=spec.passes, intensity=spec.intensity,
+                                                 local_tone=spec.local_tone, local_structure=spec.local_structure,
+                                                 history_reset=reset, has_depth=True, has_mv=True,
+                                                 mv_encoding=mv_encoding)
+                    # The 22 ms rule bounds the enhancer's per-frame latency (request -> enhanced plane
+                    # ready); queueing before the request and composing after it are not part of it.
+                    wall_ms = (time.perf_counter() - t_send) * 1000.0
+                    mode = bus.record_live_enhancement(fid, ok=True, wall_ms=wall_ms, gpu_ms=gpu_ms)
+                except RuntimeError:
+                    mode = bus.record_live_enhancement(fid, ok=False, wall_ms=0.0, error="NGX_EVAL_ERROR")
+                except (OSError, ValueError):
+                    self._close_v4()
+                    with state_lock:
+                        bus.inject_sidecar_crash("SIDECAR_EXITED")
+                    mode = "e0"
+                publish.put((job, mode))
         finally:
-            self._release_slot(address, ring_bytes, slot)
-            self._enhancer_busy.clear()
+            publish.put(None)
+
+    def _e1_publish_loop(self, publish: "queue.Queue[tuple | None]") -> None:
+        """Compose the output frame straight from the held ring slot, publish it, free the slot."""
+        while True:
+            item = publish.get()
+            if item is None:
+                return
+            (fid, ready, slot, _mv, _reset, spec, address, ring_bytes, ring, _path), mode = item
+            try:
+                base = slot * VF_SLOT_BYTES + 4096
+                color = np.frombuffer(ring, np.uint8, VF_PLANE_BYTES, base).reshape(1080, 1920, 4)
+                if mode == "e1":
+                    enhanced = np.frombuffer(ring, np.uint8, VF_PLANE_BYTES,
+                                             base + 3 * VF_PLANE_BYTES).reshape(1080, 1920, 4)
+                    if spec.mode == "split":
+                        cut = int(round(max(0.0, min(1.0, spec.split_x)) * 1920))
+                        out_rgb = np.concatenate([color[:, :cut, :3], enhanced[:, cut:, :3]], axis=1)
+                    else:
+                        out_rgb = np.ascontiguousarray(enhanced[..., :3])
+                else:
+                    out_rgb = np.ascontiguousarray(color[..., :3])
+                del color
+                with self._lock:
+                    if fid > self._latest_frame_id:
+                        self._latest_rgb = out_rgb
+                        self._latest_frame_id = fid
+                        self._latest_timestamp_ns = ready
+                        self.last_output_mode = mode
+            except (ValueError, BufferError):
+                pass  # ring already unmapped at session end
+            finally:
+                try:
+                    self._release_slot(address, ring_bytes, slot)
+                except Exception:  # noqa: BLE001 - ring gone at session end
+                    pass
 
     def _close_v4(self) -> None:
         sock, self._v4_sock = self._v4_sock, None
@@ -938,6 +1033,8 @@ class LiveWebRTCManager:
                             self._last_id = hw._latest_frame_id
                             rgb = hw._latest_rgb
                             captured_ns = hw._latest_timestamp_ns
+                            if STREAM_FRAMES is not None:
+                                STREAM_FRAMES.append((self._last_id, captured_ns, monotonic_raw_ns()))
                             break
                     await asyncio.sleep(0.002)
                 if self._origin_ns is None:
