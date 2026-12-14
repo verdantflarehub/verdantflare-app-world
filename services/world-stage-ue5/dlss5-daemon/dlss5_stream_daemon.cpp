@@ -180,6 +180,7 @@ static PFN_vkQueueWaitIdle pQueueWaitIdle;
 static PFN_vkCmdPipelineBarrier pBarrier;
 static PFN_vkCmdCopyBufferToImage pCopyB2I;
 static PFN_vkCmdCopyImageToBuffer pCopyI2B;
+static PFN_vkCmdCopyImage pCopyImg;
 
 struct ResolutionCtx {
     uint32_t W = 0, H = 0;
@@ -562,6 +563,7 @@ int main(int, char**) {
     pBarrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(g_gdpa(g_dev, "vkCmdPipelineBarrier"));
     pCopyB2I = reinterpret_cast<PFN_vkCmdCopyBufferToImage>(g_gdpa(g_dev, "vkCmdCopyBufferToImage"));
     pCopyI2B = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(g_gdpa(g_dev, "vkCmdCopyImageToBuffer"));
+    pCopyImg = reinterpret_cast<PFN_vkCmdCopyImage>(g_gdpa(g_dev, "vkCmdCopyImage"));
 
     wchar_t wdir[MAX_PATH]; GetModuleFileNameW(nullptr, wdir, MAX_PATH); wchar_t* slash = wcsrchr(wdir, L'\\'); if (slash) *slash = 0;
     std::wstring dllPath = std::wstring(wdir) + L"\\nvngx_dlssnr.dll";
@@ -783,6 +785,13 @@ int main(int, char**) {
             VkCommandBufferBeginInfo bi{}; bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             VkBufferImageCopy copy{}; copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}; copy.imageExtent = {W, H, 1};
 
+            // One command buffer, one submit, one wait for all passes: upload color, evaluate, and for
+            // 2-Pass copy pass-1 output to the input image on the GPU (no host round trip), then read back.
+            pBeginCmd(g_cmd, &bi);
+            barrierImg(ctx->imgC, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            pCopyB2I(g_cmd, ctx->staging, ctx->imgC, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+            barrierImg(ctx->imgC, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            barrierImg(ctx->imgO, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
             for (uint32_t p = 0; p < passes; ++p) {
                 NVSDK_NGX_Parameter* prm = (p == 0) ? ctx->params1 : ctx->params2;
                 NVSDK_NGX_Handle* hnd = (p == 0) ? ctx->handle1 : ctx->handle2;
@@ -794,29 +803,26 @@ int main(int, char**) {
                 prm->Set("DLSSNR.LocalStructureStrength", structure);
                 prm->Set("DLSSNR.Style", 0u);
                 prm->Set("DLSSNR.UseAutoMask", 0u);
-
-                pBeginCmd(g_cmd, &bi);
-                barrierImg(ctx->imgC, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-                pCopyB2I(g_cmd, ctx->staging, ctx->imgC, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-                barrierImg(ctx->imgC, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                barrierImg(ctx->imgO, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-                pEndCmd(g_cmd);
-                VkSubmitInfo si1{}; si1.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; si1.commandBufferCount = 1; si1.pCommandBuffers = &g_cmd;
-                pQueueSubmit(g_queue, 1, &si1, VK_NULL_HANDLE);
-                pQueueWaitIdle(g_queue);
-
-                pBeginCmd(g_cmd, &bi);
                 unsigned evr = g_eval(g_cmd, hnd, prm, nullptr);
-                if (!NGX_SUCCEED(evr)) {
-                    status = evr;
-                    pEndCmd(g_cmd);
-                    break;
+                if (!NGX_SUCCEED(evr)) { status = evr; break; }
+                if (p + 1 < passes) {
+                    barrierImg(ctx->imgO, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                    barrierImg(ctx->imgC, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                    VkImageCopy ic{}; ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}; ic.dstSubresource = ic.srcSubresource;
+                    ic.extent = {W, H, 1};
+                    pCopyImg(g_cmd, ctx->imgO, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ctx->imgC, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+                    barrierImg(ctx->imgC, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                    barrierImg(ctx->imgO, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
                 }
+            }
+            if (status == 0) {
                 barrierImg(ctx->imgO, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                 pCopyI2B(g_cmd, ctx->imgO, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ctx->staging, 1, &copy);
-                pEndCmd(g_cmd);
-                VkSubmitInfo si2{}; si2.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; si2.commandBufferCount = 1; si2.pCommandBuffers = &g_cmd;
-                pQueueSubmit(g_queue, 1, &si2, VK_NULL_HANDLE);
+            }
+            pEndCmd(g_cmd);
+            {
+                VkSubmitInfo si1{}; si1.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; si1.commandBufferCount = 1; si1.pCommandBuffers = &g_cmd;
+                pQueueSubmit(g_queue, 1, &si1, VK_NULL_HANDLE);
                 pQueueWaitIdle(g_queue);
             }
             QueryPerformanceCounter(&tB);
