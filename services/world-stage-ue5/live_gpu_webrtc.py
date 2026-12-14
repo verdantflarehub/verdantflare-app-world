@@ -24,6 +24,7 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -155,6 +156,11 @@ ENCODE_TIMES_MS: "deque[float]" = None  # type: ignore[assignment]
 # stream (not engine) frame rate and show where inter-frame jitter enters.
 STREAM_FRAMES: "deque[tuple[int, int, int]]" = None  # type: ignore[assignment]
 ENCODE_DONE_NS: "deque[int]" = None  # type: ignore[assignment]
+# Monotonic-raw time each video frame's last RTP packet (marker bit) left the DTLS transport.
+SENT_MARKER_NS: "deque[int]" = None  # type: ignore[assignment]
+# The pump, E1 daemon/publish threads and the aiortc event loop share the GIL; the default 5 ms
+# switch interval lets one of them delay the packet sender by several milliseconds per frame.
+GIL_SWITCH_INTERVAL_S = float(os.environ.get("VF_GIL_SWITCH_INTERVAL_S", "0.001"))
 
 
 def _pct(values: list[float], p: float) -> float | None:
@@ -186,6 +192,13 @@ def stream_stats() -> dict[str, Any]:
     if len(done) >= 2:
         div = [(b - a) / 1e6 for a, b in zip(done, done[1:])]
         out.update({"encoded_interval_p99_ms": _pct(div, 99), "encoded_interval_max_ms": round(max(div), 3)})
+    sent = list(SENT_MARKER_NS or [])
+    if len(sent) >= 2:
+        siv = [(b - a) / 1e6 for a, b in zip(sent, sent[1:])]
+        out.update({"sent_fps": round(1000.0 * len(siv) / sum(siv), 2) if sum(siv) > 0 else 0.0,
+                    "sent_interval_p50_ms": _pct(siv, 50), "sent_interval_p99_ms": _pct(siv, 99),
+                    "sent_interval_max_ms": round(max(siv), 3)})
+    out["gil_switch_interval_s"] = sys.getswitchinterval()
     if enc:
         out.update({"encode_p50_ms": _pct(enc, 50), "encode_p99_ms": _pct(enc, 99)})
     return out
@@ -198,13 +211,30 @@ def monotonic_raw_ns() -> int:
 
 def install_encode_timer() -> None:
     """Wrap aiortc's video encoders so encode_ms telemetry is measured, not assumed."""
-    global ENCODE_TIMES_MS, STREAM_FRAMES, ENCODE_DONE_NS
+    global ENCODE_TIMES_MS, STREAM_FRAMES, ENCODE_DONE_NS, SENT_MARKER_NS
     from collections import deque
     if ENCODE_TIMES_MS is not None:
         return
     ENCODE_TIMES_MS = deque(maxlen=600)
     STREAM_FRAMES = deque(maxlen=600)
     ENCODE_DONE_NS = deque(maxlen=600)
+    SENT_MARKER_NS = deque(maxlen=600)
+    if GIL_SWITCH_INTERVAL_S > 0:
+        sys.setswitchinterval(GIL_SWITCH_INTERVAL_S)
+    try:
+        from aiortc.rtcdtlstransport import RTCDtlsTransport
+        if not getattr(RTCDtlsTransport._send_rtp, "_vf_timed", False):
+            orig_send = RTCDtlsTransport._send_rtp
+
+            async def send_rtp(self, data, _orig=orig_send):
+                await _orig(self, data)
+                # RTP (not RTCP: payload types 200-207 sit in the marker+PT byte) with marker = frame end.
+                if len(data) > 1 and data[1] & 0x80 and not 192 <= data[1] <= 223:
+                    SENT_MARKER_NS.append(monotonic_raw_ns())
+            send_rtp._vf_timed = True  # type: ignore[attr-defined]
+            RTCDtlsTransport._send_rtp = send_rtp
+    except ImportError:  # pragma: no cover - aiortc absent in unit-test env
+        pass
     try:
         from aiortc.codecs import h264, vpx
     except ImportError:  # pragma: no cover - aiortc absent in unit-test env
@@ -1039,7 +1069,9 @@ class LiveWebRTCManager:
                     await asyncio.sleep(0.002)
                 if self._origin_ns is None:
                     self._origin_ns = captured_ns
-                frame = av.VideoFrame.from_ndarray(rgb, format="rgb24")
+                # The 6 MB RGB copy into an AVFrame runs off the event loop so packet sending is not held.
+                frame = await asyncio.get_running_loop().run_in_executor(
+                    None, lambda: av.VideoFrame.from_ndarray(rgb, format="rgb24"))
                 frame.pts = (captured_ns - self._origin_ns) * 90000 // 1000000000
                 frame.time_base = Fraction(1, 90000)
                 return frame
