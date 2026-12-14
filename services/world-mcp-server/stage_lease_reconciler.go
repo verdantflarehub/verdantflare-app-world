@@ -119,7 +119,7 @@ func (cp *StageControlPlane) stepPrepare(ctx context.Context, s StageSession) er
 	if cp.CookBase != nil {
 		// Fixed Cook inputs (mother project + PSO recordings) are fetched by
 		// Artifact version under the requesting user's authority before Cook.
-		state, reason := cp.CookBase.Ensure(Authority{UserID: s.RequestedBy, OrganizationID: s.OrganizationID, RequestID: "stage-cook-base-" + s.SessionID})
+		state, reason := cp.CookBase.Ensure(Authority{UserID: s.RequestedBy, OrganizationID: s.OrganizationID})
 		if state != "ready" {
 			_, _, err := cp.mutateCAS(ctx, s, func(n *StageSession) error {
 				if state == "failed" {

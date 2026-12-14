@@ -5,9 +5,12 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -152,5 +155,40 @@ func TestParseStageCookBaseDisabledAndInvalid(t *testing.T) {
 	}
 	if _, err := ParseStageCookBase("/x", `{"project_id":"p"}`, nil); err == nil {
 		t.Fatal("incomplete config accepted")
+	}
+}
+
+type authCapturingArtifacts struct {
+	*fakeArtifacts
+	mu    sync.Mutex
+	auths []Authority
+}
+
+func (a *authCapturingArtifacts) DownloadContent(ctx context.Context, auth Authority, ref ContentRef, p, r string, w io.Writer, max int64) (int64, error) {
+	a.mu.Lock()
+	a.auths = append(a.auths, auth)
+	a.mu.Unlock()
+	return a.fakeArtifacts.DownloadContent(ctx, auth, ref, p, r, w, max)
+}
+
+func TestStageCookBaseSendsValidRequestIDs(t *testing.T) {
+	gz, tarSHA := buildTarGz(t, map[string]string{"BistroStagePoC.uproject": "{}"}, nil)
+	recs := buildZip(t, map[string]string{"A.rec.upipelinecache": "r1"})
+	b, arts := testCookBase(t, gz, tarSHA, recs)
+	capture := &authCapturingArtifacts{fakeArtifacts: arts}
+	b.Artifacts = capture
+	if st, reason := waitCookBase(t, b); st != "ready" {
+		t.Fatalf("state %s %s", st, reason)
+	}
+	if len(capture.auths) != 2 {
+		t.Fatalf("downloads %d", len(capture.auths))
+	}
+	for _, a := range capture.auths {
+		if !validUUID(a.RequestID) || a.UserID != "u" || a.OrganizationID != "o" {
+			t.Fatalf("download authority %+v", a)
+		}
+	}
+	if capture.auths[0].RequestID == capture.auths[1].RequestID {
+		t.Fatal("request IDs reused across downloads")
 	}
 }

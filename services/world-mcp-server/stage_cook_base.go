@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // StageCookBaseInput pins one Studio Artifact version used as a fixed Cook input.
@@ -178,6 +180,8 @@ func (b *StageCookBase) download(ctx context.Context, auth Authority, in StageCo
 		return errors.New("temp file failed")
 	}
 	h := sha256.New()
+	// Artifact requires X-Request-Id to be a UUID; mint one per download.
+	auth.RequestID = uuid.Must(uuid.NewV7()).String()
 	_, derr := b.Artifacts.DownloadContent(ctx, auth, in.Ref, b.Config.ProjectID, "", io.MultiWriter(f, h), in.MaxBytes)
 	cerr := f.Close()
 	if derr != nil {
