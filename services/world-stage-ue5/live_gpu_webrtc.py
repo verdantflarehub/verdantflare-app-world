@@ -50,6 +50,12 @@ PSO_FILE_CACHE_INI = (
     # 60 fps leaves GPU time for the E1 NGX pass (S2 requires >= 30); uncapped UE ran ~200 fps.
     "t.MaxFPS=60\n"
 )
+# GameUserSettings re-applies FrameRateLimit to t.MaxFPS at startup with higher priority than
+# [SystemSettings], so the 60 fps cap must also live here (observed on 0.1.14: ~160 fps uncapped).
+GAME_USER_SETTINGS_INI = (
+    "[/Script/Engine.GameUserSettings]\n"
+    "FrameRateLimit=60.000000\n"
+)
 # The runtime stamps vf.Stage.* console variables over Remote Control (loopback only).
 REMOTE_CONTROL_INI = (
     "[/Script/RemoteControlCommon.RemoteControlSettings]\n"
@@ -102,6 +108,9 @@ def dlss5_v4_attach(ring_path: Path, port: int = 19502, timeout: float = 5.0) ->
     if struct.unpack("<I", _recv_exact(sock, 4))[0] != 1:
         sock.close()
         raise ConnectionError("dlss5 daemon could not map the Frame Bus ring")
+    # A healthy enhancement takes ~13-20 ms; a stalled daemon must not keep the ring slot (the
+    # exporter skips frame N when slot N % 3 is busy, which cost a third of E0 frames on 0.1.14).
+    sock.settimeout(0.25)
     return sock
 
 
@@ -349,6 +358,7 @@ class LiveHardwareController:
         config_dir.mkdir(parents=True)
         (config_dir / "Engine.ini").write_text(PSO_FILE_CACHE_INI, encoding="utf-8")
         (config_dir / "RemoteControl.ini").write_text(REMOTE_CONTROL_INI, encoding="utf-8")
+        (config_dir / "GameUserSettings.ini").write_text(GAME_USER_SETTINGS_INI, encoding="utf-8")
         for chunk, digest in chunks.items():
             staged = paks / chunk.name
             shutil.copyfile(chunk, staged)
@@ -380,7 +390,7 @@ class LiveHardwareController:
                 pw = pwd.getpwnam("ubuntu")
                 os.chown(ring, pw.pw_uid, pw.pw_gid)
                 for folder in (user_dir, paks.parent, paks, config_dir.parent, config_dir, config_dir / "Engine.ini",
-                               config_dir / "RemoteControl.ini"):
+                               config_dir / "RemoteControl.ini", config_dir / "GameUserSettings.ini"):
                     os.chown(folder, pw.pw_uid, pw.pw_gid)
                 Path("/tmp/vf-ue5-home").mkdir(parents=True, exist_ok=True)
                 os.chown("/tmp/vf-ue5-home", pw.pw_uid, pw.pw_gid)

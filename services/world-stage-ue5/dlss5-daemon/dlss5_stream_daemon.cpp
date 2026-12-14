@@ -401,24 +401,34 @@ static uint16_t floatToHalf(float f) {
 
 // UE5 GBufferVelocity (R16G16 UNORM, VELOCITY_ENCODE_GAMMA) -> NGX motion in pixels, prev - cur.
 // V = cur_ndc - prev_ndc (y up); prev_px - cur_px = (-V.x * W/2, +V.y * H/2). Unwritten (x == 0) -> 0.
-static void decodeUEVelocityToNGX(const uint32_t* raw, uint16_t* outRG16F, uint32_t W, uint32_t H) {
+static float decodeUEVelocityComponent(uint16_t e) {
     const float invDiv = 1.0f / (0.499f * 0.5f);
-    const float bias = 32767.0f / 65535.0f * invDiv;
-    const float hw = 0.5f * (float)W, hh = 0.5f * (float)H;
+    float v = (float)e / 65535.0f * invDiv - 32767.0f / 65535.0f * invDiv;
+    return v * fabsf(v) * 0.5f;  // VELOCITY_ENCODE_GAMMA
+}
+
+// UE5 GBufferVelocity (R16G16 UNORM, gamma encoded) -> NGX motion in pixels, prev - cur, as RG16F.
+// V = cur_ndc - prev_ndc (y up); prev_px - cur_px = (-V.x * W/2, +V.y * H/2). Unwritten (x == 0) -> 0.
+// Each channel is a 16-bit code, so two 64K lookup tables replace the per-pixel math (10 ms -> ~1 ms).
+static void decodeUEVelocityToNGX(const uint32_t* raw, uint16_t* outRG16F, uint32_t W, uint32_t H) {
+    static std::vector<uint16_t> lutX, lutY;
+    static uint32_t lutW = 0, lutH = 0;
+    if (lutW != W || lutH != H) {
+        lutX.resize(65536); lutY.resize(65536);
+        for (uint32_t e = 0; e < 65536; ++e) {
+            float v = decodeUEVelocityComponent((uint16_t)e);
+            lutX[e] = floatToHalf(-v * 0.5f * (float)W);
+            lutY[e] = floatToHalf(v * 0.5f * (float)H);
+        }
+        lutW = W; lutH = H;
+    }
+    const uint16_t* lx = lutX.data();
+    const uint16_t* ly = lutY.data();
     for (size_t i = 0, n = (size_t)W * H; i < n; ++i) {
         uint32_t texel = raw[i];
-        uint16_t ex = (uint16_t)(texel & 0xFFFFu), ey = (uint16_t)(texel >> 16);
-        float dx = 0.0f, dy = 0.0f;
-        if (ex != 0) {
-            float vx = (float)ex / 65535.0f * invDiv - bias;
-            float vy = (float)ey / 65535.0f * invDiv - bias;
-            vx = vx * fabsf(vx) * 0.5f;
-            vy = vy * fabsf(vy) * 0.5f;
-            dx = -vx * hw;
-            dy = vy * hh;
-        }
-        outRG16F[2 * i] = floatToHalf(dx);
-        outRG16F[2 * i + 1] = floatToHalf(dy);
+        uint16_t ex = (uint16_t)(texel & 0xFFFFu);
+        uint32_t packed = ex ? ((uint32_t)lx[ex] | ((uint32_t)ly[texel >> 16] << 16)) : 0u;
+        memcpy(outRG16F + 2 * i, &packed, 4);
     }
 }
 

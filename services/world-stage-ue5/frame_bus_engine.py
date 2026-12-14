@@ -561,6 +561,7 @@ class FrameBusCoordinator:
                     "enhancer_gpu_ms": (0.0 if self.spec.mode == "off" or self.degraded_bypass
                                         else (_percentile(sorted(self._enhancer_gpu_ms), 50) if self._enhancer_gpu_ms else None)),
                     "live_enhanced_frames": self.live_enhanced_frames,
+                    "enhancer_wall_ms": _percentile(sorted(self._enhancer_wall_ms), 50) if self._enhancer_wall_ms else None,
                     "bus_wait_ms": _percentile(sorted(self._bus_wait_ms), 50) if self._bus_wait_ms else None,
                     "encode_ms": None,
                     "dropped_frames": self.dropped_frames, "active_mode": self.spec.mode,
