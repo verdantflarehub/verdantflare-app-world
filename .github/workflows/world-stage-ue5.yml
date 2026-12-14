@@ -68,8 +68,9 @@ jobs:
           [[ "$RUNTIME_FILE_ID" =~ ^[A-Za-z0-9_-]{20,}$ ]] || exit 1
           b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
           key="$RUNNER_TEMP/gdrive-sa.pem"
-          umask 077
-          printf '%s' "$GDRIVE_SA_KEY_B64" | base64 -d | jq -r .private_key > "$key"
+          # Restrict only the key file; the runtime extraction below must keep
+          # the archive's own modes (a global umask 077 made every directory 0700).
+          ( umask 077; printf '%s' "$GDRIVE_SA_KEY_B64" | base64 -d | jq -r .private_key > "$key" )
           email="$(printf '%s' "$GDRIVE_SA_KEY_B64" | base64 -d | jq -r .client_email)"
           now="$(date +%s)"
           header="$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)"
@@ -93,6 +94,8 @@ jobs:
           [[ "$(gzip -dc "$archive" | sha256sum | cut -d' ' -f1)" == "$RUNTIME_TAR_SHA256" ]] || { echo "runtime tar digest mismatch"; exit 1; }
           gzip -dc "$archive" | tar --extract --directory "$RUNNER_TEMP/stage-runtime" --no-same-owner
           rm -f "$archive"
+          # The runtime drops to the ubuntu user: every directory must be traversable.
+          if find "$RUNNER_TEMP/stage-runtime" -type d ! -perm -0055 | grep -q .; then echo "runtime directories not world-traversable"; exit 1; fi
           test -x "$RUNNER_TEMP/stage-runtime/Linux/BistroStagePoC/Binaries/Linux/BistroStagePoC"
       - name: Build and publish versioned image
         uses: docker/build-push-action@v6

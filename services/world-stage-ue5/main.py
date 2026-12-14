@@ -337,7 +337,7 @@ def create_stage_runtime_app(
     shm_dir: Path | None = None,
     ngx_mount_dir: Path | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="world-stage-ue5-runtime", version="0.1.4")
+    app = FastAPI(title="world-stage-ue5-runtime", version="0.1.5")
     ws_root = workspace_dir or Path(os.environ.get("WORLD_STAGE_WORKSPACE", "/workspace"))
     ddc_root = ddc_dir or Path(os.environ.get("WORLD_STAGE_DDC_DIR", "/ddc"))
     shm_root = shm_dir or Path(os.environ.get("WORLD_STAGE_SHM_DIR", "/dev/shm"))
