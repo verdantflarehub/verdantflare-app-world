@@ -39,7 +39,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY VERSION pyproject.toml cook_runner.py import_stage_scene.py frame_bus_engine.py live_gpu_webrtc.py main.py /app/
+COPY VERSION pyproject.toml cook_runner.py import_stage_scene.py frame_bus_engine.py live_gpu_webrtc.py stage_rc.py main.py /app/
 COPY vf-frame-bus /app/vf-frame-bus
 COPY ue5-plugin /app/ue5-plugin
 

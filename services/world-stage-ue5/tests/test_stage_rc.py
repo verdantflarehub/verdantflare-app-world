@@ -144,3 +144,20 @@ def test_wait_frame_after_and_frame_scheduling(tmp_path):
     assert hw._scheduled and hw._scheduled[0][0] == 7
     hw.stop_all()
     assert hw._scheduled == [] and ran == []
+
+
+def test_images_copy_every_local_module_main_imports():
+    import ast
+    root = Path(__file__).resolve().parents[1]
+    local = {p.stem for p in root.glob("*.py")}
+    imported = set()
+    for node in ast.walk(ast.parse((root / "main.py").read_text(encoding="utf-8"))):
+        if isinstance(node, ast.ImportFrom) and node.module in local:
+            imported.add(node.module)
+        elif isinstance(node, ast.Import):
+            imported |= {a.name for a in node.names if a.name in local}
+    assert "stage_rc" in imported
+    for dockerfile in ("Dockerfile", "Dockerfile.replay"):
+        copied = " ".join(l for l in (root / dockerfile).read_text(encoding="utf-8").splitlines() if l.startswith("COPY"))
+        missing = sorted(m for m in imported if f"{m}.py" not in copied)
+        assert not missing, f"{dockerfile} does not copy {missing}"
