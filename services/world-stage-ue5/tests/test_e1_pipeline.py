@@ -100,11 +100,18 @@ def test_stream_stats_reports_output_rate_not_engine_rate(monkeypatch) -> None:
 
 def test_paced_sender_takes_frames_in_order_and_skips_only_when_behind() -> None:
     ms = 1_000_000
-    frames = deque([(1, "f1", 0), (2, "f2", 17 * ms), (3, "f3", 33 * ms)], maxlen=4)
+    frames = deque([(1, "f1", 0, 30), (2, "f2", 17 * ms, 30), (3, "f3", 33 * ms, 30)], maxlen=4)
     # 38 ms after frame 1: frames 2 and 3 both published, but only frame 2 is due (17 + 30 = 47 > 38).
-    assert lgw.next_output_frame(frames, 1, 38 * ms, 30)[0] == 2
+    assert lgw.next_output_frame(frames, 1, 38 * ms)[0] == 2
     # Far behind: frame 3 already due as well, so frame 2 is skipped.
-    assert lgw.next_output_frame(frames, 1, 70 * ms, 30)[0] == 3
-    assert lgw.next_output_frame(frames, 3, 70 * ms, 30) is None
+    assert lgw.next_output_frame(frames, 1, 70 * ms)[0] == 3
+    assert lgw.next_output_frame(frames, 3, 70 * ms) is None
     # Unpaced keeps the old latest-frame behaviour.
-    assert lgw.next_output_frame(frames, 1, 0, 0)[0] == 3
+    unpaced = deque([(1, "f1", 0, 0), (2, "f2", 17 * ms, 0)])
+    assert lgw.next_output_frame(unpaced, 0, 0)[0] == 2
+
+
+def test_pace_depends_on_output_mode_and_passes() -> None:
+    assert lgw.stream_pace_ms("e0", 2) == lgw.STREAM_PACE_E0_MS == 20
+    assert lgw.stream_pace_ms("e1", 1) == lgw.STREAM_PACE_MS == 30
+    assert lgw.stream_pace_ms("e1", 2) == lgw.STREAM_PACE_E1_2PASS_MS == 45

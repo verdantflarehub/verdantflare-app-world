@@ -163,7 +163,16 @@ SENT_MARKER_NS: "deque[int]" = None  # type: ignore[assignment]
 GIL_SWITCH_INTERVAL_S = float(os.environ.get("VF_GIL_SWITCH_INTERVAL_S", "0.001"))
 # Sender pacing (T3.3-r4): each frame is handed to the encoder at engine-ready time + this delay, so the
 # stream keeps the engine's cadence instead of the event loop's. Must exceed the E1 capture->publish time.
-STREAM_PACE_MS = float(os.environ.get("VF_STREAM_PACE_MS", "30"))
+# Per output mode: E0 capture->publish is ~2 ms, E1 1-Pass ~20 ms, E1 2-Pass ~35 ms (daemon 15.7 ms + queue).
+STREAM_PACE_MS = float(os.environ.get("VF_STREAM_PACE_MS", "30"))  # E1 1-Pass
+STREAM_PACE_E0_MS = float(os.environ.get("VF_STREAM_PACE_E0_MS", "20"))
+STREAM_PACE_E1_2PASS_MS = float(os.environ.get("VF_STREAM_PACE_E1_2PASS_MS", "45"))
+
+
+def stream_pace_ms(mode: str, passes: int) -> float:
+    if mode != "e1":
+        return STREAM_PACE_E0_MS
+    return STREAM_PACE_E1_2PASS_MS if passes >= 2 else STREAM_PACE_MS
 PACE_LATE_FRAMES = 0
 
 
@@ -174,16 +183,17 @@ def _pct(values: list[float], p: float) -> float | None:
     return round(v[min(len(v) - 1, max(0, math.ceil(p / 100.0 * len(v)) - 1))], 3)
 
 
-def next_output_frame(frames: Any, last_id: int, now_ns: int, pace_ms: float) -> tuple[int, Any, int] | None:
-    """Pick the next published frame after ``last_id`` in order. Skip ahead only when the frame after
-    the candidate is itself already due (the sender is more than a frame behind)."""
+def next_output_frame(frames: Any, last_id: int, now_ns: int) -> tuple | None:
+    """Pick the next published frame ``(fid, rgb, ready_ns, pace_ms)`` after ``last_id`` in order.
+    Skip ahead only when the frame after the candidate is itself already due (more than a frame behind);
+    with pacing off (pace_ms <= 0) take the newest."""
     newer = [f for f in frames if f[0] > last_id]
     if not newer:
         return None
-    if pace_ms <= 0:
+    if newer[-1][3] <= 0:
         return newer[-1]
     i = 0
-    while i + 1 < len(newer) and newer[i + 1][2] + pace_ms * 1e6 <= now_ns:
+    while i + 1 < len(newer) and newer[i + 1][2] + newer[i + 1][3] * 1e6 <= now_ns:
         i += 1
     return newer[i]
 
@@ -217,7 +227,7 @@ def stream_stats() -> dict[str, Any]:
                     "sent_interval_p50_ms": _pct(siv, 50), "sent_interval_p99_ms": _pct(siv, 99),
                     "sent_interval_max_ms": round(max(siv), 3)})
     out["gil_switch_interval_s"] = sys.getswitchinterval()
-    out["stream_pace_ms"] = STREAM_PACE_MS
+    out["stream_pace_ms"] = {"e0": STREAM_PACE_E0_MS, "e1": STREAM_PACE_MS, "e1_2pass": STREAM_PACE_E1_2PASS_MS}
     out["pace_late_frames"] = PACE_LATE_FRAMES
     if enc:
         out.update({"encode_p50_ms": _pct(enc, 50), "encode_p99_ms": _pct(enc, 99)})
@@ -884,7 +894,7 @@ class LiveHardwareController:
                     self._latest_rgb = rgba[..., :3].copy()
                     self._latest_frame_id = fid
                     self._latest_timestamp_ns = ready
-                    self._out_frames.append((fid, self._latest_rgb, ready))
+                    self._out_frames.append((fid, self._latest_rgb, ready, stream_pace_ms("e0", 1)))
                 self._latest_engine_frame_id = fid
                 self._latest_engine_ready_ns = ready
                 self._latest_applied_seq = max(self._latest_applied_seq, int(meta.applied_command_seq))
@@ -958,7 +968,7 @@ class LiveHardwareController:
                         self._latest_frame_id = fid
                         self._latest_timestamp_ns = ready
                         self.last_output_mode = mode
-                        self._out_frames.append((fid, out_rgb, ready))
+                        self._out_frames.append((fid, out_rgb, ready, stream_pace_ms(mode, getattr(spec, "passes", 1))))
             except (ValueError, BufferError):
                 pass  # ring already unmapped at session end
             finally:
@@ -1087,14 +1097,13 @@ class LiveWebRTCManager:
                         from aiortc.mediastreams import MediaStreamError
                         raise MediaStreamError
                     with hw._lock:
-                        picked = next_output_frame(hw._out_frames, self._last_id, monotonic_raw_ns(),
-                                                   STREAM_PACE_MS)
+                        picked = next_output_frame(hw._out_frames, self._last_id, monotonic_raw_ns())
                         if picked is not None:
-                            self._last_id, rgb, captured_ns = picked
+                            self._last_id, rgb, captured_ns, pace_ms = picked
                             break
                     await asyncio.sleep(0.002)
-                if STREAM_PACE_MS > 0:
-                    wait_s = (captured_ns + STREAM_PACE_MS * 1e6 - monotonic_raw_ns()) / 1e9
+                if pace_ms > 0:
+                    wait_s = (captured_ns + pace_ms * 1e6 - monotonic_raw_ns()) / 1e9
                     if wait_s > 0:
                         await asyncio.sleep(wait_s)
                     else:
