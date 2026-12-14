@@ -541,6 +541,9 @@ def create_stage_runtime_app(
                 "enhancer_gpu_ms": snap["enhancer_gpu_ms"],
                 "bus_wait_ms": snap["bus_wait_ms"],
                 "encode_ms": snap["encode_ms"] if snap["encode_ms"] is not None else _encode_ms_p50(),
+                "enhancer_wall_ms": snap.get("enhancer_wall_ms"),
+                "live_enhanced_frames": snap.get("live_enhanced_frames"),
+                "ue_gpu_ms_source": snap.get("ue_gpu_ms_source"),
                 "last_frame_id": int(bus._frame_seq),
             }
 
@@ -639,7 +642,8 @@ def create_stage_runtime_app(
                         active_session.setdefault("lights_state", {})[str(lgt["LightId"])] = lgt
             if isinstance(cmd.get("Enhancer"), dict):
                 enh = cmd["Enhancer"]
-                if enh.get("bRecover") and bus.degraded_bypass:
+                recovering = bool(enh.get("bRecover")) and bus.degraded_bypass
+                if recovering:
                     bus.cooldown_until = 0.0
                 bus.update_enhancer(
                     EnhancerSpec(
@@ -652,6 +656,19 @@ def create_stage_runtime_app(
                         transport=str(enh.get("Transport", "e1" if bus.enhancer_available else "e0")),
                     )
                 )
+                if recovering:
+                    # Same contract as /internal/v1/stage/enhancer/recover: restart a dead daemon and
+                    # tell the control plane, which keeps its fallback flag until enhancer.recovered.
+                    if bus.enhancer_available and os.environ.get("VF_ENABLE_LIVE_GPU", "0") == "1":
+                        # Off the state lock: a respawn can take seconds and the frame pump needs the lock.
+                        threading.Thread(target=live_hw.spawn_wine_daemon,
+                                         args=(active_session.get("wineprefix", "/tmp/vf-wine-live"),), daemon=True).start()
+                    active_session.setdefault("runtime_events", []).append({
+                        "type": "enhancer.recovered",
+                        "frame_id": int(bus._frame_seq) + 1,
+                        "active_mode": str(enh.get("Mode", "off")),
+                        "worker_generation": int(bus.worker_generation),
+                    })
 
             live = os.environ.get("VF_ENABLE_LIVE_GPU") == "1" and bool(active_session.get("dlc"))
             if not live:

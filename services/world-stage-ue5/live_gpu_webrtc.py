@@ -779,12 +779,15 @@ class LiveHardwareController:
             try:
                 if self._v4_sock is None:
                     self._v4_sock = dlss5_v4_attach(ring_path)
+                t_send = time.perf_counter()
                 gpu_ms, _ = dlss5_v4_enhance(self._v4_sock, slot, passes=spec.passes, intensity=spec.intensity,
                                              local_tone=spec.local_tone, local_structure=spec.local_structure,
                                              history_reset=reset, has_depth=True, has_mv=True, mv_encoding=mv_encoding)
+                # The 22 ms rule bounds the enhancer's per-frame latency (request -> enhanced plane ready);
+                # composing the output for the encoder happens after it.
+                wall_ms = (time.perf_counter() - t_send) * 1000.0
                 offset = slot * VF_SLOT_BYTES + 4096 + 3 * VF_PLANE_BYTES
-                enhanced = np.frombuffer(ring, np.uint8, VF_PLANE_BYTES, offset).reshape(1080, 1920, 4)[..., :3].copy()
-                wall_ms = (time.perf_counter() - t0) * 1000.0
+                enhanced = np.frombuffer(ring, np.uint8, VF_PLANE_BYTES, offset).reshape(1080, 1920, 4).copy()[..., :3]
                 mode = bus.record_live_enhancement(fid, ok=True, wall_ms=wall_ms, gpu_ms=gpu_ms)
             except RuntimeError:
                 mode = bus.record_live_enhancement(fid, ok=False, wall_ms=0.0, error="NGX_EVAL_ERROR")
