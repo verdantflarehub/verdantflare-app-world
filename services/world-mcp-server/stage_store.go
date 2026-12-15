@@ -95,6 +95,9 @@ type MemoryStageStore struct {
 	takes    map[string]StageTake
 	slots    map[string]string
 	now      func() time.Time
+
+	replayOnce  sync.Once
+	replayStore *memoryReplays
 }
 
 func NewMemoryStageStore() *MemoryStageStore {

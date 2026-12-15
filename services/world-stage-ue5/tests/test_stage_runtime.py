@@ -721,3 +721,22 @@ def test_l2_stage_replay_coordinator_raw_and_plus_dlss5_fail_closed(tmp_path: Pa
     assert r_503.status_code == 503
     assert r_503.json()["detail"]["code"] == "ROUTE_RUNTIME_UNAVAILABLE"
 
+
+
+def test_replay_coordinator_serves_only_cycles_outputs_with_the_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("WORLD_STAGE_REPLAY_TOKEN", "replay-secret-token-0123456789")
+    client = TestClient(create_stage_runtime_app(workspace_dir=tmp_path / "ws", ddc_dir=tmp_path / "ddc", shm_dir=tmp_path / "shm", ngx_mount_dir=tmp_path))
+    job = "rpl_" + "a" * 32
+    out = tmp_path / "ws" / "stage_replays" / job / "cycles"
+    (out / "frames").mkdir(parents=True)
+    (out / "master.mp4").write_bytes(b"mp4")
+    (out / "frames" / "frame_0000.png").write_bytes(b"png")
+    auth = {"Authorization": "Bearer replay-secret-token-0123456789"}
+    assert client.get(f"/internal/v1/world/stage-replay/jobs/{job}/files?path=cycles/master.mp4").status_code == 403
+    r = client.get(f"/internal/v1/world/stage-replay/jobs/{job}/files?path=cycles/master.mp4", headers=auth)
+    assert r.status_code == 200 and r.content == b"mp4"
+    assert client.get(f"/internal/v1/world/stage-replay/jobs/{job}/files?path=cycles/frames/frame_0000.png", headers=auth).content == b"png"
+    for bad in ("cycles/../../x", "cycles/job.json", "replay_plan.json", "cycles/frames/x.png"):
+        assert client.get(f"/internal/v1/world/stage-replay/jobs/{job}/files", params={"path": bad}, headers=auth).status_code == 400
+    # The synthetic in-process renderer is gone.
+    assert client.post(f"/internal/v1/world/stage-replay/jobs/{job}/execute", headers=auth).status_code == 410

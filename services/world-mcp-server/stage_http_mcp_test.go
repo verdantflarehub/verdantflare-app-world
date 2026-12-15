@@ -437,8 +437,8 @@ func TestStageMCPToolsRouteExplicitly(t *testing.T) {
 	}
 	_, list := call(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
 	tools := list["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 14 {
-		t.Fatalf("world-mcp must list 14 tools, got %d", len(tools))
+	if len(tools) != 15 {
+		t.Fatalf("world-mcp must list 15 tools, got %d", len(tools))
 	}
 	status, out := call(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": map[string]any{"name": "world.stage.enhancer.set", "arguments": map[string]any{
 		"session_id": sid, "spec": map[string]any{"mode": "on", "passes": 1, "intensity": 0.5, "local_tone": 0.1, "local_structure": 0.2, "split_x": 0.5}, "expected_revision": 0, "idempotency_key": "mcp-enh",

@@ -348,14 +348,6 @@ class StageReplayPlanRequest(BaseModel):
     forbid_ue5_assets: bool = True
 
 
-class ExecuteStageReplayRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    take_log: dict[str, Any] | None = None
-    lease_id: str = ""
-    fencing_token: int = 0
-    invoke_dlss5_http: bool = True
-
-
 def create_stage_runtime_app(
     *,
     workspace_dir: Path | None = None,
@@ -1466,214 +1458,28 @@ def create_stage_runtime_app(
             return dict(rec)
 
     @app.post("/internal/v1/world/stage-replay/jobs/{replay_job_id}/execute")
-    def execute_stage_replay_job(
-        replay_job_id: str,
-        req: ExecuteStageReplayRequest,
-        authorization: str | None = Header(default=None),
-    ) -> dict[str, Any]:
-        """Execute engine-neutral L2 Cycles (+ optional world-dlss5 take_sequence) master render without UE5/.pak."""
-        import numpy as np
-        from PIL import Image
+    def execute_stage_replay_job(replay_job_id: str) -> dict[str, Any]:
+        # The synthetic in-process renderer is gone (T3.6): world-mcp schedules the job onto the
+        # leased world-stage-cycles worker (Blender Cycles on scene.glb) and publishes the outputs.
+        raise HTTPException(status_code=410, detail={"code": "REPLAY_EXECUTION_MOVED",
+                                                     "message": "L2 replays run on world-stage-cycles via the world-mcp scheduler"})
 
+    replay_file_re = re.compile(r"^cycles/(master\.mp4|receipt\.json|frames/frame_[0-9]{4}\.png|exr/frame_[0-9]{4}\.exr)$")
+    replay_media = {".mp4": "video/mp4", ".json": "application/json", ".png": "image/png", ".exr": "image/x-exr"}
+
+    @app.get("/internal/v1/world/stage-replay/jobs/{replay_job_id}/files")
+    def read_stage_replay_file(replay_job_id: str, path: str = Query(min_length=1, max_length=64),
+                               authorization: str | None = Header(default=None)) -> FileResponse:
         expected_tok = os.environ.get("WORLD_STAGE_REPLAY_TOKEN", "").strip()
         if expected_tok and authorization != f"Bearer {expected_tok}":
             raise HTTPException(status_code=403, detail={"code": "PERMISSION_DENIED"})
-        with state_lock:
-            rec = replay_jobs.get(replay_job_id)
-            if rec is None:
-                plan_file = ws_root / "stage_replays" / replay_job_id / "replay_plan.json"
-                if plan_file.is_file():
-                    rec = json.loads(plan_file.read_text(encoding="utf-8"))
-                    replay_jobs[replay_job_id] = rec
-            if rec is None:
-                raise HTTPException(status_code=404, detail={"code": "REPLAY_JOB_NOT_FOUND"})
-            if active_session.get("bus") is not None and not active_session["bus"].sealing:
-                raise HTTPException(status_code=409, detail={"code": "L1_SESSION_STILL_ACTIVE"})
-
-        job_dir = ws_root / "stage_replays" / replay_job_id
-        frames_dir = job_dir / "frames"
-        cycles_alias_dir = job_dir / "cycles"
-        dlss5_alias_dir = job_dir / "dlss5_out"
-        frames_dir.mkdir(parents=True, exist_ok=True)
-        cycles_alias_dir.mkdir(parents=True, exist_ok=True)
-        dlss5_alias_dir.mkdir(parents=True, exist_ok=True)
-        n_frames = int(rec["frame_count"])
-        fps = int(rec.get("fps", 24))
-        take_doc = req.take_log or {}
-        cam_track = take_doc.get("camera_track") or []
-        light_events = take_doc.get("light_track") or []
-
-        # Deterministic metric glTF Y-up perspective projection (zero UE5 / zero .pak access)
-        yy, xx = np.mgrid[0:1080, 0:1920].astype(np.float32)
-        raw_png_b64: dict[str, str] = {}
-        dlss_frames_meta: list[dict[str, Any]] = []
-        identity_w2c = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
-        intrinsics_1080p = [1866.67, 0.0, 960.0, 0.0, 1866.67, 540.0, 0.0, 0.0, 1.0]
-
-        start_frame_abs = int(take_doc.get("start_frame", 0))
-        lights_live: dict[str, Any] = {}
-        for idx in range(n_frames):
-            abs_fid = start_frame_abs + idx
-            for ev in light_events:
-                if int(ev.get("frame_id", 0)) <= abs_fid:
-                    for l_item in ev.get("lights", [ev]) if isinstance(ev, dict) else []:
-                        if isinstance(l_item, dict) and l_item.get("light_id"):
-                            lights_live[str(l_item["light_id"])] = dict(l_item)
-            cam_entry = cam_track[idx] if idx < len(cam_track) else {}
-            pos_m = cam_entry.get("position_m") or [0.0, 1.65, 0.0]
-            # Metric glTF Y-up -> camera parallax shift (zero UE5 binary / zero .pak access)
-            cam_dict = {"location_cm": [-float(pos_m[2]) * 100.0, float(pos_m[0]) * 100.0, float(pos_m[1]) * 100.0]}
-            rgb = live_hw._render_raw_rgba(abs_fid, lights_live, cam_dict)[..., :3]
-            fname = f"cycles_{idx:04d}.png"
-            fpath = frames_dir / fname
-            Image.fromarray(rgb, mode="RGB").save(fpath, format="PNG")
-            fbytes = fpath.read_bytes()
-            (cycles_alias_dir / f"frame_{idx:04d}.png").write_bytes(fbytes)
-            fsha = hashlib.sha256(fbytes).hexdigest()
-            raw_png_b64[fname] = base64.b64encode(fbytes).decode("ascii")
-            dlss_frames_meta.append({
-                "camera_id": f"take_f{idx:04d}",
-                "frame_id": idx,
-                "world_from_camera": identity_w2c,
-                "intrinsics": intrinsics_1080p,
-                "exposure_ev": float(rec.get("manual_ev100", 0.0)),
-                "parent_sha256": fsha,
-                "native_buffers": {"beauty": fsha},
-                "input_path": fname,
-            })
-
-        dlss5_invoked = False
-        dlss5_receipt: dict[str, Any] | None = None
-        if rec["look_reproducibility"] == "l2_cycles_plus_dlss5":
-            dlss5_url = os.environ.get("WORLD_DLSS5_URL", "").strip().rstrip("/")
-            if not dlss5_url or os.environ.get("WORLD_STAGE_DISABLE_OFFLINE_DLSS5", "0") == "1":
-                raise HTTPException(status_code=503, detail={"code": "ROUTE_RUNTIME_UNAVAILABLE"})
-            manifest_payload = dict(rec["dlss5_manifest"])
-            manifest_payload["frames"] = dlss_frames_meta
-            if req.invoke_dlss5_http:
-                req_body = json.dumps({
-                    "project_id": rec["project_id"],
-                    "idempotency_key": f"{rec['replay_job_id']}-dlss5",
-                    "route": "route_c",
-                    "source_manifest": manifest_payload,
-                    "input_files_b64": raw_png_b64,
-                }).encode("utf-8")
-                headers = {"Content-Type": "application/json"}
-                if req.lease_id:
-                    headers["X-VF-GPU-Lease-Id"] = req.lease_id
-                    headers["X-VF-GPU-Fencing-Token"] = str(max(1, req.fencing_token))
-                ureq = urllib.request.Request(f"{dlss5_url}/v1/reconstruct", data=req_body, headers=headers, method="POST")
-                try:
-                    with urllib.request.urlopen(ureq, timeout=180) as uresp:
-                        dlss5_receipt = json.loads(uresp.read().decode("utf-8"))
-                except urllib.error.HTTPError as exc:
-                    raise HTTPException(
-                        status_code=503 if exc.code >= 500 else exc.code,
-                        detail={"code": "ROUTE_RUNTIME_UNAVAILABLE", "upstream_status": exc.code},
-                    ) from exc
-                except Exception as exc:
-                    raise HTTPException(
-                        status_code=503,
-                        detail={"code": "ROUTE_RUNTIME_UNAVAILABLE", "message": str(exc)},
-                    ) from exc
-                task_id = str(dlss5_receipt.get("task_id", ""))
-                for idx in range(n_frames):
-                    enh_rel = f"enhanced/take_f{idx:04d}_dlss5.png"
-                    dreq = urllib.request.Request(
-                        f"{dlss5_url}/v1/tasks/{task_id}/files/{enh_rel}",
-                        headers={"X-Project-Id": rec["project_id"]},
-                        method="GET",
-                    )
-                    with urllib.request.urlopen(dreq, timeout=30) as dresp:
-                        enh_bytes = dresp.read()
-                        (frames_dir / f"final_{idx:04d}.png").write_bytes(enh_bytes)
-                        (dlss5_alias_dir / f"enhanced_{idx:04d}.png").write_bytes(enh_bytes)
-            dlss5_invoked = True
-        else:
-            for idx in range(n_frames):
-                cbytes = (frames_dir / f"cycles_{idx:04d}.png").read_bytes()
-                (frames_dir / f"final_{idx:04d}.png").write_bytes(cbytes)
-                (dlss5_alias_dir / f"enhanced_{idx:04d}.png").write_bytes(cbytes)
-
-        # Copy first / middle / last keyframes and encode < 18 MB H.264 master.mp4 if ffmpeg is present
-        mid_idx = n_frames // 2
-        for label, fidx in (("frame_first.png", 0), ("frame_mid.png", mid_idx), ("frame_last.png", n_frames - 1)):
-            src_f = frames_dir / f"final_{fidx:04d}.png"
-            if not src_f.is_file():
-                src_f = frames_dir / f"cycles_{fidx:04d}.png"
-            (job_dir / label).write_bytes(src_f.read_bytes())
-
-        mp4_path = job_dir / "master.mp4"
-        mp4_sha = ""
-        mp4_bytes = 0
-        pattern_prefix = "final" if (frames_dir / "final_0000.png").is_file() else "cycles"
-        try:
-            subprocess.run(
-                [
-                    "ffmpeg",
-                    "-y",
-                    "-framerate",
-                    str(fps),
-                    "-i",
-                    str(frames_dir / f"{pattern_prefix}_%04d.png"),
-                    "-c:v",
-                    "libx264",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-crf",
-                    "18",
-                    "-movflags",
-                    "+faststart",
-                    str(mp4_path),
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=120,
-                check=True,
-            )
-            if mp4_path.is_file():
-                raw_mp4 = mp4_path.read_bytes()
-                mp4_bytes = len(raw_mp4)
-                mp4_sha = hashlib.sha256(raw_mp4).hexdigest()
-        except Exception:
-            pass
-
-        with state_lock:
-            rec.update({
-                "status": "succeeded",
-                "await_l1_release": False,
-                "ue5_invoked": False,
-                "pak_accessed": False,
-                "ue5_assets_touched": False,
-                "dlss5_invoked": dlss5_invoked,
-                "dlss5_task_id": (dlss5_receipt or {}).get("task_id", ""),
-                "dlss5_result": (dlss5_receipt or {}).get("result"),
-                "master_mp4_path": str(mp4_path),
-                "master_mp4_bytes": mp4_bytes,
-                "master_mp4_sha256": mp4_sha,
-                "keyframes": {
-                    k: hashlib.sha256((job_dir / k).read_bytes()).hexdigest()
-                    for k in ("frame_first.png", "frame_mid.png", "frame_last.png")
-                },
-            })
-            (job_dir / "replay_plan.json").write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
-            return dict(rec)
-
-    @app.get("/internal/v1/world/stage-replay/jobs/{replay_job_id}/files/{filename}")
-    def download_stage_replay_file(replay_job_id: str, filename: str) -> FileResponse:
-        allowed = {
-            "master.mp4": "video/mp4",
-            "frame_first.png": "image/png",
-            "frame_mid.png": "image/png",
-            "frame_last.png": "image/png",
-            "replay_plan.json": "application/json",
-        }
-        if Path(filename).name != filename or filename not in allowed:
+        if not re.fullmatch(r"rpl_[0-9a-f]{32}", replay_job_id) or not replay_file_re.fullmatch(path):
             raise HTTPException(status_code=400, detail={"code": "INVALID_REPLAY_FILE"})
-        target = ws_root / "stage_replays" / replay_job_id / filename
-        if not target.is_file():
+        root = (ws_root / "stage_replays" / replay_job_id).resolve()
+        target = (root / path).resolve()
+        if root not in target.parents or target.is_symlink() or not target.is_file():
             raise HTTPException(status_code=404, detail={"code": "FILE_NOT_FOUND"})
-        return FileResponse(str(target), media_type=allowed[filename])
+        return FileResponse(str(target), media_type=replay_media[target.suffix])
 
     return app
 

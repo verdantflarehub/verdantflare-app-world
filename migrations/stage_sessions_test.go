@@ -19,17 +19,18 @@ func TestStageMigrationIsWiredAsVersion30(t *testing.T) {
 }
 
 func TestStageMigrationGatesEveryNewTableAlways(t *testing.T) {
-	created := regexp.MustCompile(`CREATE TABLE studio\.([a-z_]+)`).FindAllStringSubmatch(stageSQL, -1)
+	stageAndReplaySQL := stageSQL + "\n" + replaySQL
+	created := regexp.MustCompile(`CREATE TABLE studio\.([a-z_]+)`).FindAllStringSubmatch(stageAndReplaySQL, -1)
 	if len(created) != len(stageGatedTables) {
 		t.Fatalf("stage tables %d differ from gated list %d", len(created), len(stageGatedTables))
 	}
 	for _, m := range created {
 		table := m[1]
 		gate := "CREATE TRIGGER world_handoff_gate BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON studio." + table + " FOR EACH STATEMENT EXECUTE FUNCTION studio.world_check_writer();"
-		if !strings.Contains(stageSQL, gate) {
+		if !strings.Contains(stageAndReplaySQL, gate) {
 			t.Fatal("missing statement writer gate on", table)
 		}
-		if !strings.Contains(stageSQL, "ALTER TABLE studio."+table+" ENABLE ALWAYS TRIGGER world_handoff_gate;") {
+		if !strings.Contains(stageAndReplaySQL, "ALTER TABLE studio."+table+" ENABLE ALWAYS TRIGGER world_handoff_gate;") {
 			t.Fatal("writer gate not ENABLE ALWAYS on", table)
 		}
 		found := false
@@ -93,5 +94,19 @@ func TestStageTransitionTableMatchesDesign(t *testing.T) {
 		if strings.Contains(stageSQL, "(OLD.state='"+terminal+"' AND") {
 			t.Fatal("terminal state may not transition:", terminal)
 		}
+	}
+}
+
+func TestReplayMigrationIsWiredAsVersion31(t *testing.T) {
+	if len(replayDigest()) != 64 || replayDigest() == stageDigest() {
+		t.Fatal("replay migration digest absent")
+	}
+	for _, want := range []string{"world_stage_replay_guard", "REFERENCES studio.world_stage_takes", "raw replay never runs the enhancer", "stage replay target is write-once"} {
+		if !strings.Contains(replaySQL, want) {
+			t.Fatal("replay migration lacks", want)
+		}
+	}
+	if strings.Contains(replaySQL, "studio.project_") {
+		t.Fatal("cross-service SQL introduced")
 	}
 }

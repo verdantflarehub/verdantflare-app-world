@@ -802,6 +802,25 @@ func (s *Server) dispatchStage(ctx context.Context, auth Authority, action strin
 		return out, nil
 	case "replay_render":
 		return s.stageReplay(ctx, auth, decode)
+	case "replay_status":
+		var req struct {
+			ProjectID   string `json:"project_id"`
+			ReplayJobID string `json:"replay_job_id"`
+		}
+		if err := decode(&req); err != nil {
+			return nil, err
+		}
+		if s.replaySched == nil {
+			return nil, stageErr(http.StatusServiceUnavailable, "REPLAY_BACKEND_UNAVAILABLE", "L2 replay scheduler is not provisioned")
+		}
+		if err := s.stage.authorize(ctx, auth, req.ProjectID, false); err != nil {
+			return nil, err
+		}
+		job, err := s.replaySched.Store.GetReplay(ctx, auth.OrganizationID, req.ProjectID, req.ReplayJobID)
+		if err != nil {
+			return nil, err
+		}
+		return replayView(job), nil
 	}
 	return nil, stageErr(http.StatusNotFound, "NOT_FOUND", "unknown stage action")
 }
@@ -1370,6 +1389,25 @@ func (s *Server) stageReplay(ctx context.Context, auth Authority, decode func(an
 		plan.DLSS5Manifest = &dlss5TakeSequenceManifest{Route: "route_c", RuntimeVersion: runtime, Capability: "dlss5_sim2real", Mode: "take_sequence",
 			Purpose: "display_only", Passes: passes, Width: replayWidth, Height: replayHeight, TakeID: take.TakeID, EnhancerTrack: track}
 		routes = append(routes, "route_c")
+	}
+	if s.replaySched != nil {
+		// Persisted execution (T3.6): the scheduler runs the job once the slot's L1 is released.
+		if look == LookCyclesPlusDLSS5 {
+			return nil, stageErr(http.StatusServiceUnavailable, "ROUTE_RUNTIME_UNAVAILABLE", "offline DLSS 5 take_sequence with Cycles depth and motion is not deployed yet; l2_cycles_plus_dlss5 cannot be reproduced")
+		}
+		rawPlan, err := json.Marshal(plan)
+		if err != nil {
+			return nil, err
+		}
+		job, created, err := s.replaySched.Store.CreateReplay(ctx, StageReplay{OrganizationID: auth.OrganizationID, ProjectID: req.ProjectID, ReplayJobID: plan.ReplayJobID,
+			TakeID: take.TakeID, IdempotencyKey: req.IdempotencyKey, RequestDigest: digest, LookReproducibility: look, QualityProfile: quality,
+			Plan: rawPlan, RuntimeSlot: plan.RuntimeSlot})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"replay_job_id": job.ReplayJobID, "status": job.State, "replayed": !created, "project_id": req.ProjectID, "take_id": take.TakeID,
+			"take_sha256": take.SHA256, "look_reproducibility": look, "quality_profile": quality, "routes": routes,
+			"awaiting_l1_release": plan.AwaitL1Release}, nil
 	}
 	receipt, err := s.replay.Submit(ctx, plan)
 	if err != nil {

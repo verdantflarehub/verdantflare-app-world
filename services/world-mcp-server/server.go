@@ -40,6 +40,7 @@ type Server struct {
 	operatorMCPURLs   map[string]string
 	stage             *StageControlPlane
 	replay            StageReplayExecutor
+	replaySched       *ReplayScheduler
 	stageOpenWait     time.Duration
 }
 
@@ -58,6 +59,8 @@ type ServerConfig struct {
 	Stage *StageControlPlane
 	// StageReplay accepts verified L2 replay plans; nil fails closed.
 	StageReplay StageReplayExecutor
+	// StageReplayScheduler persists and executes L2 replays (T3.6); nil keeps the legacy submit path.
+	StageReplayScheduler *ReplayScheduler
 	// StageOpenWait bounds how long world.stage.open waits for streaming.
 	StageOpenWait time.Duration
 }
@@ -90,6 +93,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		operatorMCPURLs:  cfg.OperatorMCPURLs,
 		stage:            cfg.Stage,
 		replay:           cfg.StageReplay,
+		replaySched:      cfg.StageReplayScheduler,
 		stageOpenWait:    cfg.StageOpenWait,
 	}
 	s.freezeSubmissions.Store(cfg.FreezeSubmissions)

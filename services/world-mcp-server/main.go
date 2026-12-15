@@ -323,6 +323,10 @@ func runServe(ctx context.Context) error {
 	if replay != nil {
 		replayExec = replay
 	}
+	replaySched, err := replaySchedulerFromEnv(stage, artifacts)
+	if err != nil {
+		return err
+	}
 	srv, err := NewServer(ServerConfig{
 		Store:             store,
 		Projects:          projects,
@@ -337,9 +341,10 @@ func runServe(ctx context.Context) error {
 			"route_b": op3dgsURL,
 			"route_c": opDlss5URL,
 		},
-		Stage:         stage,
-		StageReplay:   replayExec,
-		StageOpenWait: defaultStageOpenWait,
+		Stage:                stage,
+		StageReplay:          replayExec,
+		StageReplayScheduler: replaySched,
+		StageOpenWait:        defaultStageOpenWait,
 	})
 	if err != nil {
 		return err
@@ -442,8 +447,11 @@ func runServe(ctx context.Context) error {
 	if stage != nil {
 		go stage.Run(ctx, time.Second)
 	}
+	if replaySched != nil {
+		go replaySched.Run(ctx, 5*time.Second)
+	}
 
-	regTools := make([]mcpregistration.ToolDefinition, 0, 14)
+	regTools := make([]mcpregistration.ToolDefinition, 0, 15)
 	for _, t := range world.WorldMCPTools() {
 		regTools = append(regTools, mcpregistration.ToolDefinition{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema})
 	}

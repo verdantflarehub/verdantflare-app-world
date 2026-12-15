@@ -126,7 +126,7 @@ func TestDashboardNativeWorldMCPAndNoStringReplaceRoute(t *testing.T) {
 
 func TestStageToolsOwnedExclusivelyByWorldMCP(t *testing.T) {
 	want := []string{"world.stage.open", "world.stage.status", "world.stage.control_light", "world.stage.sequence_lights",
-		"world.stage.set_camera", "world.stage.enhancer.set", "world.stage.record_take", "world.stage.close", "world.stage.replay_render"}
+		"world.stage.set_camera", "world.stage.enhancer.set", "world.stage.record_take", "world.stage.close", "world.stage.replay_render", "world.stage.replay_status"}
 	stage := world.StageMCPTools()
 	if len(stage) != len(want) || len(world.StageToolRoutes) != len(want) {
 		t.Fatalf("expected %d stage tools, got %d (routes %d)", len(want), len(stage), len(world.StageToolRoutes))
@@ -157,8 +157,8 @@ func TestStageToolsOwnedExclusivelyByWorldMCP(t *testing.T) {
 		}
 	}
 	all := world.WorldMCPTools()
-	if len(all) != 14 {
-		t.Fatalf("world-mcp must register 14 tools, got %d", len(all))
+	if len(all) != 15 {
+		t.Fatalf("world-mcp must register 15 tools, got %d", len(all))
 	}
 	seen := map[string]bool{}
 	for _, tool := range all {
@@ -167,7 +167,7 @@ func TestStageToolsOwnedExclusivelyByWorldMCP(t *testing.T) {
 		}
 		seen[tool.Name] = true
 	}
-	if len(world.StageHTTPActions) != 13 {
-		t.Fatalf("expected 13 stage HTTP actions, got %d", len(world.StageHTTPActions))
+	if len(world.StageHTTPActions) != 14 {
+		t.Fatalf("expected 14 stage HTTP actions, got %d", len(world.StageHTTPActions))
 	}
 }

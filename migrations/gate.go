@@ -75,6 +75,14 @@ var reconstructSQL string
 //go:embed 0030_world_stage_sessions.sql
 var stageSQL string
 
+//go:embed 0031_world_stage_replays.sql
+var replaySQL string
+
+func replayDigest() string {
+	s := sha256.Sum256([]byte(replaySQL))
+	return hex.EncodeToString(s[:])
+}
+
 func stageDigest() string {
 	s := sha256.Sum256([]byte(stageSQL))
 	return hex.EncodeToString(s[:])
@@ -82,7 +90,7 @@ func stageDigest() string {
 
 // stageGatedTables are the 0030 live-stage ledgers; every one carries the
 // ENABLE ALWAYS writer gate and must be empty before fresh activation.
-var stageGatedTables = []string{"world_stage_runtime_slots", "world_stage_sessions", "world_stage_commands", "world_stage_takes"}
+var stageGatedTables = []string{"world_stage_runtime_slots", "world_stage_sessions", "world_stage_commands", "world_stage_takes", "world_stage_replays"}
 
 func reconstructDigest() string {
 	s := sha256.Sum256([]byte(reconstructSQL))
@@ -238,7 +246,7 @@ func applyGate(ctx context.Context, tx pgx.Tx) error {
 	for _, step := range []struct {
 		version     int
 		sql, digest string
-	}{{2, gateSQL, gateDigest()}, {3, fenceSQL, fenceDigest()}, {4, draftSQL, draftDigest()}, {5, draftAssetSQL, draftAssetDigest()}, {6, analysisSQL, analysisDigest()}, {7, scheduleSQL, scheduleDigest()}, {8, associationSQL, associationDigest()}, {9, promptsSQL, promptsDigest()}, {10, resultsSQL, resultsDigest()}, {11, learningSQL, learningDigest()}, {12, admissionSQL, admissionDigest()}, {13, budgetStatusSQL, budgetStatusDigest()}, {14, setReviewSQL, setReviewDigest()}, {15, lifecycleSQL, lifecycleDigest()}, {16, qualitySQL, qualityDigest()}, {17, retrySQL, retryDigest()}, {18, associationRetrySQL, associationRetryDigest()}, {19, referenceEncodingSQL, referenceEncodingDigest()}, {20, finalCoverageSQL, finalCoverageDigest()}, {21, revalidationSQL, revalidationDigest()}, {22, batchRetrySQL, batchRetryDigest()}, {23, styleCorrectionSQL, styleCorrectionDigest()}, {24, resultRevalidationSQL, resultRevalidationDigest()}, {25, methodDiagnosticSQL, methodDiagnosticDigest()}, {26, promptDiagnosticSQL, promptDiagnosticDigest()}, {27, promptEvidenceSQL, promptEvidenceDigest()}, {28, learningVersionSQL, learningVersionDigest()}, {29, reconstructSQL, reconstructDigest()}, {30, stageSQL, stageDigest()}} {
+	}{{2, gateSQL, gateDigest()}, {3, fenceSQL, fenceDigest()}, {4, draftSQL, draftDigest()}, {5, draftAssetSQL, draftAssetDigest()}, {6, analysisSQL, analysisDigest()}, {7, scheduleSQL, scheduleDigest()}, {8, associationSQL, associationDigest()}, {9, promptsSQL, promptsDigest()}, {10, resultsSQL, resultsDigest()}, {11, learningSQL, learningDigest()}, {12, admissionSQL, admissionDigest()}, {13, budgetStatusSQL, budgetStatusDigest()}, {14, setReviewSQL, setReviewDigest()}, {15, lifecycleSQL, lifecycleDigest()}, {16, qualitySQL, qualityDigest()}, {17, retrySQL, retryDigest()}, {18, associationRetrySQL, associationRetryDigest()}, {19, referenceEncodingSQL, referenceEncodingDigest()}, {20, finalCoverageSQL, finalCoverageDigest()}, {21, revalidationSQL, revalidationDigest()}, {22, batchRetrySQL, batchRetryDigest()}, {23, styleCorrectionSQL, styleCorrectionDigest()}, {24, resultRevalidationSQL, resultRevalidationDigest()}, {25, methodDiagnosticSQL, methodDiagnosticDigest()}, {26, promptDiagnosticSQL, promptDiagnosticDigest()}, {27, promptEvidenceSQL, promptEvidenceDigest()}, {28, learningVersionSQL, learningVersionDigest()}, {29, reconstructSQL, reconstructDigest()}, {30, stageSQL, stageDigest()}, {31, replaySQL, replayDigest()}} {
 		var hash string
 		err := tx.QueryRow(ctx, "SELECT "+gateHashColumn+" FROM "+gateHistory+" WHERE version=$1", step.version).Scan(&hash)
 		if err == nil {
@@ -283,7 +291,7 @@ func UpgradeGates(ctx context.Context, db *pgxpool.Pool) error {
 	if err = tx.QueryRow(ctx, "SELECT count(*) FROM "+gateHistory).Scan(&count); err != nil {
 		return err
 	}
-	if count != 2 && count != 3 && count != 4 && count != 5 && count != 6 && count != 7 && count != 8 && count != 9 && count != 10 && count != 11 && count != 12 && count != 13 && count != 14 && count != 15 && count != 16 && count != 17 && count != 18 && count != 19 && count != 20 && count != 21 && count != 22 && count != 23 && count != 24 && count != 25 && count != 26 && count != 27 && count != 28 && count != 29 && count != 30 {
+	if count != 2 && count != 3 && count != 4 && count != 5 && count != 6 && count != 7 && count != 8 && count != 9 && count != 10 && count != 11 && count != 12 && count != 13 && count != 14 && count != 15 && count != 16 && count != 17 && count != 18 && count != 19 && count != 20 && count != 21 && count != 22 && count != 23 && count != 24 && count != 25 && count != 26 && count != 27 && count != 28 && count != 29 && count != 30 && count != 31 {
 		return errors.New("unsupported gate upgrade source")
 	}
 	var owner bool
@@ -532,6 +540,12 @@ func CheckGate(ctx context.Context, q gateQuery) error {
 	if hash != stageDigest() {
 		return errors.New("stage session migration mismatch")
 	}
+	if err := q.QueryRow(ctx, "SELECT digest FROM studio.world_schema_history WHERE version=31").Scan(&hash); err != nil {
+		return err
+	}
+	if hash != replayDigest() {
+		return errors.New("stage replay migration mismatch")
+	}
 	for _, table := range stageGatedTables {
 		if e := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=$1::regclass AND tgname=$2 AND tgenabled='A' AND NOT tgisinternal AND tgtype=62 AND tgnargs=0 AND tgqual IS NULL AND tgfoid=$3::regprocedure)`, "studio."+table, gateDomain+"_handoff_gate", "studio."+gateDomain+"_check_writer()").Scan(&valid); e != nil {
 			return e
@@ -544,6 +558,7 @@ func CheckGate(ctx context.Context, q gateQuery) error {
 		{"world_stage_sessions", "world_stage_transition", "world_stage_transition()"},
 		{"world_stage_commands", "world_stage_command_guard", "world_stage_command_guard()"},
 		{"world_stage_takes", "world_stage_take_guard", "world_stage_take_guard()"},
+		{"world_stage_replays", "world_stage_replay_guard", "world_stage_replay_guard()"},
 	} {
 		if e := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=$1::regclass AND tgname=$2 AND tgenabled='O' AND NOT tgisinternal AND tgtype=31 AND tgfoid=$3::regprocedure)`, "studio."+guard.table, guard.trigger, "studio."+guard.function).Scan(&valid); e != nil {
 			return e
