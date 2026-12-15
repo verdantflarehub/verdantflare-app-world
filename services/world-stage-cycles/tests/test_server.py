@@ -81,6 +81,16 @@ class ServerTest(unittest.TestCase):
         code, doc = self.srv.start_job({"job_id": "rpl_" + "c" * 32, "pkg_id": "../" + "a" * 29, "look": "l2_raw_cycles", "take_log": self._take()})
         self.assertEqual(code, 400)
 
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "POSIX permissions, non-root")
+    def test_unwritable_workspace_is_a_409(self):
+        (self.ws / "stage_replays").mkdir()
+        (self.ws / "stage_replays").chmod(0o555)
+        try:
+            code, doc = self.srv.start_job({"job_id": "rpl_" + "e" * 32, "pkg_id": self.pkg_id, "look": "l2_raw_cycles", "take_log": self._take()})
+            self.assertEqual((code, doc["code"]), (409, "WORKSPACE_UNWRITABLE"))
+        finally:
+            (self.ws / "stage_replays").chmod(0o755)
+
     @unittest.skipIf(os.name == "nt", "POSIX launcher script")
     def test_runs_job_and_reports_receipt(self):
         job_id = "rpl_" + "d" * 32

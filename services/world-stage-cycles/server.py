@@ -137,7 +137,10 @@ def start_job(body: dict) -> tuple[int, dict]:
         except (OSError, ValueError) as exc:
             return 409, {"code": "PACKAGE_UNAVAILABLE", "message": str(exc)}
         out = WORKSPACE / "stage_replays" / job_id / "cycles"
-        out.mkdir(parents=True, exist_ok=True)
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return 409, {"code": "WORKSPACE_UNWRITABLE", "message": f"{type(exc).__name__}: {exc}"}
         job_file = out / "job.json"
         job_file.write_text(json.dumps({"take_log": take, "rig_path": str(rig_path), "scene_glb_path": str(glb),
                                         "out_dir": str(out), "samples": samples, "look": look}), encoding="utf-8")
@@ -221,7 +224,10 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self._send(400, {"code": "INVALID_JSON"})
         if path == "/internal/v1/cycles/jobs":
-            code, doc = start_job(body)
+            try:
+                code, doc = start_job(body)
+            except Exception as exc:  # never drop the connection without an answer
+                code, doc = 500, {"code": "INTERNAL", "message": f"{type(exc).__name__}: {exc}"}
             return self._send(code, doc)
         m = re.fullmatch(r"/internal/v1/cycles/jobs/(rpl_[0-9a-f]{32})/cancel", path)
         if m:
