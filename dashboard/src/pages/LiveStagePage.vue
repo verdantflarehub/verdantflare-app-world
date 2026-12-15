@@ -620,6 +620,14 @@ async function replayOutputURL(out: ReplayOutput, revisionId: string): Promise<s
   return path
 }
 
+/** Studio content handles refuse Range requests, so <video> cannot stream them; read the whole file once and play a blob URL. */
+async function replayVideoObjectURL(path: string): Promise<string> {
+  const response = await fetch(path, { credentials: 'same-origin', redirect: 'error', cache: 'no-store' })
+  if (!response.ok) throw new Error(`回放母带读取失败（HTTP ${response.status}）。`)
+  const blob = await response.blob()
+  return URL.createObjectURL(blob.type ? blob : new Blob([blob], { type: 'video/mp4' }))
+}
+
 async function refreshReplay() {
   if (!replayJobId.value || !projectId.value) return
   try {
@@ -632,7 +640,7 @@ async function refreshReplay() {
         const media = replayMedia(view)
         const rev = view.outputs?.project_revision_id || ''
         if (!rev) throw new Error('回放成品尚未提交为项目修订。')
-        if (media.video) replayVideoUrl.value = await replayOutputURL(media.video, rev)
+        if (media.video) replayVideoUrl.value = await replayVideoObjectURL(await replayOutputURL(media.video, rev))
         replayFrameUrls.value = await Promise.all(media.keyframes.map(async k => ({ index: k.index ?? 0, frameId: k.frame_id, url: await replayOutputURL(k, rev) })))
       }
     }
@@ -705,6 +713,7 @@ const stopContext = sdk.context.subscribe(() => {
 
 onBeforeUnmount(() => {
   stopReplayPoll()
+  if (replayVideoUrl.value.startsWith('blob:')) URL.revokeObjectURL(replayVideoUrl.value)
   stopStatusPoll()
   stopContext()
   activePeer?.closeLocalPeer()
