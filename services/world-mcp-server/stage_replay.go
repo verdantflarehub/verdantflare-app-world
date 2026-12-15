@@ -691,7 +691,12 @@ func (s *ReplayScheduler) stepPublishing(ctx context.Context, r StageReplay) err
 	if p.WriteIDs == nil {
 		p.WriteIDs = map[string]string{}
 	}
-	auth := Authority{UserID: plan.RequestedBy, OrganizationID: r.OrganizationID, RequestID: "replay-" + r.ReplayJobID}
+	// Station Artifact requires a UUID request id (the principal is otherwise rejected with 403).
+	reqID, err := uuid.NewV7()
+	if err != nil {
+		return err
+	}
+	auth := Authority{UserID: plan.RequestedBy, OrganizationID: r.OrganizationID, RequestID: reqID.String()}
 	var outputs []replayOutput
 	publish := func(name, rel, media, wantSHA string, max int64, frameID *int64, index *int) error {
 		data, err := s.Files.Fetch(ctx, r.ReplayJobID, rel, max)

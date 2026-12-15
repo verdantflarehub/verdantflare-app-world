@@ -525,13 +525,14 @@ func (r *fakeRuntime) SetSplitX(_ context.Context, _, _, _ int64, x float64) err
 // ---- artifact ----
 
 type fakeArtifacts struct {
-	mu        sync.Mutex
-	byWrite   map[string]ArtifactUploadReceipt
-	content   map[string][]byte
-	uploads   int
-	failNext  int
-	tamper    bool
-	downloads int
+	strictPrincipal bool
+	mu              sync.Mutex
+	byWrite         map[string]ArtifactUploadReceipt
+	content         map[string][]byte
+	uploads         int
+	failNext        int
+	tamper          bool
+	downloads       int
 }
 
 func newFakeArtifacts() *fakeArtifacts {
@@ -568,7 +569,11 @@ func (a *fakeArtifacts) DownloadContent(_ context.Context, _ Authority, ref Cont
 	return int64(n), err
 }
 
-func (a *fakeArtifacts) UploadImmutable(_ context.Context, _ Authority, writeID, projectID, _ string, data []byte) (ArtifactUploadReceipt, error) {
+func (a *fakeArtifacts) UploadImmutable(_ context.Context, auth Authority, writeID, projectID, _ string, data []byte) (ArtifactUploadReceipt, error) {
+	// Station Artifact rejects a principal whose ids are not UUIDs (403); opt-in for fixtures with UUID identities.
+	if a.strictPrincipal && (!validUUID(auth.UserID) || !validUUID(auth.OrganizationID) || !validUUID(auth.RequestID)) {
+		return ArtifactUploadReceipt{}, errForbidden
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if !validUUID(writeID) || !validUUID(projectID) {

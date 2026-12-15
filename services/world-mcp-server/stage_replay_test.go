@@ -119,6 +119,7 @@ func newReplayFixture(t *testing.T, look string) *replayFixture {
 	receipt, _ := json.Marshal(map[string]any{"frames": list, "video": map[string]any{"path": "master.mp4", "sha256": sha256Hex([]byte("mp4-bytes"))}, "ue5_started": false, "pak_read": false})
 	cycles := &fakeCycles{gpu: leases.gpus[0], ready: true, receipt: receipt}
 	f := &replayFixture{clock: clock, store: store, leases: leases, engine: engine, cycles: cycles, files: &fakeReplayFiles{files: frames}, arts: newFakeArtifacts()}
+	f.arts.strictPrincipal = true
 	f.sched = &ReplayScheduler{Store: store, Takes: store, Leases: leases, Engine: engine, Cycles: cycles, Files: f.files, Artifacts: f.arts,
 		BasePackage: "VFStageBase_v1", PeakBudgetMiB: 16384, LeaseTTL: 90, Now: clock.Now}
 	org, project := "01a0fbf9-0a33-7c31-90d0-a51e3b0a9781", "01a26367-b5b8-7d6e-8804-93bb8521199c"
