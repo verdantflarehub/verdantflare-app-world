@@ -635,10 +635,20 @@ def test_go_control_plane_rc_gateway_and_supervisor_endpoints(tmp_path: Path, mo
     telem = client.get("/internal/v1/stage/telemetry")
     assert telem.status_code == 200
     assert telem.json()["last_frame_id"] >= 1
+    # Without recorded engine frames the window cannot be sampled (no synthetic timestamps).
+    assert client.get("/internal/v1/stage/camera-samples?generation=1&from=0&to=3").status_code == 409
+    log = client.app.state.live_hw._frame_log
+    for fid in range(4):
+        log[fid] = (1_000_000_000 + fid * 16_666_667, 7 if fid >= 2 else 6, 1 if fid == 2 else 0)
     samples = client.get("/internal/v1/stage/camera-samples?generation=1&from=0&to=3")
     assert samples.status_code == 200
-    assert len(samples.json()["samples"]) == 4
-    assert samples.json()["samples"][0]["location_cm"] == [120.0, -40.0, 165.0]
+    got = samples.json()["samples"]
+    assert len(got) == 4
+    # Real engine-frame timestamps, not a 24 fps grid.
+    assert [s["timestamp_us"] for s in got] == [(1_000_000_000 + f * 16_666_667) // 1000 for f in range(4)]
+    # The set_camera (seq 7) pose applies from the first frame whose header carries seq 7.
+    assert got[2]["location_cm"] == [120.0, -40.0, 165.0]
+    assert got[2]["history_reset"] is True and got[3]["history_reset"] is False
 
 
 def test_l2_stage_replay_coordinator_raw_and_plus_dlss5_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

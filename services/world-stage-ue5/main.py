@@ -50,6 +50,19 @@ def _encode_ms_p50() -> float | None:
 GPU_MISMATCH_EXIT_CODE = 77
 
 
+def _ue_camera_pose(c: dict[str, Any]) -> dict[str, Any]:
+    """UE wire camera (LocationCm, RotationQuatXYZW, SensorWidthMm, ...) -> internal pose dict."""
+    return {
+        "location_cm": [float(v) for v in c.get("LocationCm", [0.0, 0.0, 165.0])],
+        "rotation_quat_xyzw": [float(v) for v in c.get("RotationQuatXYZW", [0.0, 0.0, 0.0, 1.0])],
+        "sensor_width_mm": float(c.get("SensorWidthMm", 36.0)),
+        "sensor_height_mm": float(c.get("SensorHeightMm", 20.25)),
+        "focal_length_mm": float(c.get("FocalLengthMm", 35.0)),
+        "clip_near_cm": float(c.get("ClipNearCm", 10.0)),
+        "clip_far_cm": float(c.get("ClipFarCm", 100000.0)),
+    }
+
+
 def probe_physical_gpu_identity() -> dict[str, Any]:
     """Query nvidia-smi for visible GPU UUID, device name, and used VRAM MiB."""
     override_uuid = os.environ.get("VF_MOCK_PHYSICAL_GPU_UUID")
@@ -232,6 +245,7 @@ class StartSessionRequest(BaseModel):
     manifest_sha256: str = Field(default="", max_length=64)
     director_user_id: str = Field(default="", max_length=128)
     initial_enhancer: dict[str, Any] | None = None
+    initial_camera: dict[str, Any] | None = None
 
 
 class StageCommandRequest(BaseModel):
@@ -362,6 +376,7 @@ def create_stage_runtime_app(
     replay_jobs: dict[str, dict[str, Any]] = {}
     replay_idem: dict[tuple[str, str, str], dict[str, Any]] = {}
     live_hw = LiveHardwareController(ddc_root=ddc_root, ngx_root=eff_ngx_root)
+    app.state.live_hw = live_hw
     live_webrtc = LiveWebRTCManager(live_hw)
 
     def _check_env_leased_gpu_mismatch(gpu_ident: dict[str, Any]) -> bool:
@@ -557,32 +572,40 @@ def create_stage_runtime_app(
         end_f: int = Query(default=0, alias="to", ge=0),
     ) -> dict[str, Any]:
         with state_lock:
-            cam = active_session.get("camera_ue", {
-                "location_cm": [0.0, 0.0, 165.0],
-                "rotation_quat_xyzw": [0.0, 0.0, 0.0, 1.0],
-                "sensor_width_mm": 36.0,
-                "sensor_height_mm": 20.25,
-                "focal_length_mm": 35.0,
-                "clip_near_cm": 10.0,
-                "clip_far_cm": 100000.0,
+            history = list(active_session.get("camera_history", []))
+            if generation != active_session.get("session_generation", generation):
+                raise HTTPException(status_code=409, detail={"code": "STALE_SESSION_GENERATION"})
+        upper = max(start_f, end_f)
+        records = live_hw.frame_records(start_f, upper)
+        if records is None:
+            raise HTTPException(status_code=409, detail={"code": "FRAMES_UNAVAILABLE",
+                                                         "message": "window is outside the recorded engine frames"})
+        if not history:
+            raise HTTPException(status_code=409, detail={"code": "CAMERA_POSE_UNKNOWN"})
+        samples: list[dict[str, Any]] = []
+        prev_cut = None
+        for fid, ready_ns, applied_seq, cut_gen in records:
+            # Pose in force on this frame: the newest camera command whose sequence the frame
+            # header already carries (the exporter stamps every frame rendered after a command).
+            pose = history[0][1]
+            for seq, p in history:
+                if seq <= applied_seq:
+                    pose = p
+            samples.append({
+                "frame_id": fid,
+                "timestamp_us": int(ready_ns // 1000),
+                "location_cm": list(pose["location_cm"]),
+                "rotation_quat_xyzw": list(pose["rotation_quat_xyzw"]),
+                "sensor_width_mm": float(pose["sensor_width_mm"]),
+                "sensor_height_mm": float(pose["sensor_height_mm"]),
+                "focal_length_mm": float(pose["focal_length_mm"]),
+                "clip_near_cm": float(pose["clip_near_cm"]),
+                "clip_far_cm": float(pose["clip_far_cm"]),
+                "applied_command_seq": int(applied_seq),
+                "history_reset": fid == start_f or (cut_gen != 0 and cut_gen != prev_cut),
             })
-            reset_frames: set[int] = active_session.get("history_reset_frames", set())
-            samples: list[dict[str, Any]] = []
-            upper = max(start_f, end_f)
-            for fid in range(start_f, upper + 1):
-                samples.append({
-                    "frame_id": fid,
-                    "timestamp_us": int(fid * (1_000_000 / 24)),
-                    "location_cm": list(cam["location_cm"]),
-                    "rotation_quat_xyzw": list(cam["rotation_quat_xyzw"]),
-                    "sensor_width_mm": float(cam["sensor_width_mm"]),
-                    "sensor_height_mm": float(cam["sensor_height_mm"]),
-                    "focal_length_mm": float(cam["focal_length_mm"]),
-                    "clip_near_cm": float(cam["clip_near_cm"]),
-                    "clip_far_cm": float(cam["clip_far_cm"]),
-                    "history_reset": fid in reset_frames or fid == start_f,
-                })
-            return {"generation": generation, "samples": samples}
+            prev_cut = cut_gen
+        return {"generation": generation, "samples": samples}
 
     @app.post("/internal/v1/stage/split-x")
     def control_plane_split_x(req: ControlPlaneSplitXRequest) -> dict[str, Any]:
@@ -629,16 +652,9 @@ def create_stage_runtime_app(
             if cmd.get("bHistoryReset"):
                 bus.trigger_camera_cut_reset()
             if isinstance(cmd.get("Camera"), dict):
-                c = cmd["Camera"]
-                active_session["camera_ue"] = {
-                    "location_cm": c.get("LocationCm", [0.0, 0.0, 165.0]),
-                    "rotation_quat_xyzw": c.get("RotationQuatXYZW", [0.0, 0.0, 0.0, 1.0]),
-                    "sensor_width_mm": c.get("SensorWidthMm", 36.0),
-                    "sensor_height_mm": c.get("SensorHeightMm", 20.25),
-                    "focal_length_mm": c.get("FocalLengthMm", 35.0),
-                    "clip_near_cm": c.get("ClipNearCm", 10.0),
-                    "clip_far_cm": c.get("ClipFarCm", 100000.0),
-                }
+                pose = _ue_camera_pose(cmd["Camera"])
+                active_session["camera_ue"] = pose
+                active_session.setdefault("camera_history", []).append((cmd_seq, pose))
             if isinstance(cmd.get("Lights"), list):
                 for lgt in cmd["Lights"]:
                     if isinstance(lgt, dict) and lgt.get("LightId"):
@@ -1138,7 +1154,11 @@ def create_stage_runtime_app(
                 "dlc": dlc,
                 "child_pids": [],
                 "runtime_events": [],
+                # (command_seq, pose): the Cook view pose at seq 0, then every applied set_camera.
+                "camera_history": [(0, _ue_camera_pose(req.initial_camera))] if req.initial_camera else [],
             })
+            if req.initial_camera:
+                active_session["camera_ue"] = _ue_camera_pose(req.initial_camera)
             try:
                 active_session["child_pids"] = live_hw.start_for_session(active_session, state_lock)
             except (OSError, RuntimeError) as exc:

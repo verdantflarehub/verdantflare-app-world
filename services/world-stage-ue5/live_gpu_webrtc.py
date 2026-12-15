@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import collections
 import ctypes
 import mmap
 import hashlib
@@ -109,6 +110,8 @@ HEADER_E1_FRAMES = 0
 # (vf.Stage.HistoryReset) with the applied command seq, so a set_camera receipt can be checked
 # against the frame that actually carried history_reset.
 CUT_FRAMES: "list[dict[str, int]]" = []
+# About 10 minutes of engine frames at 60 Hz, enough for the longest Take window (24 fps x 600 s).
+FRAME_LOG_MAX = 36000
 
 
 def stamp_slot_header(ring: Any, slot: int, *, e1: bool, ngx_status: int = 0, enhancer_gpu_ms: float = 0.0) -> None:
@@ -437,6 +440,8 @@ class LiveHardwareController:
         self._latest_engine_ready_ns: int = 0
         self._latest_applied_seq: int = 0
         self._seq_first_frame: dict[int, int] = {}
+        # Real per-engine-frame record for Take camera samples: frame_id -> (ready_ns, applied_command_seq, cut_gen).
+        self._frame_log: "collections.OrderedDict[int, tuple[int, int, int]]" = collections.OrderedDict()
         self._v4_sock: socket.socket | None = None
         self.last_output_mode = "e0"
         self._scheduled: list[tuple[int, Any]] = []
@@ -664,6 +669,7 @@ class LiveHardwareController:
             self._latest_engine_ready_ns = 0
             self._latest_applied_seq = 0
             self._seq_first_frame = {}
+            self._frame_log.clear()
             CUT_FRAMES.clear()
             self._scheduled = []
         bridge = ctypes.CDLL(str(Path(__file__).resolve().parent / "build/libvf_frame_bus.so"))
@@ -932,6 +938,9 @@ class LiveHardwareController:
                 if meta.applied_command_seq and int(meta.applied_command_seq) not in self._seq_first_frame:
                     self._seq_first_frame[int(meta.applied_command_seq)] = fid
                 cut_gen = int(meta.history_reset)
+                self._frame_log[int(fid)] = (int(ready), int(meta.applied_command_seq), cut_gen)
+                while len(self._frame_log) > FRAME_LOG_MAX:
+                    self._frame_log.popitem(last=False)
                 if cut_gen:
                     last = CUT_FRAMES[-1] if CUT_FRAMES else None
                     if last and last["cut_generation"] == cut_gen and int(fid) <= last["last_frame_id"] + 1:
@@ -1031,6 +1040,18 @@ class LiveHardwareController:
                 sock.close()
             except OSError:
                 pass
+
+    def frame_records(self, start: int, end: int) -> list[tuple[int, int, int, int]] | None:
+        """(frame_id, ready_ns, applied_command_seq, cut_gen) for every engine frame in [start, end],
+        or None when any frame in the window is no longer (or not yet) in the log."""
+        with self._lock:
+            out = []
+            for fid in range(int(start), int(end) + 1):
+                rec = self._frame_log.get(fid)
+                if rec is None:
+                    return None
+                out.append((fid, *rec))
+            return out
 
     def wait_command_seq(self, seq: int, timeout: float = 1.0) -> int | None:
         """First engine frame whose header carries ``applied_command_seq >= seq``; None if the
