@@ -26,6 +26,15 @@ import {
   type RigCamera,
   type RigLight,
 } from '../platform/stage-rig'
+import {
+  isReplayTerminal,
+  readStoredReplay,
+  replayMedia,
+  replayProgressText,
+  writeStoredReplay,
+  type ReplayOutput,
+  type ReplayStatusView,
+} from '../platform/stage-replay'
 
 const route = useRoute()
 const router = useRouter()
@@ -92,6 +101,10 @@ const recordedTakeId = ref('')
 const recordedTakeSha256 = ref('')
 const replayJobId = ref('')
 const replayStatus = ref<'idle' | 'queued' | 'completed'>('idle')
+const replayView = ref<ReplayStatusView | null>(null)
+const replayVideoUrl = ref('')
+const replayFrameUrls = ref<{ index: number; frameId?: number; url: string }[]>([])
+let replayTimer: ReturnType<typeof setInterval> | null = null
 
 const telemetry = ref<StageTelemetry>({
   fps: 60.0,
@@ -584,13 +597,53 @@ async function submitReplayL2() {
     })
     replayJobId.value = res.replay_job_id
     replayStatus.value = res.status === 'completed' ? 'completed' : 'queued'
+    writeStoredReplay(storage, assetVersionId.value, res.replay_job_id)
     tier.value = 'L2'
     statusNotice.value = `L2 离线无损母带回放任务 (${res.replay_job_id}) 已提交（${lookReproducibility.value}）。`
+    startReplayPoll()
   } catch (cause) {
     errorMessage.value = formatError(cause)
   } finally {
     busy.value = false
   }
+}
+
+/** Unscoped read: replay outputs are org-owned artifacts written by world-mcp, not project revision files. */
+async function replayOutputURL(out: ReplayOutput): Promise<string> {
+  const res = (await sdk.capabilities.call('artifact.read', { mode: 'download', content_ref: { ...out.content_ref } })) as { content_path?: unknown }
+  const path = res?.content_path
+  if (typeof path !== 'string' || !path.startsWith('/studio/')) throw new Error(`回放产物 ${out.name} 的下载地址无效。`)
+  return path
+}
+
+async function refreshReplay() {
+  if (!replayJobId.value || !projectId.value) return
+  try {
+    const view = await ensureClient().call<ReplayStatusView>('stage.replay_status', { project_id: projectId.value, replay_job_id: replayJobId.value })
+    replayView.value = view
+    replayStatus.value = view.state === 'done' ? 'completed' : 'queued'
+    if (isReplayTerminal(view.state)) {
+      stopReplayPoll()
+      if (view.state === 'done' && !replayVideoUrl.value) {
+        const media = replayMedia(view)
+        if (media.video) replayVideoUrl.value = await replayOutputURL(media.video)
+        replayFrameUrls.value = await Promise.all(media.keyframes.map(async k => ({ index: k.index ?? 0, frameId: k.frame_id, url: await replayOutputURL(k) })))
+      }
+    }
+  } catch (cause) {
+    errorMessage.value = formatError(cause)
+  }
+}
+
+function startReplayPoll() {
+  stopReplayPoll()
+  void refreshReplay()
+  replayTimer = setInterval(() => void refreshReplay(), 10_000)
+}
+
+function stopReplayPoll() {
+  if (replayTimer) clearInterval(replayTimer)
+  replayTimer = null
 }
 
 async function closeLiveStageManually() {
@@ -635,7 +688,17 @@ const stopContext = sdk.context.subscribe(() => {
   errorMessage.value = '会话组织或上下文已切换，旧 WebRTC 连接已安全销毁。'
 })
 
+{
+  // Reattach to the last L2 job of this set revision after a refresh.
+  const stored = readStoredReplay(storage, assetVersionId.value)
+  if (stored) {
+    replayJobId.value = stored
+    startReplayPoll()
+  }
+}
+
 onBeforeUnmount(() => {
+  stopReplayPoll()
   stopStatusPoll()
   stopContext()
   activePeer?.closeLocalPeer()
@@ -989,8 +1052,16 @@ onBeforeUnmount(() => {
           </p>
           <p>
             坐标系：<code>glTF 2.0 Y-up 右手系米制 + 四元数 slerp</code> · 外观复现轨：<code>{{ lookReproducibility }}</code>
-            <template v-if="replayJobId"> · 回放作业：<code>{{ replayJobId }}</code> ({{ replayStatus }})</template>
+            <template v-if="replayJobId"> · 回放作业：<code>{{ replayJobId }}</code></template>
           </p>
+          <p v-if="replayView" class="ls-replay-progress" :data-state="replayView.state">{{ replayProgressText(replayView) }}</p>
+          <video v-if="replayVideoUrl" class="ls-replay-video" :src="replayVideoUrl" controls playsinline aria-label="L2 母带成片"></video>
+          <div v-if="replayFrameUrls.length" class="ls-replay-frames" aria-label="首中末关键帧">
+            <figure v-for="f in replayFrameUrls" :key="f.index">
+              <img :src="f.url" :alt="`L2 关键帧 ${f.index}`" />
+              <figcaption>第 {{ f.index }} 帧 · 源帧 {{ f.frameId }}</figcaption>
+            </figure>
+          </div>
           <div class="heading-actions">
             <button type="button" class="btn primary" @click="switchTier('L1')">返回 L1 实时影棚继续排演</button>
           </div>
@@ -1007,6 +1078,12 @@ onBeforeUnmount(() => {
 .stage-seat-badge[data-seat="observer"] { opacity: 0.65; }
 .stage-notice { padding: 10px 14px; border-radius: 8px; border: 1px solid rgba(120, 160, 140, 0.4); font-size: 13px; }
 .ls-shell { display: flex; flex-direction: column; gap: 14px; }
+.ls-replay-progress { font-size: 13px; }
+.ls-replay-progress[data-state="failed"] { color: #c0392b; }
+.ls-replay-video { width: 100%; max-height: 540px; background: #000; border-radius: 8px; }
+.ls-replay-frames { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.ls-replay-frames img { width: 100%; border-radius: 6px; display: block; }
+.ls-replay-frames figcaption { font-size: 12px; opacity: 0.75; margin-top: 4px; }
 .ls-topbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
 .ls-tiers { display: flex; gap: 6px; flex-wrap: wrap; }
 .ls-tiers button, .ls-seg button { padding: 6px 12px; border-radius: 6px; border: 1px solid rgba(128, 128, 128, 0.35); background: transparent; color: inherit; cursor: pointer; font-size: 13px; }

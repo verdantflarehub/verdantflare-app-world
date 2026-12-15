@@ -19,6 +19,7 @@ export const STAGE_ACTION_ROUTES = {
   'stage.record_take': '/api/v1/world/stage/record_take',
   'stage.close': '/api/v1/world/stage/close',
   'stage.replay_render': '/api/v1/world/stage/replay_render',
+  'stage.replay_status': '/api/v1/world/stage/replay_status',
   'stage.backdrop': '/api/v1/world/stage/backdrop',
 } as const
 
