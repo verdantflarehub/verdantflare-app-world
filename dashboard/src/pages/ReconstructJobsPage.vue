@@ -992,7 +992,8 @@ watch([selectedProject, selectedStatus, selectedRoute, searchQuery], () => {
 .vmp-page {
   width: 100%;
   min-width: 0;
-  padding: 16px 28px 48px;
+  /* Studio supplies the embedded page gutters. */
+  padding: 0;
   color: var(--ink, #17231e);
 }
 
@@ -1002,6 +1003,16 @@ watch([selectedProject, selectedStatus, selectedRoute, searchQuery], () => {
 .vmp-bc-cur { color: var(--ink, #17231e); font-weight: 500; }
 .vmp-title { font-size: 26px; font-weight: 700; letter-spacing: -.4px; line-height: 1.2; color: var(--ink, #17231e); }
 .vmp-subtitle { margin-top: 6px; font-size: 13px; color: var(--muted, #6b7a73); }
+
+@media (max-width: 1600px) {
+  body[data-theme=light] .vmp-head {
+    background-image: linear-gradient(90deg, #322f2ea6 560px, transparent 800px), var(--fusion-heading);
+  }
+}
+body[data-theme=light] .vmp-head :is(.vmp-breadcrumb, .vmp-bc-cur, .vmp-subtitle) {
+  color: #faf8f4;
+  text-shadow: 0 1px 4px #26222075;
+}
 
 .vmp-tabs-bar {
   display: flex;
@@ -1622,7 +1633,6 @@ watch([selectedProject, selectedStatus, selectedRoute, searchQuery], () => {
 .vmp-cleanup-hint { font-size: 12px; color: var(--muted, #6b7a73); }
 
 @media (max-width: 720px) {
-  .vmp-page { padding: 14px 16px 36px; }
   .vmp-toolbar-right { margin-left: 0; }
   .vmp-compare-grid { grid-template-columns: 1fr; }
 }
