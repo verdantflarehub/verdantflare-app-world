@@ -246,7 +246,8 @@ export function createSplitXChannelController(channelGetter: () => DataChannelLi
     if (!ch || ch.readyState !== 'open') return
     lastSentAt = Date.now()
     const nextSeq = ++seq
-    ch.send(JSON.stringify({ op: 'split_x', x: Number(x.toFixed(4)), seq: nextSeq, seat_generation: seatGeneration }))
+    // The runtime dispatches on `type` (split_x / split.set) and answers with split.ack or type: error.
+    ch.send(JSON.stringify({ type: 'split_x', x: Number(x.toFixed(4)), seq: nextSeq, seat_generation: seatGeneration }))
   }
 
   function updateSeat(nextRole: StageSeatRole, nextGeneration: number) {
@@ -263,11 +264,12 @@ export function createSplitXChannelController(channelGetter: () => DataChannelLi
       if (disposed || typeof event.data !== 'string') return
       try {
         const msg = JSON.parse(event.data) as Record<string, unknown>
-        if (msg.op === 'error' && msg.code === 'DIRECTOR_SEAT_REQUIRED') {
+        const kind = msg.type ?? msg.op
+        if (kind === 'error' && msg.code === 'DIRECTOR_SEAT_REQUIRED') {
           const gen = typeof msg.seat_generation === 'number' ? msg.seat_generation : seatGeneration + 1
           updateSeat('observer', gen)
           options.onChannelError?.(new StageRequestError('DIRECTOR_SEAT_REQUIRED', 403, '只读观察席禁止改写 split_x。'))
-        } else if (msg.op === 'seat_sync' && (msg.seat_role === 'director' || msg.seat_role === 'observer')) {
+        } else if (kind === 'seat_sync' && (msg.seat_role === 'director' || msg.seat_role === 'observer')) {
           const gen = typeof msg.seat_generation === 'number' ? msg.seat_generation : seatGeneration
           updateSeat(msg.seat_role, gen)
         }

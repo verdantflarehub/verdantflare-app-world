@@ -169,7 +169,7 @@ test('stage client exposes exact 13 stage routes, blocks spoofed identity, and r
 })
 
 test('split_x DataChannel coalesces burst updates to latest value and blocks observer or revoked seat', async () => {
-  const sent: Array<{ op: string; x: number; seq: number; seat_generation: number }> = []
+  const sent: Array<{ type: string; x: number; seq: number; seat_generation: number }> = []
   const channel: DataChannelLike = {
     label: 'vf-stage-control',
     readyState: 'open',
@@ -194,11 +194,11 @@ test('split_x DataChannel coalesces burst updates to latest value and blocks obs
   ctrl.queueSplitX(0.58)
   ctrl.queueSplitX(0.74)
   assert.equal(sent.length, 1)
-  assert.deepEqual(sent[0], { op: 'split_x', x: 0.2, seq: 1, seat_generation: 3 })
+  assert.deepEqual(sent[0], { type: 'split_x', x: 0.2, seq: 1, seat_generation: 3 })
 
   await new Promise(resolve => setTimeout(resolve, 45))
   assert.equal(sent.length, 2)
-  assert.deepEqual(sent[1], { op: 'split_x', x: 0.74, seq: 2, seat_generation: 3 })
+  assert.deepEqual(sent[1], { type: 'split_x', x: 0.74, seq: 2, seat_generation: 3 })
 
   // Dynamic seat transfer / revocation over DataChannel revokes write immediately
   channel.onmessage?.({ data: JSON.stringify({ op: 'seat_sync', seat_role: 'observer', seat_generation: 4 }) })
@@ -211,6 +211,22 @@ test('split_x DataChannel coalesces burst updates to latest value and blocks obs
     (err: unknown) => err instanceof StageRequestError && err.code === 'DIRECTOR_SEAT_REQUIRED' && err.status === 403
   )
   assert.equal(sent.length, 2)
+  ctrl.dispose()
+})
+
+test('split_x DataChannel demotes the seat on the runtime error frame (type: error)', () => {
+  const channel: DataChannelLike = { label: 'vf-stage-control', readyState: 'open', onmessage: null, send() {}, close() {} }
+  const errors: unknown[] = []
+  const ctrl = createSplitXChannelController(() => channel, {
+    intervalMs: 25,
+    initialSeatRole: 'director',
+    initialSeatGeneration: 1,
+    onChannelError: err => errors.push(err),
+  })
+  ctrl.attachChannel(channel)
+  channel.onmessage?.({ data: JSON.stringify({ type: 'error', code: 'DIRECTOR_SEAT_REQUIRED' }) })
+  assert.equal(ctrl.seatRole, 'observer')
+  assert.equal(errors.length, 1)
   ctrl.dispose()
 })
 
