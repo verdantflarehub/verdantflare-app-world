@@ -317,7 +317,7 @@ func CheckGate(ctx context.Context, q gateQuery) error {
 	if e := q.QueryRow(ctx, "SELECT count(*) FROM "+gateHistory).Scan(&count); e != nil {
 		return e
 	}
-	if hash != gateDigest() || count != 30 {
+	if hash != gateDigest() || count != 31 {
 		return errors.New("handoff migration mismatch")
 	}
 	if e := q.QueryRow(ctx, "SELECT "+gateHashColumn+" FROM "+gateHistory+" WHERE version=3").Scan(&hash); e != nil {
