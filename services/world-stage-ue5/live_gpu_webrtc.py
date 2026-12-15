@@ -99,6 +99,20 @@ def eval_dlss5_v3_frame(rgba: np.ndarray, depth: np.ndarray | None, motion: np.n
 DLSS5_V4_MAGIC = 0x34444656  # "VFD4": E1 over the Frame Bus ring (/dev/shm), slot index only on the socket
 VF_SLOT_BYTES = 4096 + 4 * 1920 * 1080 * 4
 VF_PLANE_BYTES = 1920 * 1080 * 4
+# Slot header fields the runtime owns (frame_bus_protocol.h VFFrameBusSlotHeader): the exporter never
+# writes them, so the runtime stamps what actually happened to each frame.
+VF_HDR_TRANSPORT_MODE = 12   # uint32 VFFrameTransportMode: 0 = E0 bypass, 1 = E1 /dev/shm
+VF_HDR_NGX_EVAL_STATUS = 92  # uint32, 0 = OK
+VF_HDR_ENHANCER_GPU_MS = 140  # float32
+HEADER_E1_FRAMES = 0
+
+
+def stamp_slot_header(ring: Any, slot: int, *, e1: bool, ngx_status: int = 0, enhancer_gpu_ms: float = 0.0) -> None:
+    """Record the transport a frame was actually delivered with in its ring-slot header."""
+    base = slot * VF_SLOT_BYTES
+    struct.pack_into("<I", ring, base + VF_HDR_TRANSPORT_MODE, 1 if e1 else 0)
+    struct.pack_into("<I", ring, base + VF_HDR_NGX_EVAL_STATUS, int(ngx_status))
+    struct.pack_into("<f", ring, base + VF_HDR_ENHANCER_GPU_MS, float(enhancer_gpu_ms))
 
 
 def dlss5_v4_attach(ring_path: Path, port: int = 19502, timeout: float = 5.0) -> socket.socket:
@@ -229,6 +243,7 @@ def stream_stats() -> dict[str, Any]:
     out["gil_switch_interval_s"] = sys.getswitchinterval()
     out["stream_pace_ms"] = {"e0": STREAM_PACE_E0_MS, "e1": STREAM_PACE_MS, "e1_2pass": STREAM_PACE_E1_2PASS_MS}
     out["pace_late_frames"] = PACE_LATE_FRAMES
+    out["header_e1_frames"] = HEADER_E1_FRAMES
     if enc:
         out.update({"encode_p50_ms": _pct(enc, 50), "encode_p99_ms": _pct(enc, 99)})
     return out
@@ -885,6 +900,11 @@ class LiveHardwareController:
                     slot, claim, want_e1 = -1, False, False
                 bus.record_engine_frame(fid, ready, monotonic_raw_ns(), ue_gpu_ms=meta.ue_gpu_ms or None)
                 spec = bus.spec
+            try:
+                # Raw (claimed, not yet enhanced) and E0 frames are E0 until enhancement succeeds.
+                stamp_slot_header(ring, slot if slot >= 0 else fid % 3, e1=False)
+            except (ValueError, BufferError, struct.error):
+                pass
             if claim:
                 pending.put_nowait((fid, ready, slot, int(meta.mv_encoding), int(meta.history_reset), spec,
                                     address, len(ring), ring, bus.shm_path))
@@ -930,25 +950,32 @@ class LiveHardwareController:
                     # ready); queueing before the request and composing after it are not part of it.
                     wall_ms = (time.perf_counter() - t_send) * 1000.0
                     mode = bus.record_live_enhancement(fid, ok=True, wall_ms=wall_ms, gpu_ms=gpu_ms)
+                    ngx_status = 0
                 except RuntimeError:
                     mode = bus.record_live_enhancement(fid, ok=False, wall_ms=0.0, error="NGX_EVAL_ERROR")
+                    gpu_ms, ngx_status = 0.0, 1
                 except (OSError, ValueError):
                     self._close_v4()
                     with state_lock:
                         bus.inject_sidecar_crash("SIDECAR_EXITED")
-                    mode = "e0"
-                publish.put((job, mode))
+                    mode, gpu_ms, ngx_status = "e0", 0.0, 0
+                publish.put((job, mode, gpu_ms, ngx_status))
         finally:
             publish.put(None)
 
     def _e1_publish_loop(self, publish: "queue.Queue[tuple | None]") -> None:
         """Compose the output frame straight from the held ring slot, publish it, free the slot."""
+        global HEADER_E1_FRAMES
         while True:
             item = publish.get()
             if item is None:
                 return
-            (fid, ready, slot, _mv, _reset, spec, address, ring_bytes, ring, _path), mode = item
+            (fid, ready, slot, _mv, _reset, spec, address, ring_bytes, ring, _path), mode, gpu_ms, ngx_status = item
             try:
+                stamp_slot_header(ring, slot, e1=(mode == "e1"), ngx_status=ngx_status,
+                                  enhancer_gpu_ms=gpu_ms if mode == "e1" else 0.0)
+                if mode == "e1":
+                    HEADER_E1_FRAMES += 1
                 base = slot * VF_SLOT_BYTES + 4096
                 color = np.frombuffer(ring, np.uint8, VF_PLANE_BYTES, base).reshape(1080, 1920, 4)
                 if mode == "e1":

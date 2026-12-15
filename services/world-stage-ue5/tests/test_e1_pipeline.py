@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import mmap
 import queue
+import struct
 import sys
 import threading
 import time
@@ -76,15 +77,19 @@ def test_publish_split_and_e0_fallback_read_from_held_slot(tmp_path: Path) -> No
     ring = _ring()
     publish: queue.Queue = queue.Queue()
     split = SimpleNamespace(mode="split", split_x=0.5)
-    publish.put(((5, 1, 1, 1, 0, split, 0, len(ring), ring, Path("x")), "e1"))
+    publish.put(((5, 1, 1, 1, 0, split, 0, len(ring), ring, Path("x")), "e1", 7.5, 0))
     publish.put(None)
     hw._e1_publish_loop(publish)
     assert int(hw._latest_rgb[0, 0, 0]) == 11 and int(hw._latest_rgb[0, 1919, 0]) == 201
-    publish.put(((6, 1, 2, 1, 0, split, 0, len(ring), ring, Path("x")), "e0"))
+    publish.put(((6, 1, 2, 1, 0, split, 0, len(ring), ring, Path("x")), "e0", 0.0, 1))
     publish.put(None)
     hw._e1_publish_loop(publish)
     assert int(hw._latest_rgb[0, 1919, 0]) == 12 and hw.last_output_mode == "e0"
     assert released == [1, 2]
+    # Slot headers record what each frame was actually delivered with.
+    hdr = lambda slot, off, fmt: struct.unpack_from(fmt, ring, slot * VF_SLOT_BYTES + off)[0]
+    assert hdr(1, lgw.VF_HDR_TRANSPORT_MODE, "<I") == 1 and abs(hdr(1, lgw.VF_HDR_ENHANCER_GPU_MS, "<f") - 7.5) < 1e-6
+    assert hdr(2, lgw.VF_HDR_TRANSPORT_MODE, "<I") == 0 and hdr(2, lgw.VF_HDR_NGX_EVAL_STATUS, "<I") == 1
 
 
 def test_stream_stats_reports_output_rate_not_engine_rate(monkeypatch) -> None:
