@@ -6,7 +6,7 @@ import { publicationIdentity } from '../platform/publication-client'
 import { loadAssetResults, type LearningResult, type LearningDocument } from '../platform/learning-results'
 import type { AssetOpen } from '../platform/world-model'
 import PersonImages from './PersonImages.vue'
-import { personImages } from '../platform/person-images'
+import { personImages, personNotes } from '../platform/person-images'
 import PromptResult from './PromptResult.vue'
 import AgentReferenceCopy from './AgentReferenceCopy.vue'
 import HumanResult from './HumanResult.vue'
@@ -42,7 +42,7 @@ void load()
 <template><section class="asset-results" aria-label="资产成果正文">
 <WorldTrail v-if="!document" :items="[...parents,{label:asset.manifest.name}]"/><slot v-if="!document"/><div v-if="loading" class="state" role="status">正在读取固定版本的成果正文…</div>
 <div v-else-if="error" class="state error" role="alert"><p>{{error}}</p><button class="btn" @click="load">重新读取正文</button></div>
-<PersonImages v-else-if="!document && activeGallery && photos.length" :asset="asset" :files="photos"/>
+<PersonImages v-else-if="!document && activeGallery && (photos.length || personNotes(asset.manifest).length)" :asset="asset" :files="photos"/>
 <div v-else-if="!document" class="state">这份资产没有类型化成果正文，已保存文件见下方清单。</div>
 <template v-else><ResultBrowser :package-source="packageSource" :document="document" :results="businessOrder(document.results)" :code="r=>resultCode(r,document!)" :parents="parents" :label="asset.manifest.name" :audition="asset.manifest.asset_type==='sound'">
 <template #intro><header><h2>{{asset.manifest.name}}</h2><p>共 {{document.results.length}} 项 · 当前资产的固定版本</p></header><slot/></template>
