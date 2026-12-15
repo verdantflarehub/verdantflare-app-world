@@ -442,6 +442,9 @@ class LiveHardwareController:
         self._seq_first_frame: dict[int, int] = {}
         # Real per-engine-frame record for Take camera samples: frame_id -> (ready_ns, applied_command_seq, cut_gen).
         self._frame_log: "collections.OrderedDict[int, tuple[int, int, int]]" = collections.OrderedDict()
+        self._cut_seqs: set[int] = set()
+        self._last_stamped_seq = 0
+        self._cut_gen = 0
         self._v4_sock: socket.socket | None = None
         self.last_output_mode = "e0"
         self._scheduled: list[tuple[int, Any]] = []
@@ -670,6 +673,9 @@ class LiveHardwareController:
             self._latest_applied_seq = 0
             self._seq_first_frame = {}
             self._frame_log.clear()
+            self._cut_seqs = set()
+            self._last_stamped_seq = 0
+            self._cut_gen = 0
             CUT_FRAMES.clear()
             self._scheduled = []
         bridge = ctypes.CDLL(str(Path(__file__).resolve().parent / "build/libvf_frame_bus.so"))
@@ -917,13 +923,14 @@ class LiveHardwareController:
                     slot, claim, want_e1 = -1, False, False
                 bus.record_engine_frame(fid, ready, monotonic_raw_ns(), ue_gpu_ms=meta.ue_gpu_ms or None)
                 spec = bus.spec
+            reset = self.history_reset_for(int(meta.applied_command_seq), int(meta.history_reset))
             try:
                 # Raw (claimed, not yet enhanced) and E0 frames are E0 until enhancement succeeds.
                 stamp_slot_header(ring, slot if slot >= 0 else fid % 3, e1=False)
             except (ValueError, BufferError, struct.error):
                 pass
             if claim:
-                pending.put_nowait((fid, ready, slot, int(meta.mv_encoding), int(meta.history_reset), spec,
+                pending.put_nowait((fid, ready, slot, int(meta.mv_encoding), reset, spec,
                                     address, len(ring), ring, bus.shm_path))
             published = claim  # claimed frames are published by the E1 publish thread
             with self._lock:
@@ -937,7 +944,7 @@ class LiveHardwareController:
                 self._latest_applied_seq = max(self._latest_applied_seq, int(meta.applied_command_seq))
                 if meta.applied_command_seq and int(meta.applied_command_seq) not in self._seq_first_frame:
                     self._seq_first_frame[int(meta.applied_command_seq)] = fid
-                cut_gen = int(meta.history_reset)
+                cut_gen = self._cut_gen if reset else 0
                 self._frame_log[int(fid)] = (int(ready), int(meta.applied_command_seq), cut_gen)
                 while len(self._frame_log) > FRAME_LOG_MAX:
                     self._frame_log.popitem(last=False)
@@ -1040,6 +1047,25 @@ class LiveHardwareController:
                 sock.close()
             except OSError:
                 pass
+
+    def register_cut(self, command_seq: int) -> None:
+        """A camera cut command: its history reset lands on the first frame stamped with its seq."""
+        with self._lock:
+            self._cut_seqs.add(int(command_seq))
+
+    def history_reset_for(self, applied_seq: int, header_reset: int) -> int:
+        """1 on the first frame whose header carries a newer command_seq that includes a cut, or
+        when the exporter itself flags a reset (session start). Deriving the cut from the stamped
+        seq keeps the cut frame, the header seq and the applied_frame_id receipt on one frame."""
+        with self._lock:
+            reset = 1 if header_reset else 0
+            if applied_seq > self._last_stamped_seq:
+                if any(self._last_stamped_seq < s <= applied_seq for s in self._cut_seqs):
+                    reset = 1
+                self._last_stamped_seq = applied_seq
+            if reset:
+                self._cut_gen += 1
+            return reset
 
     def frame_records(self, start: int, end: int) -> list[tuple[int, int, int, int]] | None:
         """(frame_id, ready_ns, applied_command_seq, cut_gen) for every engine frame in [start, end],

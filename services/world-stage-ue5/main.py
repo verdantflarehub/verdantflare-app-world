@@ -737,9 +737,10 @@ def create_stage_runtime_app(
         try:
             calls = rc.build(cmd, now_lights)
             if cmd.get("bHistoryReset"):
-                cut_generation = active_session.get("cut_generation", 0) + 1
-                active_session["cut_generation"] = cut_generation
-                calls.append(rc.console_call(f"vf.Stage.HistoryReset {cut_generation}"))
+                # No separate vf.Stage.HistoryReset call (Remote Control runs one request per engine
+                # tick, so it landed a frame away from the seq stamp): the frame pump marks the cut on
+                # the first frame stamped with this seq, the same frame the receipt reports.
+                live_hw.register_cut(cmd_seq)
             # Stamp last: the exporter copies this into every frame rendered after the command.
             calls.append(rc.console_call(f"vf.Stage.AppliedCommandSeq {cmd_seq}"))
             rc.run(calls)

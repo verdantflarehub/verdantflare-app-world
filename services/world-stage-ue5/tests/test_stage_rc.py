@@ -243,3 +243,34 @@ def test_bus_frame_codes_treat_slot_zero_as_a_claim():
     assert bus_frame_code(False, 1) == (True, False, -1)
     assert bus_frame_code(False, 0) == (False, False, -1)
     assert bus_frame_code(False, -1) == (False, True, -1)
+
+
+def test_camera_commands_send_only_changed_calls_with_the_view_change_last():
+    fake = FakeRC({"cam_wide_cut": [LEVEL + ".CameraActor_1"], "cam_dolly_main": [LEVEL + ".CameraActor_0"]})
+    rc = StageRemoteControl(MAP, opener=fake)
+    fns = lambda calls: [c["functionName"] for c in calls]
+    # First cut to a camera: optics, pose, then the view-target switch.
+    assert fns(rc.build({"Camera": CAMERA}, [])) == ["SetFieldOfView", "SetAspectRatio", "K2_SetActorLocationAndRotation", "SetViewTargetWithBlend"]
+    # A move of the viewed camera with unchanged optics is a single call.
+    moved = dict(CAMERA, LocationCm=[-500, 220, 210])
+    assert fns(rc.build({"Camera": moved}, [])) == ["K2_SetActorLocationAndRotation"]
+    # Changed focal length on the same camera: optics first, the move (view change) last.
+    zoom = dict(moved, FocalLengthMm=50)
+    assert fns(rc.build({"Camera": zoom}, [])) == ["SetFieldOfView", "K2_SetActorLocationAndRotation"]
+    # Cutting to another camera places it and switches the view last.
+    other = dict(CAMERA, CameraId="cam_dolly_main")
+    assert fns(rc.build({"Camera": other}, []))[-2:] == ["K2_SetActorLocationAndRotation", "SetViewTargetWithBlend"]
+
+
+def test_cut_is_derived_from_the_first_frame_stamped_with_the_cut_seq(tmp_path):
+    from live_gpu_webrtc import LiveHardwareController
+    hw = LiveHardwareController(ddc_root=tmp_path, ngx_root=tmp_path)
+    hw.register_cut(7)
+    # Session start: the exporter flags the first frame itself.
+    assert hw.history_reset_for(0, 1) == 1
+    assert hw.history_reset_for(6, 0) == 0
+    assert hw.history_reset_for(7, 0) == 1  # first frame carrying the cut's seq
+    assert hw.history_reset_for(7, 0) == 0
+    assert hw.history_reset_for(9, 0) == 0  # later non-cut commands
+    hw.register_cut(11)
+    assert hw.history_reset_for(12, 0) == 1  # a skipped-over cut seq still resets once

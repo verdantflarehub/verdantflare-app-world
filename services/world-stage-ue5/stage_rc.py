@@ -6,8 +6,11 @@ importer carry their Stage Rig id as an actor tag, so commands are resolved with
 ``GameplayStatics.GetAllActorsWithTag`` and applied through ordinary engine
 functions (light component setters, actor transform, camera FOV, view target).
 Calls are sent one by one: ``/remote/batch`` terminates the packaged UE 5.5.4
-runtime (``StaticShutdownAfterError``, observed on 5090 dev 2026-12-14), so a
-command may span two engine ticks; the applied frame is taken after the last call.
+runtime (``StaticShutdownAfterError``, observed on 5090 dev 2026-12-14), and Remote
+Control serves one request per engine tick. Camera commands therefore send only the
+calls whose values changed, with the call that changes the rendered view last, right
+before the command-seq stamp; the frame showing the change can still lead the stamped
+frame by one tick (closing that needs a single plugin call that moves and stamps).
 """
 from __future__ import annotations
 
@@ -114,6 +117,9 @@ class StageRemoteControl:
         self.timeout = timeout
         self._open = opener or (lambda req, t: urllib.request.urlopen(req, timeout=t))
         self._actors: dict[str, str] = {}
+        # Last values sent per camera actor, and the current view target (None until the first cut).
+        self._camera_state: dict[str, dict[str, float]] = {}
+        self._view_target: str | None = None
         self._pc: str | None = None
         self._lock = threading.Lock()
 
@@ -164,8 +170,27 @@ class StageRemoteControl:
         cam = cmd.get("Camera")
         if isinstance(cam, dict):
             tag = cam.get("CameraId") or "cam_dolly_main"
-            calls += camera_calls(self.actor(str(tag)), cam, self.player_controller())
+            calls += self.camera_delta_calls(self.actor(str(tag)), cam)
         return calls
+
+    def camera_delta_calls(self, actor: str, cam: dict[str, Any]) -> list[dict[str, Any]]:
+        """Only the camera calls whose values changed; the view-changing call goes last."""
+        full = camera_calls(actor, cam, self.player_controller())
+        pose, fov, aspect, view = full
+        prev = self._camera_state.get(actor, {})
+        out = []
+        fov_v, aspect_v = fov["parameters"]["InFieldOfView"], aspect["parameters"]["InAspectRatio"]
+        if prev.get("fov") != fov_v:
+            out.append(fov)
+        if prev.get("aspect") != aspect_v:
+            out.append(aspect)
+        self._camera_state[actor] = {"fov": fov_v, "aspect": aspect_v}
+        if self._view_target == actor:
+            out.append(pose)  # same camera: the move itself changes the view
+        else:
+            out += [pose, view]  # switching cameras: place the new one, then cut to it
+            self._view_target = actor
+        return out
 
     def run(self, calls: list[dict[str, Any]]) -> None:
         for index, call in enumerate(calls):
