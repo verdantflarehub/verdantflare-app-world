@@ -186,6 +186,10 @@ func digestOf(v any) string { raw, _ := json.Marshal(v); return hexSHA(raw) }
 func (f *fakeScheduler) Acquire(_ context.Context, req StageAcquireRequest) (StageLeaseDecision, int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// Station :5056 only knows these priority classes; anything else is a 400.
+	if req.PriorityClass != "human_wake" && req.PriorityClass != "shared_slice" && req.PriorityClass != "exclusive_batch" {
+		return StageLeaseDecision{}, 400, fmt.Errorf("%w: invalid priority_class %q", errDependency, req.PriorityClass)
+	}
 	if id, ok := f.acquireByKey[req.IdempotencyKey]; ok {
 		l := f.leases[id]
 		if l.keys[req.IdempotencyKey] != digestOf(req) {

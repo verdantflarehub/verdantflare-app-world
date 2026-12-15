@@ -392,7 +392,7 @@ func (s *ReplayScheduler) stepQueued(ctx context.Context, r StageReplay) error {
 	nonce := "replay-" + r.ReplayJobID
 	dec, _, err := s.Leases.Acquire(ctx, StageAcquireRequest{
 		IdempotencyKey: "replay-acquire-" + r.ReplayJobID, ConsumerKind: "world_stage_ue5", TaskID: r.ReplayJobID, AttemptID: nonce,
-		StageID: "l2_cycles", CardCount: 1, K8sSlotsRequired: 1, PeakBudgetMiB: peak, StartupFreeMiB: peak, PriorityClass: "background",
+		StageID: "l2_cycles", CardCount: 1, K8sSlotsRequired: 1, PeakBudgetMiB: peak, StartupFreeMiB: peak, PriorityClass: "exclusive_batch",
 		TTLSeconds: ttl, RunNonce: nonce,
 	})
 	if err != nil {
