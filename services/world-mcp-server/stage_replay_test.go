@@ -280,3 +280,22 @@ func TestReplayCreateIsIdempotentAndNeedsASealedTake(t *testing.T) {
 		t.Fatal("a look different from the sealed take must be refused")
 	}
 }
+
+func TestReplaySchedulerWaitsWhenNoCardFitsYet(t *testing.T) {
+	f := newReplayFixture(t, LookRawCycles)
+	f.leases.topologyFirst = 2
+	r := f.step(t, 2)
+	if r.State != ReplayQueued || readProgress(r).LastError != "WAITING_FOR_CARD" {
+		t.Fatalf("a busy card must keep the job queued: %s %q", r.State, readProgress(r).LastError)
+	}
+	r = f.step(t, 1)
+	if r.State != ReplayLeasing {
+		t.Fatalf("job must lease once a card frees up: %s", r.State)
+	}
+	g := newReplayFixture(t, LookRawCycles)
+	g.leases.topologyFirst = 100
+	g.clock.Advance(replayCardWait + time.Minute)
+	if r := g.step(t, 1); r.State != ReplayFailed {
+		t.Fatalf("job must fail after waiting too long for a card: %s", r.State)
+	}
+}

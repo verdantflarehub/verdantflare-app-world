@@ -185,6 +185,7 @@ type fakeScheduler struct {
 	leases        map[string]*fakeLease
 	acquireByKey  map[string]string
 	queueFirst    int // number of acquires that return 202 queued first
+	topologyFirst int // number of acquires rejected with TOPOLOGY_UNSATISFIABLE first
 	gpus          []string
 	acquires      int
 	warmsBlocked  bool
@@ -220,6 +221,11 @@ func (f *fakeScheduler) Acquire(_ context.Context, req StageAcquireRequest) (Sta
 	id := uuid.NewString()
 	l := &fakeLease{keys: map[string]string{req.IdempotencyKey: digestOf(req)}}
 	l.dec = StageLeaseDecision{LeaseID: id, HolderAppID: "world-stage-ue5", NodeUID: "node-1", Version: 1, GPUUUIDs: []string{}}
+	if f.topologyFirst > 0 {
+		f.topologyFirst--
+		delete(f.acquireByKey, req.IdempotencyKey)
+		return StageLeaseDecision{}, 409, errLeaseTopology
+	}
 	if f.queueFirst > 0 {
 		f.queueFirst--
 		l.dec.State = "queued"

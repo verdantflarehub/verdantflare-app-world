@@ -31,6 +31,7 @@ const (
 	CyclesWorkload        = "world-stage-cycles"
 	CyclesProtocol        = "stage-cycles/v1"
 	replayHeartbeatEvery  = 30 * time.Second
+	replayCardWait        = 30 * time.Minute
 	replayMaxMasterBytes  = 18 << 20
 	replayMaxFrameBytes   = 32 << 20
 	replayMaxReceiptBytes = 4 << 20
@@ -400,6 +401,11 @@ func (s *ReplayScheduler) stepQueued(ctx context.Context, r StageReplay) error {
 	if err != nil {
 		if errors.Is(err, errDependency) {
 			return err
+		}
+		// No card fits right now (for example both cards are settling after a release): stay queued
+		// and retry, failing only if no card frees up within replayCardWait.
+		if errors.Is(err, errLeaseTopology) && s.now().Sub(r.CreatedAt) < replayCardWait {
+			return s.note(ctx, r, "WAITING_FOR_CARD")
 		}
 		return s.fail(ctx, r, "ACQUIRE_REJECTED: "+err.Error())
 	}
