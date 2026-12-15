@@ -84,15 +84,16 @@ func (f *fakeReplayFiles) Fetch(_ context.Context, _ string, rel string, max int
 }
 
 type replayFixture struct {
-	clock  *fakeClock
-	store  *MemoryStageStore
-	leases *fakeScheduler
-	engine *fakeWorkloadEngine
-	cycles *fakeCycles
-	files  *fakeReplayFiles
-	arts   *fakeArtifacts
-	sched  *ReplayScheduler
-	job    StageReplay
+	clock    *fakeClock
+	store    *MemoryStageStore
+	leases   *fakeScheduler
+	engine   *fakeWorkloadEngine
+	cycles   *fakeCycles
+	files    *fakeReplayFiles
+	arts     *fakeArtifacts
+	sched    *ReplayScheduler
+	projects *fakeProjects
+	job      StageReplay
 }
 
 func newReplayFixture(t *testing.T, look string) *replayFixture {
@@ -120,9 +121,12 @@ func newReplayFixture(t *testing.T, look string) *replayFixture {
 	cycles := &fakeCycles{gpu: leases.gpus[0], ready: true, receipt: receipt}
 	f := &replayFixture{clock: clock, store: store, leases: leases, engine: engine, cycles: cycles, files: &fakeReplayFiles{files: frames}, arts: newFakeArtifacts()}
 	f.arts.strictPrincipal = true
+	f.projects = newFakeProjects()
 	f.sched = &ReplayScheduler{Store: store, Takes: store, Leases: leases, Engine: engine, Cycles: cycles, Files: f.files, Artifacts: f.arts,
 		BasePackage: "VFStageBase_v1", PeakBudgetMiB: 16384, LeaseTTL: 90, Now: clock.Now}
 	org, project := "01a0fbf9-0a33-7c31-90d0-a51e3b0a9781", "01a26367-b5b8-7d6e-8804-93bb8521199c"
+	f.projects.grant(org, project, true)
+	f.sched.Projects = f.projects
 	payload := json.RawMessage(`{"frame_count":3}`)
 	store.takes["take_1"] = StageTake{OrganizationID: org, ProjectID: project, SessionID: "stg_1", TakeID: "take_1", State: "sealed", LookReproducibility: look,
 		Payload: payload, SHA256: sha256Hex(payload)}
@@ -196,9 +200,19 @@ func TestReplaySchedulerRendersPublishesAndReleasesTheLease(t *testing.T) {
 		t.Fatalf("publish: %s %s %s", r.State, r.FailureReason, readProgress(r).LastError)
 	}
 	var out struct {
-		Outputs []replayOutput `json:"outputs"`
+		Outputs         []replayOutput `json:"outputs"`
+		ProjectRevision string         `json:"project_revision_id"`
 	}
 	_ = json.Unmarshal(r.Outputs, &out)
+	if !validUUID(out.ProjectRevision) || len(f.projects.commits) != 1 {
+		t.Fatalf("outputs must be committed as one project revision: %q commits=%d", out.ProjectRevision, len(f.projects.commits))
+	}
+	for _, c := range f.projects.commits {
+		ups := c["changes"].(map[string]any)["upsert_files"].([]map[string]any)
+		if len(ups) != 5 || ups[0]["path"] != "replays/"+r.ReplayJobID+"/master_mp4.mp4" || ups[0]["role"] != "l2_replay" {
+			t.Fatalf("commit upserts: %+v", ups)
+		}
+	}
 	if len(out.Outputs) != 5 || out.Outputs[0].Name != "master_mp4" || out.Outputs[0].MediaType != "video/mp4" {
 		t.Fatalf("outputs: %+v", out.Outputs)
 	}

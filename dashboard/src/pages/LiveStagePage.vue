@@ -608,9 +608,13 @@ async function submitReplayL2() {
   }
 }
 
-/** Unscoped read: replay outputs are org-owned artifacts written by world-mcp, not project revision files. */
-async function replayOutputURL(out: ReplayOutput): Promise<string> {
-  const res = (await sdk.capabilities.call('artifact.read', { mode: 'download', content_ref: { ...out.content_ref } })) as { content_path?: unknown }
+/** Replay outputs are committed as a project revision (replays/<job>/), read with that revision scope. */
+async function replayOutputURL(out: ReplayOutput, revisionId: string): Promise<string> {
+  const res = (await sdk.capabilities.call('artifact.read', {
+    mode: 'download',
+    content_ref: { ...out.content_ref },
+    access: { project_id: projectId.value, project_revision_id: revisionId },
+  })) as { content_path?: unknown }
   const path = res?.content_path
   if (typeof path !== 'string' || !path.startsWith('/studio/')) throw new Error(`回放产物 ${out.name} 的下载地址无效。`)
   return path
@@ -626,8 +630,10 @@ async function refreshReplay() {
       stopReplayPoll()
       if (view.state === 'done' && !replayVideoUrl.value) {
         const media = replayMedia(view)
-        if (media.video) replayVideoUrl.value = await replayOutputURL(media.video)
-        replayFrameUrls.value = await Promise.all(media.keyframes.map(async k => ({ index: k.index ?? 0, frameId: k.frame_id, url: await replayOutputURL(k) })))
+        const rev = view.outputs?.project_revision_id || ''
+        if (!rev) throw new Error('回放成品尚未提交为项目修订。')
+        if (media.video) replayVideoUrl.value = await replayOutputURL(media.video, rev)
+        replayFrameUrls.value = await Promise.all(media.keyframes.map(async k => ({ index: k.index ?? 0, frameId: k.frame_id, url: await replayOutputURL(k, rev) })))
       }
     }
   } catch (cause) {

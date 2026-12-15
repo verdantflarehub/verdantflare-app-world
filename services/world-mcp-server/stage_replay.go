@@ -245,6 +245,7 @@ type replayProgress struct {
 	PendingFailure   string            `json:"pending_failure,omitempty"`
 	RenderReceipt    json.RawMessage   `json:"render_receipt,omitempty"`
 	WriteIDs         map[string]string `json:"write_ids,omitempty"`
+	CommitID         string            `json:"commit_id,omitempty"`
 	LastError        string            `json:"last_error,omitempty"`
 	AwaitingL1Since  *time.Time        `json:"awaiting_l1_since,omitempty"`
 	RenderStartedAt  *time.Time        `json:"render_started_at,omitempty"`
@@ -271,6 +272,7 @@ type ReplayScheduler struct {
 	Cycles        StageCyclesClient
 	Files         StageReplayFiles
 	Artifacts     ArtifactUploader
+	Projects      ProjectClient
 	BasePackage   string
 	PeakBudgetMiB int64
 	LeaseTTL      int64
@@ -752,12 +754,68 @@ func (s *ReplayScheduler) stepPublishing(ctx context.Context, r StageReplay) err
 	if err := publish("render_receipt", "cycles/receipt.json", "application/json", "", replayMaxReceiptBytes, nil, nil); err != nil {
 		return s.publishErr(ctx, r, err)
 	}
-	outRaw, _ := json.Marshal(map[string]any{"outputs": outputs, "frame_count": n, "fps": plan.FPS, "look_reproducibility": r.LookReproducibility})
+	// A19: commit the outputs as a new project revision (replays/<job>/) so every surface can read
+	// them with a project-revision scope. The commit id is persisted once, so retries are idempotent.
+	if p.CommitID == "" {
+		v, err := uuid.NewV7()
+		if err != nil {
+			return err
+		}
+		p.CommitID = v.String()
+		if _, err := s.update(ctx, r, func(_ *StageReplay, q *replayProgress) { q.CommitID = p.CommitID }); err != nil {
+			return err
+		}
+	}
+	revisionID, err := s.commitOutputs(ctx, auth, r, p.CommitID, outputs)
+	if err != nil {
+		return s.publishErr(ctx, r, err)
+	}
+	outRaw, _ := json.Marshal(map[string]any{"outputs": outputs, "frame_count": n, "fps": plan.FPS, "look_reproducibility": r.LookReproducibility,
+		"project_revision_id": revisionID})
 	_, err = s.update(ctx, r, func(n *StageReplay, q *replayProgress) {
 		n.State, n.Outputs, n.Receipt = ReplayDone, outRaw, p.RenderReceipt
 		q.LastError = ""
 	})
 	return err
+}
+
+var replayExt = map[string]string{"video/mp4": ".mp4", "image/png": ".png", "application/json": ".json"}
+
+func (s *ReplayScheduler) commitOutputs(ctx context.Context, auth Authority, r StageReplay, commitID string, outputs []replayOutput) (string, error) {
+	if s.Projects == nil {
+		return "", fmt.Errorf("%w: project service not configured", errDependency)
+	}
+	proj, err := s.Projects.Open(ctx, auth, r.ProjectID, "", true)
+	if err != nil {
+		return "", err
+	}
+	existing := map[string]string{}
+	for _, f := range proj.Manifest.Files {
+		existing[strings.ToLower(f.Path)] = f.FileID
+	}
+	upserts := make([]map[string]any, 0, len(outputs))
+	for _, o := range outputs {
+		p := "replays/" + r.ReplayJobID + "/" + o.Name + replayExt[o.MediaType]
+		e := map[string]any{"path": p, "role": "l2_replay", "content_ref": map[string]any{
+			"store_id": o.Ref.StoreID, "artifact_id": o.Ref.ArtifactID, "version_id": o.Ref.VersionID}}
+		if id, ok := existing[strings.ToLower(p)]; ok && validUUID(id) {
+			e["file_id"] = id
+		}
+		upserts = append(upserts, e)
+	}
+	res, err := s.Projects.Commit(ctx, auth, map[string]any{"project_id": r.ProjectID, "expected_revision_id": proj.HeadRevisionID,
+		"commit_id": commitID, "changes": map[string]any{"upsert_files": upserts}})
+	if err != nil {
+		if errors.Is(err, errConflict) {
+			// The head moved: retry on the next pass against the new head with the same commit id.
+			return "", fmt.Errorf("%w: project head moved", errDependency)
+		}
+		return "", err
+	}
+	if res.ProjectID != r.ProjectID || !validUUID(res.RevisionID) {
+		return "", fmt.Errorf("%w: malformed commit result", errDependency)
+	}
+	return res.RevisionID, nil
 }
 
 func (s *ReplayScheduler) publishErr(ctx context.Context, r StageReplay, err error) error {
@@ -813,6 +871,6 @@ func replaySchedulerFromEnv(stage *StageControlPlane, artifacts ArtifactUploader
 	if v, err := strconv.ParseInt(strings.TrimSpace(os.Getenv("WORLD_STAGE_CYCLES_PEAK_MIB")), 10, 64); err == nil && v > 0 {
 		peak = v
 	}
-	return &ReplayScheduler{Store: store, Takes: stage.Store, Leases: stage.Leases, Engine: engine, Cycles: cycles, Files: files, Artifacts: artifacts,
+	return &ReplayScheduler{Store: store, Takes: stage.Store, Leases: stage.Leases, Engine: engine, Cycles: cycles, Files: files, Artifacts: artifacts, Projects: stage.Projects,
 		BasePackage: stage.BasePackage, PeakBudgetMiB: peak, LeaseTTL: stage.LeaseTTLSeconds, Log: slog.Default()}, nil
 }

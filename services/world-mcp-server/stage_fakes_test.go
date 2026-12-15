@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -42,6 +41,8 @@ type fakeProjects struct {
 	writable map[string]bool // org/project -> write
 	readable map[string]bool
 	calls    int
+	commits  map[string]map[string]any // commit_id -> payload
+	revs     map[string]string         // commit_id -> revision id
 }
 
 func newFakeProjects() *fakeProjects {
@@ -71,8 +72,26 @@ func (f *fakeProjects) Open(_ context.Context, auth Authority, projectID, revisi
 	return ProjectOpenResponse{ProjectID: projectID, RevisionID: revisionID, CanWrite: f.writable[key]}, nil
 }
 
-func (f *fakeProjects) Commit(context.Context, Authority, map[string]any) (ProjectCommitResponse, error) {
-	return ProjectCommitResponse{}, errors.New("unused")
+func (f *fakeProjects) Commit(_ context.Context, auth Authority, payload map[string]any) (ProjectCommitResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	project, _ := payload["project_id"].(string)
+	commitID, _ := payload["commit_id"].(string)
+	if !f.writable[auth.OrganizationID+"/"+project] {
+		return ProjectCommitResponse{}, errForbidden
+	}
+	if !validUUID(commitID) {
+		return ProjectCommitResponse{}, errInvalid
+	}
+	if f.commits == nil {
+		f.commits, f.revs = map[string]map[string]any{}, map[string]string{}
+	}
+	if rev, ok := f.revs[commitID]; ok { // the project service is idempotent on commit_id
+		return ProjectCommitResponse{ProjectID: project, RevisionID: rev}, nil
+	}
+	f.commits[commitID] = payload
+	f.revs[commitID] = uuid.NewString()
+	return ProjectCommitResponse{ProjectID: project, RevisionID: f.revs[commitID]}, nil
 }
 
 // ---- set package ----

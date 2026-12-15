@@ -21,7 +21,7 @@ export interface ReplayStatusView {
   frame_count: number
   awaiting_l1_release?: boolean
   failure_reason?: string
-  outputs?: { outputs?: ReplayOutput[]; frame_count?: number; fps?: number }
+  outputs?: { outputs?: ReplayOutput[]; frame_count?: number; fps?: number; project_revision_id?: string }
 }
 
 export const REPLAY_STATE_LABEL: Record<ReplayState, string> = {
