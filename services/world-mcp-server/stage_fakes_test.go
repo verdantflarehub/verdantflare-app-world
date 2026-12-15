@@ -544,7 +544,12 @@ func (a *fakeArtifacts) GetMetadata(_ context.Context, _ Authority, ref ContentR
 	return ArtifactMetadata{StoreID: ref.StoreID, ArtifactID: ref.ArtifactID, VersionID: ref.VersionID, Size: int64(len(b)), SHA256: hexSHA(b)}, nil
 }
 
-func (a *fakeArtifacts) DownloadContent(_ context.Context, _ Authority, ref ContentRef, _, _ string, w io.Writer, max int64) (int64, error) {
+func (a *fakeArtifacts) DownloadContent(_ context.Context, _ Authority, ref ContentRef, projectID, revisionID string, w io.Writer, max int64) (int64, error) {
+	// Station Artifact accepts a project scope only as a (project_id, project_revision_id) pair:
+	// half a pair is a 400 there, which the client maps to errInvalid.
+	if (projectID == "") != (revisionID == "") {
+		return 0, errInvalid
+	}
 	a.mu.Lock()
 	b, ok := a.content[ref.VersionID]
 	a.downloads++

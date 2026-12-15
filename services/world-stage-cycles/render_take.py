@@ -281,7 +281,7 @@ def main() -> None:
     device = _setup_device()
     backdrop = _import_backdrop(Path(job["scene_glb_path"]))
     roles = _apply_material_roles(rig.get("material_overrides") or [])
-    states = tm.light_states_per_frame(rig.get("lights") or [], take.get("light_track") or [], int(take["start_frame"]), n)
+    states = tm.light_states_per_frame(rig.get("lights") or [], take.get("light_track") or [], [int(f["frame_id"]) for f in track])
     lights = _build_lights(rig.get("lights") or [], states)
     camera = _build_camera(track)
     ev100 = float((take.get("color") or {}).get("manual_ev100", (rig.get("color_pipeline") or {}).get("manual_ev100", 0.0)))

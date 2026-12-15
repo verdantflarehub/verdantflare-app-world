@@ -59,7 +59,7 @@ class TakeMathTest(unittest.TestCase):
         rig = [{"light_id": "g1", "kind": "point", "position_m": [0, 2, 0], "rotation_xyzw": [0, 0, 0, 1],
                 "luminous_intensity_cd": 100.0, "kelvin": 2700, "tint_rgb": [1, 1, 1], "enabled": False}]
         track = [{"frame_id": 12, "light_id": "g1", "photometry": {"unit": "cd", "value": 400.0}, "enabled": True, "command_seq": 3}]
-        states = tm.light_states_per_frame(rig, track, start_frame=10, frame_count=4)
+        states = tm.light_states_per_frame(rig, track, [10, 11, 12, 13])
         self.assertFalse(states[0]["g1"]["enabled"])
         self.assertFalse(states[1]["g1"]["enabled"])
         self.assertTrue(states[2]["g1"]["enabled"])

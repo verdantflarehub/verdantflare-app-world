@@ -115,8 +115,12 @@ def light_color(kelvin: float, tint: Iterable[float] | None) -> tuple[float, flo
     return (k[0] * t[0], k[1] * t[1], k[2] * t[2])
 
 
-def light_states_per_frame(rig_lights: list[dict], light_track: list[dict], start_frame: int, frame_count: int) -> list[dict[str, dict]]:
-    """Resolve each light's state for every Take frame (events apply from their frame on)."""
+def light_states_per_frame(rig_lights: list[dict], light_track: list[dict], frame_ids: Sequence[int]) -> list[dict[str, dict]]:
+    """Resolve each light's state for every Take frame.
+
+    ``frame_ids`` are the source engine frame ids of the Take's camera_track (24 fps resampled),
+    the same id space as light_track events, which apply from their frame on.
+    """
     state: dict[str, dict] = {}
     for l in rig_lights:
         unit, value = rig_light_photometry(l)
@@ -129,8 +133,8 @@ def light_states_per_frame(rig_lights: list[dict], light_track: list[dict], star
     events = sorted(light_track or [], key=lambda e: (int(e.get("frame_id", 0)), int(e.get("command_seq", 0))))
     out: list[dict[str, dict]] = []
     ei = 0
-    for idx in range(frame_count):
-        abs_fid = start_frame + idx
+    for abs_fid in frame_ids:
+        abs_fid = int(abs_fid)
         while ei < len(events) and int(events[ei].get("frame_id", 0)) <= abs_fid:
             ev = events[ei]
             cur = state.get(ev.get("light_id"))

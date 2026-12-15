@@ -230,6 +230,38 @@ func (cp *StageControlPlane) RecordTake(ctx context.Context, auth Authority, pro
 	return cp.finishTake(ctx, auth, reserved)
 }
 
+// takeSampleIndices resamples engine-rate camera samples onto the Take's 24 fps grid by
+// timestamp: for each grid instant it keeps the nearest engine frame (never interpolated, so
+// every Take frame is a real L1 frame that L2 can be registered against). Samples already at
+// or below 24 fps are kept as they are.
+func takeSampleIndices(samples []StageCameraSample) []int {
+	n := len(samples)
+	if n < 2 {
+		return []int{0}
+	}
+	stepUS := 1e6 / float64(takeFPS)
+	spanUS := float64(samples[n-1].TimestampUS - samples[0].TimestampUS)
+	if spanUS/float64(n-1) >= 0.9*stepUS {
+		out := make([]int, n)
+		for i := range out {
+			out[i] = i
+		}
+		return out
+	}
+	var out []int
+	j := 0
+	for k := 0; float64(k)*stepUS <= spanUS+stepUS/2; k++ {
+		target := float64(samples[0].TimestampUS) + float64(k)*stepUS
+		for j+1 < n && math.Abs(float64(samples[j+1].TimestampUS)-target) <= math.Abs(float64(samples[j].TimestampUS)-target) {
+			j++
+		}
+		if len(out) == 0 || out[len(out)-1] != j {
+			out = append(out, j)
+		}
+	}
+	return out
+}
+
 func canonicalTakeBytes(doc any) ([]byte, error) {
 	raw, err := json.Marshal(doc)
 	if err != nil {
@@ -263,7 +295,9 @@ func (cp *StageControlPlane) finishTake(ctx context.Context, auth Authority, t S
 	}
 	ref := ContentRef{StoreID: receipt.StoreID, ArtifactID: receipt.ArtifactID, VersionID: receipt.VersionID}
 	var buf bytes.Buffer
-	if _, err := cp.Artifacts.DownloadContent(ctx, auth, ref, t.ProjectID, "", &buf, t.SizeBytes); err != nil {
+	// Unscoped read: the Take is an org-owned artifact, and Station Artifact only accepts a
+	// project scope as a (project_id, project_revision_id) pair.
+	if _, err := cp.Artifacts.DownloadContent(ctx, auth, ref, "", "", &buf, t.SizeBytes); err != nil {
 		if errors.Is(err, errInvalid) {
 			return t, stageErr(http.StatusBadGateway, "ARTIFACT_HASH_MISMATCH", "artifact readback size differs from the sealed take")
 		}
@@ -386,6 +420,9 @@ func buildTakeLog(s StageSession, commands []StageCommand, samples []StageCamera
 		CameraTrack: []takeCameraFrame{}, LightTrack: []takeLightEvent{}, EnhancerTrack: []takeEnhancerEvent{},
 	}
 	t0 := samples[0].TimestampUS
+	keep := takeSampleIndices(samples)
+	pick := 0
+	pendingCut := false
 	for i, smp := range samples {
 		if smp.FrameID != start+int64(i) {
 			return TakeLog{}, stageErr(http.StatusConflict, "TAKE_SAMPLES_INCOMPLETE", "camera samples are not contiguous at frame %d", start+int64(i))
@@ -404,13 +441,21 @@ func buildTakeLog(s StageSession, commands []StageCommand, samples []StageCamera
 		if smp.SensorWidthMM <= 0 || smp.SensorHeightMM <= 0 || smp.FocalLengthMM <= 0 {
 			return TakeLog{}, stageErr(http.StatusConflict, "TAKE_SAMPLES_INVALID", "non-physical optics at frame %d", smp.FrameID)
 		}
+		// A cut on an engine frame dropped by the 24 fps resampling carries to the next kept frame.
+		pendingCut = pendingCut || smp.HistoryReset || cuts[smp.FrameID]
+		if pick >= len(keep) || keep[pick] != i {
+			continue
+		}
+		pick++
 		doc.CameraTrack = append(doc.CameraTrack, takeCameraFrame{
 			FrameID: smp.FrameID, TimestampUS: smp.TimestampUS - t0, PositionM: round9v3(smp.PositionM), RotationXYZW: round9v4(normalizeQuat(smp.RotationXYZW)),
 			SensorWidthMM: smp.SensorWidthMM, SensorHeightMM: smp.SensorHeightMM, FocalLengthMM: smp.FocalLengthMM, SensorFit: "HORIZONTAL",
 			HorizontalFOVRad: round9(HorizontalFOV(smp.SensorWidthMM, smp.FocalLengthMM)), ClipNearM: smp.ClipNearM, ClipFarM: smp.ClipFarM,
-			HistoryReset: smp.HistoryReset || cuts[smp.FrameID],
+			HistoryReset: pendingCut,
 		})
+		pendingCut = false
 	}
+	doc.FrameCount = int64(len(doc.CameraTrack))
 	// Lights: full state at start_frame, then every applied change inside the window.
 	initial := map[string]lightPoint{}
 	for _, l := range s.Control.Rig.Lights {
@@ -543,7 +588,7 @@ func (cp *StageControlPlane) VerifyTakeForReplay(ctx context.Context, auth Autho
 	}
 	var buf bytes.Buffer
 	ref := ContentRef{StoreID: t.ArtifactStoreID, ArtifactID: t.ArtifactID, VersionID: t.ArtifactVersionID}
-	if _, err := cp.Artifacts.DownloadContent(ctx, auth, ref, projectID, "", &buf, t.SizeBytes); err != nil {
+	if _, err := cp.Artifacts.DownloadContent(ctx, auth, ref, "", "", &buf, t.SizeBytes); err != nil {
 		if errors.Is(err, errInvalid) {
 			return StageTake{}, TakeLog{}, stageErr(http.StatusConflict, "TAKE_HASH_MISMATCH", "take artifact content differs from the sealed take")
 		}

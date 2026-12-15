@@ -163,3 +163,32 @@ func TestStageTakeRequiresStreaming(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestTakeSampleIndicesResampleEngineRateTo24FPS(t *testing.T) {
+	// 60 Hz engine frames over 2 s resample to the 24 fps grid with real (nearest) frames.
+	var samples []StageCameraSample
+	for f := int64(0); f < 121; f++ {
+		samples = append(samples, StageCameraSample{FrameID: 1000 + f, TimestampUS: f * 16_667})
+	}
+	idx := takeSampleIndices(samples)
+	if len(idx) != 49 {
+		t.Fatalf("want 49 frames at 24 fps over 2 s, got %d", len(idx))
+	}
+	for k, i := range idx {
+		target := float64(k) * 1e6 / 24
+		if d := math.Abs(float64(samples[i].TimestampUS) - target); d > 8_334 {
+			t.Fatalf("frame %d picked %d us away from the grid", k, int64(d))
+		}
+		if k > 0 && i <= idx[k-1] {
+			t.Fatalf("indices must strictly increase: %v", idx)
+		}
+	}
+	// Already at 24 fps: keep everything.
+	var slow []StageCameraSample
+	for f := int64(0); f < 10; f++ {
+		slow = append(slow, StageCameraSample{FrameID: f, TimestampUS: f * 41_667})
+	}
+	if got := takeSampleIndices(slow); len(got) != 10 {
+		t.Fatalf("24 fps input must be kept whole, got %d", len(got))
+	}
+}
