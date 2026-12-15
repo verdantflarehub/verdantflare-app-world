@@ -105,6 +105,10 @@ VF_HDR_TRANSPORT_MODE = 12   # uint32 VFFrameTransportMode: 0 = E0 bypass, 1 = E
 VF_HDR_NGX_EVAL_STATUS = 92  # uint32, 0 = OK
 VF_HDR_ENHANCER_GPU_MS = 140  # float32
 HEADER_E1_FRAMES = 0
+# Camera cuts as seen in frame headers (T3.5): first engine frame of each new cut generation
+# (vf.Stage.HistoryReset) with the applied command seq, so a set_camera receipt can be checked
+# against the frame that actually carried history_reset.
+CUT_FRAMES: "list[dict[str, int]]" = []
 
 
 def stamp_slot_header(ring: Any, slot: int, *, e1: bool, ngx_status: int = 0, enhancer_gpu_ms: float = 0.0) -> None:
@@ -244,6 +248,7 @@ def stream_stats() -> dict[str, Any]:
     out["stream_pace_ms"] = {"e0": STREAM_PACE_E0_MS, "e1": STREAM_PACE_MS, "e1_2pass": STREAM_PACE_E1_2PASS_MS}
     out["pace_late_frames"] = PACE_LATE_FRAMES
     out["header_e1_frames"] = HEADER_E1_FRAMES
+    out["cut_frames"] = list(CUT_FRAMES[-8:])
     if enc:
         out.update({"encode_p50_ms": _pct(enc, 50), "encode_p99_ms": _pct(enc, 99)})
     return out
@@ -517,6 +522,11 @@ class LiveHardwareController:
         env = dict(os.environ)
         env["VF_FRAME_BUS_SHM_PATH"] = str(ring)
         env["VF_SESSION_GENERATION"] = str(generation)
+        # UE's TraceLog control server binds 0.0.0.0:1985 with no runtime switch; keep it on loopback.
+        shim = Path(__file__).resolve().parent / "build/libvf_bind_loopback.so"
+        if shim.is_file():
+            env["LD_PRELOAD"] = ":".join(p for p in (str(shim), env.get("LD_PRELOAD", "")) if p)
+            env.setdefault("VF_LOOPBACK_PORTS", "1985")
         if pwd is not None and hasattr(os, "geteuid") and os.geteuid() == 0:
             try:
                 pw = pwd.getpwnam("ubuntu")
@@ -654,6 +664,7 @@ class LiveHardwareController:
             self._latest_engine_ready_ns = 0
             self._latest_applied_seq = 0
             self._seq_first_frame = {}
+            CUT_FRAMES.clear()
             self._scheduled = []
         bridge = ctypes.CDLL(str(Path(__file__).resolve().parent / "build/libvf_frame_bus.so"))
         self._claim_frame = bridge.vf_bus_claim_frame
@@ -920,6 +931,15 @@ class LiveHardwareController:
                 self._latest_applied_seq = max(self._latest_applied_seq, int(meta.applied_command_seq))
                 if meta.applied_command_seq and int(meta.applied_command_seq) not in self._seq_first_frame:
                     self._seq_first_frame[int(meta.applied_command_seq)] = fid
+                cut_gen = int(meta.history_reset)
+                if cut_gen:
+                    last = CUT_FRAMES[-1] if CUT_FRAMES else None
+                    if last and last["cut_generation"] == cut_gen and int(fid) <= last["last_frame_id"] + 1:
+                        last["last_frame_id"] = int(fid)  # same cut still flagged on the next frame
+                    else:
+                        CUT_FRAMES.append({"cut_generation": cut_gen, "first_frame_id": int(fid), "last_frame_id": int(fid),
+                                           "applied_command_seq": int(meta.applied_command_seq)})
+                        del CUT_FRAMES[:-16]
                 due = [fn for target, fn in self._scheduled if target <= fid]
                 self._scheduled = [(t, fn) for t, fn in self._scheduled if t > fid]
             for fn in due:

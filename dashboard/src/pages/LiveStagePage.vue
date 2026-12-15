@@ -78,6 +78,7 @@ const rigGlobeIds = computed(() => globeIds(rigLights.value))
 const rigCameraIds = computed(() => cameraIds(rigCameras.value))
 const GLOBE_ON_INTENSITY = 400
 const STATUS_POLL_MS = 5000
+const COLD_START_WAIT_MS = 300_000
 let statusTimer: ReturnType<typeof setInterval> | null = null
 const storage = (() => { try { return typeof window !== 'undefined' ? window.localStorage : undefined } catch { return undefined } })()
 const kelvin = ref(4200)
@@ -202,6 +203,7 @@ async function pollStatus() {
     }
     applySessionSnapshot(view)
   } catch (cause) {
+    if (relaunchIfExpired(cause)) return
     if (cause instanceof StageRequestError && ['STAGE_SESSION_CLOSED', 'STAGE_SESSION_NOT_FOUND', 'STAGE_SESSION_CLOSING'].includes(cause.code)) {
       leaveLiveStage('L1 实时影棚会话已关闭，已回到 L0。')
     }
@@ -232,7 +234,24 @@ function applyEnhancerSnapshot(enh: EnhancerSpec) {
   cooldownRemainingSec.value = enh.cooldown_remaining_sec ?? 0
 }
 
+let relaunching = false
+/** Studio retires a dashboard session (410) on any binding change or lookup failure; a fresh page
+ * load opens a new one and the stored-session rejoin reattaches to a live L1 session. */
+function relaunchIfExpired(cause: unknown): boolean {
+  if (!(cause instanceof StageRequestError) || (cause.code !== 'DASHBOARD_SESSION_EXPIRED' && cause.status !== 410)) return false
+  if (!relaunching) {
+    relaunching = true
+    stopStatusPoll()
+    statusNotice.value = '工作台控制台会话已过期，正在重新打开工作台（实时影棚会话保持不变）…'
+    setTimeout(() => {
+      try { (window.top || window).location.reload() } catch { window.location.reload() }
+    }, 1500)
+  }
+  return true
+}
+
 function formatError(cause: unknown): string {
+  if (relaunchIfExpired(cause)) return '工作台控制台会话已过期，正在重新打开工作台…'
   if (cause instanceof StageRequestError) return `${cause.message} (${cause.code})`
   if (cause instanceof Error && cause.name === 'AbortError') return '页面已隐藏或会话已切换，请求已取消。'
   return cause instanceof Error ? cause.message : '实时片场请求暂时不可用。'
@@ -283,12 +302,19 @@ async function openLiveStage() {
     applySessionSnapshot(opened)
     writeStoredSession(storage, { projectId: projectId.value, revisionId: assetVersionId.value, sessionId: opened.stage_session_id, openKey, savedAt: Date.now() }, projectId.value, assetVersionId.value)
     tier.value = 'L1'
-    // The open view may predate the rig being loaded; status carries the declared lights and cameras.
-    try {
-      applySessionSnapshot(await client.call<StageSessionView>('stage.status', { stage_session_id: opened.stage_session_id }))
-    } catch {
-      // controls stay disabled until the next poll
+    // A cold start (image pull, cook) can outlast the open call: poll until the session streams.
+    let current: StageSessionView = opened
+    const startedAt = Date.now()
+    while (current.state !== 'streaming' && !isTerminalState(current.state) && Date.now() - startedAt < COLD_START_WAIT_MS) {
+      statusNotice.value = `5090 L1 影棚冷启动中（${current.state}，已等待 ${Math.round((Date.now() - startedAt) / 1000)} 秒）…`
+      await new Promise(resolve => setTimeout(resolve, 2000))
+      current = await client.call<StageSessionView>('stage.status', { stage_session_id: opened.stage_session_id })
     }
+    if (current.state !== 'streaming') {
+      throw new Error(isTerminalState(current.state) ? `L1 会话启动失败（${current.state}）。` : 'L1 影棚冷启动超时，请稍后重试。')
+    }
+    // The open view may predate the rig being loaded; status carries the declared lights and cameras.
+    applySessionSnapshot(current)
 
     await activePeer?.closeSignalingAndPeer()
     activePeer = await client.connectWebRTC({
@@ -599,6 +625,8 @@ watch([assetId, assetVersionId], () => {
 })
 
 const stopContext = sdk.context.subscribe(() => {
+  // Only an actual organization/context switch with live state needs teardown and a notice.
+  if (!session.value && !activePeer) return
   stopStatusPoll()
   activePeer?.closeLocalPeer()
   activePeer = null

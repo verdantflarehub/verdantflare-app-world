@@ -34,7 +34,9 @@ const (
 	stageDataChannelLabel = "vf-stage-control"
 	maxSDPBytes           = 60 << 10
 	maxICECandidateBytes  = 4 << 10
-	defaultStageOpenWait  = 75 * time.Second
+	// Stays below the Studio gateway's 60 s budget for stage/open: a slow cold start (image pull,
+	// cook) returns the current state and the client keeps polling status instead of a 408.
+	defaultStageOpenWait  = 45 * time.Second
 	replayWidth           = 1920
 	replayHeight          = 1080
 	replayCyclesSamples   = 4096
@@ -469,8 +471,12 @@ func enhancerViews(es EnhancerState, now time.Time) (stageEnhancerView, stageCap
 		activeTransport = "e0"
 	}
 	runtime := es.Capabilities.RuntimeVersion
-	if runtime == "" {
+	if runtime == "" && es.Capabilities.Available {
 		runtime = StageNGXRuntime
+	}
+	if !es.Capabilities.Available {
+		// No NGX runtime is loaded: do not advertise a version.
+		runtime = ""
 	}
 	caps := stageCapabilities{Enhancer: stageEnhancerCaps{Available: es.Capabilities.Available, ActiveTransport: activeTransport,
 		SupportedTransports: honestTransports(es.Capabilities.SupportedTransports), E2Status: StageE2Status, RuntimeVersion: runtime,
@@ -862,6 +868,21 @@ func (s *Server) waitStageReady(ctx context.Context, auth Authority, sess StageS
 	}
 }
 
+// stageTopLights is the rig's top (key) light: key_top when declared, else every directional light.
+func stageTopLights(lights map[string]StageLightState) map[string]bool {
+	out := map[string]bool{}
+	if _, ok := lights["key_top"]; ok {
+		out["key_top"] = true
+		return out
+	}
+	for id, l := range lights {
+		if l.Kind == "directional" {
+			out[id] = true
+		}
+	}
+	return out
+}
+
 func (s *Server) stageControlLight(ctx context.Context, auth Authority, decode func(any) error) (any, error) {
 	var req struct {
 		stageRef
@@ -988,6 +1009,13 @@ func (s *Server) stageSequenceLights(ctx context.Context, auth Authority, decode
 			}
 		}
 		if req.LockTopLight {
+			// The top light itself must not be addressed while it is locked.
+			top := stageTopLights(sess.Control.Lights)
+			for i, c := range cues {
+				if top[c.LightID] {
+					return nil, stageFieldErr(http.StatusUnprocessableEntity, "LIGHT_LOCKED", fmt.Sprintf("steps[%d].light_id", i), "top light %q is locked by lock_top_light", c.LightID)
+				}
+			}
 			// Lock every rig light the sequence does not address; the
 			// control plane then guarantees they stay untouched.
 			addressed := map[string]bool{}

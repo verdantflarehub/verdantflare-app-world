@@ -56,6 +56,7 @@ COPY ue5-plugin /app/ue5-plugin
 RUN mkdir -p /app/build && \
     g++ -O3 -std=c++20 -shared -fPIC /app/vf-frame-bus/src/vf_frame_bus.cpp \
         -I/app/vf-frame-bus/include -o /app/build/libvf_frame_bus.so && \
+    g++ -x c -O2 -shared -fPIC /app/vf-frame-bus/src/vf_bind_loopback.c -ldl -o /app/build/libvf_bind_loopback.so && \
     python3 -m venv /opt/venv && \
     /opt/venv/bin/pip install --no-cache-dir \
         "aiortc>=1.9.0" \
