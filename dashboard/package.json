@@ -1,7 +1,7 @@
 {
   "name": "@verdantflare/app-world-dashboard",
   "private": true,
-  "version": "0.1.100",
+  "version": "0.1.101",
   "type": "module",
   "scripts": {
     "typecheck": "vue-tsc --noEmit",
@@ -9,12 +9,15 @@
     "build": "vite build --configLoader runner && node scripts/prepare-dashboard.mjs world"
   },
   "dependencies": {
+    "@sparkjsdev/spark": "2.4.0",
     "ajv": "8.17.1",
     "ajv-formats": "3.0.1",
+    "three": "0.187.0",
     "vue": "3.5.30",
     "vue-router": "4.6.4"
   },
   "devDependencies": {
+    "@types/three": "0.187.0",
     "@vitejs/plugin-vue": "6.0.4",
     "typescript": "5.9.3",
     "vite": "7.3.1",

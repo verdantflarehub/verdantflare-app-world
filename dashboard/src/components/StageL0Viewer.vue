@@ -1,0 +1,179 @@
+<script setup lang="ts">
+// L0 client-side walkthrough: renders the set revision's backdrop/scene.glb and the far-field
+// scene.spz (Spark Gaussian splats) in the browser with zero server GPU, starting from the rig's
+// main camera. three.js and Spark are loaded on demand so they stay out of the main bundle.
+import { onBeforeUnmount, onMounted, ref } from 'vue'
+
+export interface L0BackdropCamera {
+  camera_id: string
+  position_m: [number, number, number]
+  rotation_xyzw: [number, number, number, number]
+  sensor_height_mm?: number
+  focal_length_mm?: number
+  clip_near_m?: number
+  clip_far_m?: number
+}
+export interface L0Backdrop {
+  scene_glb_url: string
+  scene_spz_url?: string
+  cameras: L0BackdropCamera[]
+}
+
+const props = defineProps<{ load: () => Promise<L0Backdrop> }>()
+const emit = defineEmits<{ (e: 'ready', info: { glb: boolean; spz: boolean }): void }>()
+
+const canvasEl = ref<HTMLCanvasElement | null>(null)
+const wrapEl = ref<HTMLElement | null>(null)
+const phase = ref<'loading' | 'ready' | 'error'>('loading')
+const detail = ref('正在读取固定片场包…')
+const progress = ref({ glb: 0, spz: 0 })
+const hasSpz = ref(false)
+
+let disposed = false
+let frame = 0
+let resizeObs: ResizeObserver | null = null
+let cleanup: (() => void) | null = null
+let resetView: (() => void) | null = null
+
+function pct(v: number) { return Math.round(v * 100) }
+function backToMainCamera() { resetView?.() }
+
+onMounted(async () => {
+  try {
+    const backdrop = await props.load()
+    if (disposed) return
+    detail.value = '正在加载端侧渲染器…'
+    const THREE = await import('three')
+    const { GLTFLoader } = await import('three/examples/jsm/loaders/GLTFLoader.js')
+    const { OrbitControls } = await import('three/examples/jsm/controls/OrbitControls.js')
+    const spark = await import('@sparkjsdev/spark')
+    if (disposed || !canvasEl.value || !wrapEl.value) return
+
+    const renderer = new THREE.WebGLRenderer({ canvas: canvasEl.value, antialias: true, powerPreference: 'high-performance' })
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
+    renderer.outputColorSpace = THREE.SRGBColorSpace
+    renderer.toneMapping = THREE.ACESFilmicToneMapping
+    const scene = new THREE.Scene()
+    scene.background = new THREE.Color(0x0d1210)
+    scene.add(new THREE.HemisphereLight(0xdfe8ff, 0x2a2520, 1.1))
+    const sun = new THREE.DirectionalLight(0xfff1dd, 1.6)
+    sun.position.set(8, 20, 6)
+    scene.add(sun)
+
+    const cam = backdrop.cameras.find(c => c.camera_id === 'cam_dolly_main') || backdrop.cameras[0]
+    const vfov = cam?.focal_length_mm && cam?.sensor_height_mm ? (2 * Math.atan(cam.sensor_height_mm / 2 / cam.focal_length_mm) * 180) / Math.PI : 45
+    const camera = new THREE.PerspectiveCamera(vfov, 16 / 9, cam?.clip_near_m || 0.1, cam?.clip_far_m || 2000)
+    const controls = new OrbitControls(camera, canvasEl.value)
+    controls.enableDamping = true
+    resetView = () => {
+      if (cam) {
+        camera.position.set(...cam.position_m)
+        camera.quaternion.set(...cam.rotation_xyzw)
+      } else {
+        camera.position.set(0, 1.6, 6)
+        camera.lookAt(0, 1.2, 0)
+      }
+      const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion)
+      controls.target.copy(camera.position).addScaledVector(forward, 8)
+      controls.update()
+    }
+    resetView()
+
+    const sparkRenderer = new spark.SparkRenderer({ renderer })
+    scene.add(sparkRenderer)
+
+    const resize = () => {
+      const w = wrapEl.value?.clientWidth || 1, h = wrapEl.value?.clientHeight || 1
+      renderer.setSize(w, h, false)
+      camera.aspect = w / h
+      camera.updateProjectionMatrix()
+    }
+    resize()
+    resizeObs = new ResizeObserver(resize)
+    resizeObs.observe(wrapEl.value)
+
+    const loads: Promise<unknown>[] = []
+    let glbOk = false, spzOk = false
+    detail.value = '正在下载 scene.glb…'
+    loads.push(new Promise<void>((resolve, reject) => {
+      new GLTFLoader().load(backdrop.scene_glb_url, gltf => {
+        if (!disposed) scene.add(gltf.scene)
+        glbOk = true
+        progress.value = { ...progress.value, glb: 1 }
+        resolve()
+      }, ev => {
+        if (ev.total) progress.value = { ...progress.value, glb: ev.loaded / ev.total }
+      }, err => reject(err))
+    }))
+    let splat: InstanceType<typeof spark.SplatMesh> | null = null
+    if (backdrop.scene_spz_url) {
+      hasSpz.value = true
+      splat = new spark.SplatMesh({ url: backdrop.scene_spz_url, fileType: spark.SplatFileType.SPZ })
+      scene.add(splat)
+      loads.push(splat.initialized.then(() => { spzOk = true; progress.value = { ...progress.value, spz: 1 } }))
+    }
+
+    const tick = () => {
+      if (disposed) return
+      controls.update()
+      renderer.render(scene, camera)
+      frame = requestAnimationFrame(tick)
+    }
+    frame = requestAnimationFrame(tick)
+
+    cleanup = () => {
+      cancelAnimationFrame(frame)
+      resizeObs?.disconnect()
+      controls.dispose()
+      splat?.dispose?.()
+      scene.traverse(obj => {
+        const mesh = obj as unknown as { geometry?: { dispose(): void }; material?: { dispose(): void } | { dispose(): void }[] }
+        mesh.geometry?.dispose()
+        const mats = Array.isArray(mesh.material) ? mesh.material : mesh.material ? [mesh.material] : []
+        mats.forEach(m => m.dispose())
+      })
+      renderer.dispose()
+    }
+
+    const results = await Promise.allSettled(loads)
+    if (disposed) return
+    const failed = results.filter(r => r.status === 'rejected')
+    if (!glbOk && !spzOk) throw (failed[0] as PromiseRejectedResult | undefined)?.reason || new Error('片场包加载失败')
+    phase.value = 'ready'
+    detail.value = failed.length ? '部分片场文件未能加载，已显示可用内容。' : ''
+    emit('ready', { glb: glbOk, spz: spzOk })
+  } catch (cause) {
+    if (disposed) return
+    phase.value = 'error'
+    detail.value = cause instanceof Error ? cause.message : 'L0 端侧预览加载失败。'
+  }
+})
+
+onBeforeUnmount(() => {
+  disposed = true
+  cleanup?.()
+})
+
+defineExpose({ resetView: backToMainCamera })
+</script>
+
+<template>
+  <div ref="wrapEl" class="l0-viewer">
+    <canvas ref="canvasEl" class="l0-canvas" aria-label="L0 端侧漫游三维视图（拖动旋转、右键平移、滚轮缩放）" />
+    <div v-if="phase !== 'ready'" class="l0-status" role="status">
+      <strong>{{ phase === 'error' ? 'L0 预览不可用' : '正在载入 L0 端侧漫游' }}</strong>
+      <span>{{ detail }}</span>
+      <span v-if="phase === 'loading'">scene.glb {{ pct(progress.glb) }}%<template v-if="hasSpz"> · scene.spz {{ pct(progress.spz) }}%</template></span>
+    </div>
+    <div v-else-if="detail" class="l0-status l0-status-soft" role="status">{{ detail }}</div>
+    <button v-if="phase === 'ready'" type="button" class="l0-reset" @click="backToMainCamera">回到主机位</button>
+  </div>
+</template>
+
+<style scoped>
+.l0-viewer { position: absolute; inset: 0; }
+.l0-canvas { width: 100%; height: 100%; display: block; touch-action: none; }
+.l0-status { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); display: flex; flex-direction: column; gap: 6px; align-items: center; padding: 14px 18px; border-radius: 8px; background: rgba(8, 12, 10, 0.82); font-size: 13px; text-align: center; max-width: 80%; }
+.l0-status-soft { top: auto; bottom: 48px; transform: translateX(-50%); }
+.l0-reset { position: absolute; right: 12px; bottom: 12px; padding: 6px 12px; border-radius: 6px; border: 1px solid rgba(255, 255, 255, 0.3); background: rgba(10, 14, 12, 0.78); color: inherit; cursor: pointer; font-size: 12px; }
+</style>

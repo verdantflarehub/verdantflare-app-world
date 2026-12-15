@@ -48,13 +48,15 @@ var StageToolRoutes = map[string]string{
 	"world.stage.replay_render":   "/internal/v1/world/stage/replay_render",
 }
 
-// StageHTTPActions are the twelve same-origin stage facade actions served by
+// StageHTTPActions are the thirteen same-origin stage facade actions served by
 // app-world (POST /api/v1/world/stage/{action}) and executed by
 // world-mcp-server (POST /internal/v1/world/stage/{action}). The three WebRTC
 // signaling actions have no MCP tool.
 var StageHTTPActions = []string{
 	"open", "status", "control_light", "sequence_lights", "set_camera", "enhancer/set",
 	"webrtc/session", "webrtc/ice", "webrtc/close", "record_take", "close", "replay_render",
+	// backdrop: read-only L0 preview description of a set revision (no session, no GPU).
+	"backdrop",
 }
 
 // worldMCPOwned reports whether a tool belongs exclusively to world-mcp.

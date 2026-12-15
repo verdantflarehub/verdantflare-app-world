@@ -167,7 +167,7 @@ func TestStageToolsOwnedExclusivelyByWorldMCP(t *testing.T) {
 		}
 		seen[tool.Name] = true
 	}
-	if len(world.StageHTTPActions) != 12 {
-		t.Fatalf("expected 12 stage HTTP actions, got %d", len(world.StageHTTPActions))
+	if len(world.StageHTTPActions) != 13 {
+		t.Fatalf("expected 13 stage HTTP actions, got %d", len(world.StageHTTPActions))
 	}
 }

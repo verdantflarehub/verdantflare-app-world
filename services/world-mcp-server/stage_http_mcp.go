@@ -721,6 +721,15 @@ func (s *Server) dispatchStage(ctx context.Context, auth Authority, action strin
 			}
 		}
 		return s.stageView(ctx, auth, project, sid)
+	case "backdrop":
+		var req struct {
+			ProjectID     string `json:"project_id"`
+			SetRevisionID string `json:"set_revision_id"`
+		}
+		if err := decode(&req); err != nil {
+			return nil, err
+		}
+		return s.stage.Backdrop(ctx, auth, req.ProjectID, req.SetRevisionID)
 	case "control_light":
 		return s.stageControlLight(ctx, auth, decode)
 	case "sequence_lights":

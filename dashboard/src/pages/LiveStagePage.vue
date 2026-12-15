@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useHost } from '../platform/host'
+import StageL0Viewer, { type L0Backdrop, type L0BackdropCamera } from '../components/StageL0Viewer.vue'
 import {
   createStageClient,
   StageRequestError,
@@ -13,6 +14,18 @@ import {
   type StageTelemetry,
   type StageTier,
 } from '../platform/stage-client'
+import {
+  cameraIds,
+  cameraLabel,
+  globeIds,
+  globeSequenceSteps,
+  isTerminalState,
+  pickKeyLight,
+  readStoredSession,
+  writeStoredSession,
+  type RigCamera,
+  type RigLight,
+} from '../platform/stage-rig'
 
 const route = useRoute()
 const router = useRouter()
@@ -57,11 +70,20 @@ const fallbackActive = ref(false)
 const fallbackReason = ref('')
 const cooldownRemainingSec = ref(0)
 
-const activeCamera = ref('C1')
+const activeCamera = ref('')
+const rigLights = shallowRef<Record<string, RigLight>>({})
+const rigCameras = shallowRef<Record<string, RigCamera>>({})
+const keyLightId = computed(() => pickKeyLight(rigLights.value))
+const rigGlobeIds = computed(() => globeIds(rigLights.value))
+const rigCameraIds = computed(() => cameraIds(rigCameras.value))
+const GLOBE_ON_INTENSITY = 400
+const STATUS_POLL_MS = 5000
+let statusTimer: ReturnType<typeof setInterval> | null = null
+const storage = (() => { try { return typeof window !== 'undefined' ? window.localStorage : undefined } catch { return undefined } })()
 const kelvin = ref(4200)
 const ev100 = ref(0.65)
 const topLightLocked = ref(true)
-const globes = ref<[boolean, boolean, boolean]>([false, false, false])
+const globes = ref<boolean[]>([])
 const seqRunning = ref(false)
 
 const lookReproducibility = ref<LookReproducibility>('l2_cycles_plus_dlss5')
@@ -90,6 +112,31 @@ let commandSeq = 0
 function makeIdempotencyKey(prefix: string): string {
   commandSeq++
   return `${prefix}-${assetVersionId.value.slice(0, 8) || 'set'}-${Date.now()}-${commandSeq}`
+}
+
+interface BackdropFileView { path: string; content_ref: { store_id: string; artifact_id: string; version_id: string } }
+interface BackdropView { scene_glb: BackdropFileView; scene_spz?: BackdropFileView; cameras: L0BackdropCamera[] }
+
+async function backdropFileURL(file: BackdropFileView): Promise<string> {
+  const res = (await sdk.capabilities.call('artifact.read', {
+    mode: 'download',
+    content_ref: file.content_ref,
+    access: { project_id: projectId.value, project_revision_id: assetVersionId.value },
+  })) as { content_path?: unknown }
+  const path = res?.content_path
+  if (typeof path !== 'string' || !path.startsWith('/studio/')) throw new Error(`片场文件 ${file.path} 的下载地址无效。`)
+  return path
+}
+
+/** L0: resolve the rig's backdrop files and hand same-origin download paths to the client viewer. */
+async function loadL0Backdrop(): Promise<L0Backdrop> {
+  if (!projectId.value || !assetVersionId.value) throw new Error('L0 预览需要项目与固定片场版本。')
+  const view = await ensureClient().call<BackdropView>('stage.backdrop', {
+    project_id: projectId.value,
+    set_revision_id: assetVersionId.value,
+  })
+  const [glb, spz] = await Promise.all([backdropFileURL(view.scene_glb), view.scene_spz ? backdropFileURL(view.scene_spz) : Promise.resolve(undefined)])
+  return { scene_glb_url: glb, scene_spz_url: spz, cameras: view.cameras || [] }
 }
 
 const effectiveMode = computed<EnhancerMode>(() => (fallbackActive.value ? 'off' : enhMode.value))
@@ -124,6 +171,51 @@ function applySessionSnapshot(view: StageSessionView) {
   if (view.telemetry) {
     telemetry.value = view.telemetry
   }
+  if (view.lights && Object.keys(view.lights).length) {
+    rigLights.value = view.lights
+    globes.value = globeIds(view.lights).map(id => !!view.lights![id]?.enabled && (view.lights![id]?.intensity ?? 0) > 0)
+  }
+  if (view.cameras && Object.keys(view.cameras).length) rigCameras.value = view.cameras
+  if (view.camera?.camera_id) activeCamera.value = view.camera.camera_id
+}
+
+function leaveLiveStage(notice: string) {
+  stopStatusPoll()
+  activePeer?.closeLocalPeer()
+  activePeer = null
+  if (videoEl.value) videoEl.value.srcObject = null
+  session.value = null
+  writeStoredSession(storage, null, projectId.value, assetVersionId.value)
+  if (tier.value === 'L1') tier.value = 'L0'
+  statusNotice.value = notice
+}
+
+async function pollStatus() {
+  const current = session.value
+  if (!current) return
+  try {
+    const view = await ensureClient().call<StageSessionView>('stage.status', { stage_session_id: current.stage_session_id })
+    if (session.value?.stage_session_id !== current.stage_session_id) return
+    if (isTerminalState(view.state)) {
+      leaveLiveStage('L1 实时影棚会话已在别处关闭或结束，已回到 L0。')
+      return
+    }
+    applySessionSnapshot(view)
+  } catch (cause) {
+    if (cause instanceof StageRequestError && ['STAGE_SESSION_CLOSED', 'STAGE_SESSION_NOT_FOUND', 'STAGE_SESSION_CLOSING'].includes(cause.code)) {
+      leaveLiveStage('L1 实时影棚会话已关闭，已回到 L0。')
+    }
+  }
+}
+
+function startStatusPoll() {
+  stopStatusPoll()
+  statusTimer = setInterval(() => { void pollStatus() }, STATUS_POLL_MS)
+}
+
+function stopStatusPoll() {
+  if (statusTimer) clearInterval(statusTimer)
+  statusTimer = null
 }
 
 function applyEnhancerSnapshot(enh: EnhancerSpec) {
@@ -157,8 +249,22 @@ async function openLiveStage() {
   statusNotice.value = '正在校验 Stage Rig v1、申请 5090 独占物理卡租约并预热 UE5.5.4 + Frame Bus…'
   try {
     const client = ensureClient()
+    // After a page refresh the previous session may still be streaming: replay its open key to take it over.
+    let openKey = makeIdempotencyKey('open')
+    const stored = readStoredSession(storage, projectId.value, assetVersionId.value)
+    if (stored) {
+      try {
+        const prior = await client.call<StageSessionView>('stage.status', { stage_session_id: stored.sessionId })
+        if (!isTerminalState(prior.state)) {
+          openKey = stored.openKey
+          statusNotice.value = '检测到本页面先前开启且仍在推流的 L1 会话，正在接管…'
+        }
+      } catch {
+        // stale record: open a new session
+      }
+    }
     const opened = await client.call<StageSessionView>('stage.open', {
-      idempotency_key: makeIdempotencyKey('open'),
+      idempotency_key: openKey,
       project_id: projectId.value,
       asset_id: assetId.value || undefined,
       set_revision_id: assetVersionId.value,
@@ -175,7 +281,14 @@ async function openLiveStage() {
       },
     })
     applySessionSnapshot(opened)
+    writeStoredSession(storage, { projectId: projectId.value, revisionId: assetVersionId.value, sessionId: opened.stage_session_id, openKey, savedAt: Date.now() }, projectId.value, assetVersionId.value)
     tier.value = 'L1'
+    // The open view may predate the rig being loaded; status carries the declared lights and cameras.
+    try {
+      applySessionSnapshot(await client.call<StageSessionView>('stage.status', { stage_session_id: opened.stage_session_id }))
+    } catch {
+      // controls stay disabled until the next poll
+    }
 
     await activePeer?.closeSignalingAndPeer()
     activePeer = await client.connectWebRTC({
@@ -197,6 +310,7 @@ async function openLiveStage() {
       },
     })
     renegotiations.value = activePeer.renegotiationCount
+    startStatusPoll()
     statusNotice.value = 'L1 5090 实时影棚已就绪（1920x1080 单流 WebRTC + vf-stage-control 同轴卷轴通道已连接）。'
   } catch (cause) {
     errorMessage.value = formatError(cause)
@@ -343,7 +457,7 @@ async function selectCamera(cameraId: string) {
 }
 
 async function applyMainLight() {
-  if (!session.value) return
+  if (!session.value || !keyLightId.value) return
   errorMessage.value = ''
   try {
     const client = ensureClient()
@@ -351,17 +465,18 @@ async function applyMainLight() {
       idempotency_key: makeIdempotencyKey('light'),
       stage_session_id: session.value.stage_session_id,
       command_seq: ++commandSeq,
-      light_id: 'key_top_locked',
+      light_id: keyLightId.value,
       kelvin: kelvin.value,
-      locked_transform: topLightLocked.value,
     })
   } catch (cause) {
     errorMessage.value = formatError(cause)
   }
 }
 
-async function toggleAwningGlobe(index: 0 | 1 | 2) {
-  const next: [boolean, boolean, boolean] = [...globes.value] as [boolean, boolean, boolean]
+async function toggleAwningGlobe(index: number) {
+  const lightId = rigGlobeIds.value[index]
+  if (!lightId) return
+  const next = [...globes.value]
   next[index] = !next[index]
   globes.value = next
   if (!session.value) return
@@ -371,8 +486,9 @@ async function toggleAwningGlobe(index: 0 | 1 | 2) {
       idempotency_key: makeIdempotencyKey(`globe${index + 1}`),
       stage_session_id: session.value.stage_session_id,
       command_seq: ++commandSeq,
-      light_id: `awning_globe_${index + 1}`,
-      intensity_cd: next[index] ? 30.0 : 0.0,
+      light_id: lightId,
+      enabled: next[index],
+      intensity: next[index] ? GLOBE_ON_INTENSITY : 0,
       kelvin: 2850,
     })
   } catch (cause) {
@@ -381,7 +497,7 @@ async function toggleAwningGlobe(index: 0 | 1 | 2) {
 }
 
 async function runSequentialGlobes() {
-  if (seqRunning.value) return
+  if (seqRunning.value || !rigGlobeIds.value.length) return
   seqRunning.value = true
   errorMessage.value = ''
   try {
@@ -392,14 +508,11 @@ async function runSequentialGlobes() {
         stage_session_id: session.value.stage_session_id,
         command_seq: ++commandSeq,
         lock_top_light: true,
-        steps: [
-          { light_id: 'awning_globe_1', start_frame: 12, end_frame: 23, target_intensity_cd: 30.0, kelvin: 2850 },
-          { light_id: 'awning_globe_2', start_frame: 46, end_frame: 57, target_intensity_cd: 30.0, kelvin: 2850 },
-          { light_id: 'awning_globe_3', start_frame: 80, end_frame: 91, target_intensity_cd: 30.0, kelvin: 2850 },
-        ],
+        fps: 60,
+        steps: globeSequenceSteps(rigGlobeIds.value, GLOBE_ON_INTENSITY),
       })
     }
-    globes.value = [true, true, true]
+    globes.value = rigGlobeIds.value.map(() => true)
     statusNotice.value = '遮阳棚 3 盏暖光球灯已按镜头推轨帧序逐盏点亮（顶灯旋转已锁死）。'
   } catch (cause) {
     errorMessage.value = formatError(cause)
@@ -470,6 +583,8 @@ async function closeLiveStageManually() {
       reason: 'manual_user_close',
     })
     session.value = null
+    stopStatusPoll()
+    writeStoredSession(storage, null, projectId.value, assetVersionId.value)
     tier.value = 'L0'
     statusNotice.value = 'L1 5090 实时影棚已手动关闭，正在回收 UE5 + Wine/wineserver 双 GPU 上下文并释放物理卡租约至 0 MiB。'
   } catch (cause) {
@@ -484,6 +599,7 @@ watch([assetId, assetVersionId], () => {
 })
 
 const stopContext = sdk.context.subscribe(() => {
+  stopStatusPoll()
   activePeer?.closeLocalPeer()
   activePeer = null
   if (videoEl.value) videoEl.value.srcObject = null
@@ -492,6 +608,7 @@ const stopContext = sdk.context.subscribe(() => {
 })
 
 onBeforeUnmount(() => {
+  stopStatusPoll()
   stopContext()
   activePeer?.closeLocalPeer()
   activePeer = null
@@ -553,11 +670,11 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div v-if="tier === 'L0'" class="ls-stage-wrap ls-l0-placeholder">
+      <div v-if="tier === 'L0'" class="ls-stage-wrap ls-l0">
+        <StageL0Viewer v-if="projectId && assetVersionId" :key="projectId + assetVersionId" :load="loadL0Backdrop" />
         <span class="ls-corner-tag left">L0 WebGL2 / SparkJS 端侧漫游 · 服务端 GPU 0 MiB</span>
-        <div class="ls-center-callout">
-          <strong>固定片场包：{{ setId }} · 版本 {{ assetVersionId ? assetVersionId.slice(0, 8) + '…' : '待选定' }}</strong>
-          <p>端侧预览 backdrop/scene.glb 与远景 scene.spz；需要动态布光、湿地面清漆反射与实时 DLSS 5 去塑料感时切入 L1。</p>
+        <div class="ls-l0-callout">
+          <span>固定片场包：{{ setId }} · 版本 {{ assetVersionId ? assetVersionId.slice(0, 8) + '…' : '待选定' }} · 拖动旋转 / 右键平移 / 滚轮缩放</span>
           <button type="button" class="btn primary" :disabled="busy" @click="openLiveStage">
             {{ busy ? '正在启动 5090 L1 影棚…' : '开启 L1 5090 实时影棚（1920x1080） →' }}
           </button>
@@ -750,49 +867,53 @@ onBeforeUnmount(() => {
             <div class="ls-row">
               <div class="ls-seg" role="group" aria-label="预设机位切换">
                 <button
-                  v-for="cam in ['C1', 'C2', 'C3']"
+                  v-for="cam in rigCameraIds"
                   :key="cam"
                   type="button"
                   :class="{ active: activeCamera === cam }"
                   :disabled="seatRole !== 'director'"
+                  :title="cam"
                   @click="selectCamera(cam)"
                 >
-                  机位 {{ cam }}
+                  机位 {{ cameraLabel(cam) }}
                 </button>
+                <span v-if="!rigCameraIds.length" class="version-pill">等待片场 rig 机位</span>
               </div>
               <button
                 type="button"
                 class="btn"
-                :disabled="seqRunning || seatRole !== 'director'"
+                :disabled="seqRunning || seatRole !== 'director' || !rigGlobeIds.length"
                 @click="runSequentialGlobes"
               >
-                {{ seqRunning ? '正在逐盏点亮…' : '▶ 预演遮阳棚 3 球灯逐盏点亮' }}
+                {{ seqRunning ? '正在逐盏点亮…' : `▶ 预演遮阳棚 ${rigGlobeIds.length} 球灯逐盏点亮` }}
               </button>
             </div>
 
             <div class="ls-globes">
               <button
-                v-for="(lit, idx) in globes"
-                :key="idx"
+                v-for="(gid, idx) in rigGlobeIds"
+                :key="gid"
                 type="button"
                 class="btn"
-                :class="{ primary: lit }"
+                :class="{ primary: globes[idx] }"
                 :disabled="seatRole !== 'director'"
-                @click="toggleAwningGlobe(idx as 0 | 1 | 2)"
+                :title="gid"
+                @click="toggleAwningGlobe(idx)"
               >
-                {{ lit ? '●' : '○' }} 球灯 {{ idx + 1 }} (30cd)
+                {{ globes[idx] ? '●' : '○' }} 球灯 {{ idx + 1 }}
               </button>
+              <span v-if="!rigGlobeIds.length" class="version-pill">该片场 rig 未声明遮阳棚球灯</span>
             </div>
 
             <label class="ls-slider-row">
-              <span>主光色温 Kelvin</span>
+              <span>主光色温 Kelvin<template v-if="keyLightId"> · {{ keyLightId }}</template></span>
               <input
                 v-model.number="kelvin"
                 type="range"
                 min="2700"
                 max="8000"
                 step="100"
-                :disabled="seatRole !== 'director'"
+                :disabled="seatRole !== 'director' || !keyLightId"
                 @change="applyMainLight"
               >
               <output>{{ kelvin }}K</output>
@@ -865,6 +986,7 @@ onBeforeUnmount(() => {
 .ls-fallback-bar { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 14px; border-radius: 8px; background: rgba(217, 140, 20, 0.14); border: 1px solid rgba(217, 140, 20, 0.6); font-size: 13px; flex-wrap: wrap; }
 .ls-stage-wrap { position: relative; aspect-ratio: 16 / 9; background: #0d1210; color: #e7efe9; border-radius: 10px; overflow: hidden; display: flex; align-items: center; justify-content: center; user-select: none; }
 .ls-video { width: 100%; height: 100%; object-fit: contain; background: #090c0b; }
+.ls-l0-callout { position: absolute; left: 12px; bottom: 12px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 6px 10px; border-radius: 8px; background: rgba(8, 12, 10, 0.78); font-size: 12px; max-width: calc(100% - 160px); }
 .ls-center-callout { max-width: 540px; text-align: center; display: flex; flex-direction: column; gap: 10px; align-items: center; padding: 24px; }
 .ls-corner-tag { position: absolute; top: 12px; padding: 4px 10px; border-radius: 6px; background: rgba(10, 14, 12, 0.78); font-size: 12px; pointer-events: none; }
 .ls-corner-tag.left { left: 12px; }

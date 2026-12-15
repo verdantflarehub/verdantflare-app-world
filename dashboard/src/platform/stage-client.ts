@@ -19,6 +19,7 @@ export const STAGE_ACTION_ROUTES = {
   'stage.record_take': '/api/v1/world/stage/record_take',
   'stage.close': '/api/v1/world/stage/close',
   'stage.replay_render': '/api/v1/world/stage/replay_render',
+  'stage.backdrop': '/api/v1/world/stage/backdrop',
 } as const
 
 export type StageActionName = keyof typeof STAGE_ACTION_ROUTES
@@ -87,6 +88,10 @@ export interface StageSessionView {
   }
   telemetry?: StageTelemetry
   rtc_config?: StageRTCConfig
+  /** Rig lights and cameras declared by the session's stage rig (world.stage status/open view). */
+  lights?: Record<string, { kind?: string; enabled?: boolean; intensity?: number; kelvin?: number }>
+  cameras?: Record<string, { camera_id?: string; focal_length_mm?: number }>
+  camera?: { camera_id?: string }
 }
 
 export interface DataChannelLike {
