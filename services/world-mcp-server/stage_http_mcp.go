@@ -36,10 +36,10 @@ const (
 	maxICECandidateBytes  = 4 << 10
 	// Stays below the Studio gateway's 60 s budget for stage/open: a slow cold start (image pull,
 	// cook) returns the current state and the client keeps polling status instead of a 408.
-	defaultStageOpenWait  = 45 * time.Second
-	replayWidth           = 1920
-	replayHeight          = 1080
-	replayCyclesSamples   = 4096
+	defaultStageOpenWait = 45 * time.Second
+	replayWidth          = 1920
+	replayHeight         = 1080
+	replayCyclesSamples  = 4096
 )
 
 var stageForbiddenKeys = []string{"organization_id", "subject_id", "user_id", "token", "endpoint"}
@@ -1274,10 +1274,29 @@ func expandEnhancerTrack(doc TakeLog) ([]dlss5TrackEntry, int, error) {
 	if n < 1 || len(events) == 0 || events[0].FrameID > doc.StartFrame {
 		return nil, 0, stageErr(http.StatusConflict, "TAKE_INVALID", "take enhancer track does not cover the recorded window")
 	}
+	// Take frames are the 24 fps camera samples, not consecutive engine frames: entry i takes the
+	// enhancer state in force at camera_track[i].frame_id, and a reset on any engine frame since the
+	// previous sample (dropped by the resampling) or on the camera sample itself carries to entry i.
+	if int64(len(doc.CameraTrack)) != n {
+		return nil, 0, stageErr(http.StatusConflict, "TAKE_INVALID", "take camera track has %d samples for frame_count %d", len(doc.CameraTrack), n)
+	}
 	out := make([]dlss5TrackEntry, n)
 	idx, maxPasses, enabled := 0, 1, false
+	prevAbs := doc.StartFrame - 1
 	for i := int64(0); i < n; i++ {
-		abs := doc.StartFrame + i
+		abs := doc.CameraTrack[i].FrameID
+		if abs <= prevAbs {
+			return nil, 0, stageErr(http.StatusConflict, "TAKE_INVALID", "take camera track frame ids must increase (frame %d)", abs)
+		}
+		reset := 0
+		if doc.CameraTrack[i].HistoryReset {
+			reset = 1
+		}
+		for _, ev := range events {
+			if ev.HistoryReset && ev.FrameID > prevAbs && ev.FrameID <= abs {
+				reset = 1
+			}
+		}
 		for idx+1 < len(events) && events[idx+1].FrameID <= abs {
 			idx++
 		}
@@ -1286,10 +1305,7 @@ func expandEnhancerTrack(doc TakeLog) ([]dlss5TrackEntry, int, error) {
 		if passes != 1 && passes != 2 {
 			return nil, 0, stageErr(http.StatusConflict, "TAKE_INVALID", "take enhancer track has invalid passes at frame %d", abs)
 		}
-		reset := 0
-		if ev.FrameID == abs && ev.HistoryReset {
-			reset = 1
-		}
+		prevAbs = abs
 		out[i] = dlss5TrackEntry{FrameID: i, Enabled: ev.Enabled, Preset: StagePreset, Passes: passes, Intensity: ev.Intensity,
 			LocalTone: ev.LocalTone, LocalStructure: ev.LocalStructure, HistoryReset: reset}
 		if ev.Enabled {
@@ -1374,8 +1390,9 @@ func (s *Server) stageReplay(ctx context.Context, auth Authority, decode func(an
 	}
 	routes := []string{"cycles"}
 	if look == LookCyclesPlusDLSS5 {
-		// Fail closed: plus_dlss5 is never downgraded to raw Cycles.
-		if ok, reason := s.replay.EnhancerAvailable(ctx); !ok {
+		// Fail closed: plus_dlss5 is never downgraded to raw Cycles. With the persisted scheduler the
+		// enhancer runs inside the leased Cycles Pod (A19) and a missing NGX runtime fails the job there.
+		if ok, reason := s.replay.EnhancerAvailable(ctx); !ok && s.replaySched == nil {
 			return nil, stageErr(http.StatusServiceUnavailable, "ROUTE_RUNTIME_UNAVAILABLE", "offline DLSS 5 runtime unavailable (%s); l2_cycles_plus_dlss5 cannot be reproduced", reason)
 		}
 		track, passes, err := expandEnhancerTrack(doc)
@@ -1388,13 +1405,14 @@ func (s *Server) stageReplay(ctx context.Context, auth Authority, decode func(an
 		}
 		plan.DLSS5Manifest = &dlss5TakeSequenceManifest{Route: "route_c", RuntimeVersion: runtime, Capability: "dlss5_sim2real", Mode: "take_sequence",
 			Purpose: "display_only", Passes: passes, Width: replayWidth, Height: replayHeight, TakeID: take.TakeID, EnhancerTrack: track}
-		routes = append(routes, "route_c")
+		if s.replaySched != nil {
+			routes = append(routes, "dlss5_in_cycles_pod")
+		} else {
+			routes = append(routes, "route_c")
+		}
 	}
 	if s.replaySched != nil {
 		// Persisted execution (T3.6): the scheduler runs the job once the slot's L1 is released.
-		if look == LookCyclesPlusDLSS5 {
-			return nil, stageErr(http.StatusServiceUnavailable, "ROUTE_RUNTIME_UNAVAILABLE", "offline DLSS 5 take_sequence with Cycles depth and motion is not deployed yet; l2_cycles_plus_dlss5 cannot be reproduced")
-		}
 		rawPlan, err := json.Marshal(plan)
 		if err != nil {
 			return nil, err

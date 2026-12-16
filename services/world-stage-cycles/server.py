@@ -4,7 +4,8 @@ The Pod is scaled 0 -> 1 by the operator engine against a :5056 lease held by wo
 reports its identity for bind-target, renders one Take at a time with Blender in background mode,
 and is scaled back to 0 (container_exited reclaim). Inputs and outputs live on the shared
 /workspace volume: the staged set package under stage-cook-inputs/<pkg_id>/ and the job directory
-under stage_replays/<job_id>/cycles/.
+under stage_replays/<job_id>/cycles/. The plus branch (l2_cycles_plus_dlss5) then runs
+enhance_take.py in the same Pod and lease: the L1 NGX daemon over the Cycles frames (A19).
 """
 from __future__ import annotations
 
@@ -115,6 +116,13 @@ def start_job(body: dict) -> tuple[int, dict]:
     look = body.get("look")
     if look not in ("l2_raw_cycles", "l2_cycles_plus_dlss5") or take.get("look_reproducibility") != look:
         return 422, {"code": "LOOK_REPRODUCIBILITY_MISMATCH"}
+    track = body.get("enhancer_track")
+    if look == "l2_cycles_plus_dlss5":
+        err = _validate_track(track, int(take.get("frame_count", -1)))
+        if err:
+            return 422, {"code": "INVALID_ARGUMENT", "field": "enhancer_track", "message": err}
+    else:
+        track = None
     samples = int(body.get("samples", 4096))
     if samples != 4096 and os.environ.get("WORLD_STAGE_CYCLES_ALLOW_PREVIEW_SAMPLES") != "1":
         return 422, {"code": "INVALID_ARGUMENT", "field": "samples", "message": "L2 master renders at 4096 spp"}
@@ -143,19 +151,48 @@ def start_job(body: dict) -> tuple[int, dict]:
             return 409, {"code": "WORKSPACE_UNWRITABLE", "message": f"{type(exc).__name__}: {exc}"}
         job_file = out / "job.json"
         job_file.write_text(json.dumps({"take_log": take, "rig_path": str(rig_path), "scene_glb_path": str(glb),
-                                        "out_dir": str(out), "samples": samples, "look": look}), encoding="utf-8")
+                                        "out_dir": str(out), "samples": samples, "look": look,
+                                        "enhancer_track": track}), encoding="utf-8")
         log = (out / "blender.log").open("ab")
         proc = subprocess.Popen([BLENDER, "--background", "--factory-startup", "--disable-autoexec",
                                  "--python", str(HERE / "render_take.py"), "--", str(job_file)],
                                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         _jobs[job_id] = {"job_id": job_id, "out_dir": str(out), "state": "running", "started_at": time.time()}
         _active.update(job_id=job_id, proc=proc)
-        threading.Thread(target=_wait, args=(job_id, proc, log), daemon=True).start()
+        threading.Thread(target=_wait, args=(job_id, proc, log, job_file if track else None), daemon=True).start()
     return 202, _job_view(job_id)
 
 
-def _wait(job_id: str, proc: subprocess.Popen, log) -> None:
+def _validate_track(track, frame_count: int) -> str:
+    if not isinstance(track, list) or len(track) != frame_count or frame_count < 1:
+        return f"must list one entry per Take frame ({frame_count})"
+    for i, e in enumerate(track):
+        if not isinstance(e, dict) or e.get("frame_id") != i or e.get("passes") not in (1, 2):
+            return f"entry {i} must carry frame_id {i} and passes 1|2"
+        for k in ("intensity", "local_tone", "local_structure"):
+            if not isinstance(e.get(k), (int, float)) or isinstance(e.get(k), bool):
+                return f"entry {i} {k} must be a number"
+        if not isinstance(e.get("enabled"), bool) or e.get("history_reset") not in (0, 1):
+            return f"entry {i} needs enabled (bool) and history_reset 0|1"
+    if not any(e["enabled"] for e in track):
+        return "no frame is enhanced"
+    return ""
+
+
+def _wait(job_id: str, proc: subprocess.Popen, log, enhance_job: Path | None = None) -> None:
     code = proc.wait()
+    if code == 0 and enhance_job is not None:
+        with _lock:
+            canceled = _jobs[job_id].get("error") == "canceled"
+            if not canceled:
+                proc = subprocess.Popen([sys.executable, str(HERE / "enhance_take.py"), str(enhance_job)],
+                                        stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                _active.update(proc=proc)
+        code = proc.wait() if not canceled else 1
+        if code != 0:
+            with _lock:
+                if not _jobs[job_id].get("error"):
+                    _jobs[job_id]["error"] = f"enhancement exited with {code}"
     log.close()
     with _lock:
         rec = _jobs[job_id]

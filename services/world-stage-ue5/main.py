@@ -1464,7 +1464,7 @@ def create_stage_runtime_app(
         raise HTTPException(status_code=410, detail={"code": "REPLAY_EXECUTION_MOVED",
                                                      "message": "L2 replays run on world-stage-cycles via the world-mcp scheduler"})
 
-    replay_file_re = re.compile(r"^cycles/(master\.mp4|receipt\.json|frames/frame_[0-9]{4}\.png|exr/frame_[0-9]{4}\.exr)$")
+    replay_file_re = re.compile(r"^cycles/(master\.mp4|master_plus\.mp4|receipt\.json|(?:plus_)?frames/frame_[0-9]{4}\.png|exr/frame_[0-9]{4}\.exr)$")
     replay_media = {".mp4": "video/mp4", ".json": "application/json", ".png": "image/png", ".exr": "image/x-exr"}
 
     @app.get("/internal/v1/world/stage-replay/jobs/{replay_job_id}/files")

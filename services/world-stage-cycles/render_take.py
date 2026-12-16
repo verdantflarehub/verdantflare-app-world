@@ -2,7 +2,8 @@
 
 Inputs (job.json): take_log (dict), rig_path, scene_glb_path, out_dir, samples, look, write_exr.
 Outputs in out_dir: frames/frame_NNNN.png (AgX Base sRGB), exr/frame_NNNN.exr (multilayer linear
-beauty + Depth + Vector, plus branch only), master.mp4 (H.264), progress.json, receipt.json.
+beauty + Depth + Vector + Position, plus branch only), master.mp4 (H.264), progress.json, receipt.json.
+The plus branch stops at progress state "rendered"; enhance_take.py then runs the NGX pass.
 Never starts UE5 and never reads Cook .pak files: only scene.glb, stage_rig.json and the Take Log.
 """
 from __future__ import annotations
@@ -19,6 +20,7 @@ import bpy  # type: ignore
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import take_math as tm  # noqa: E402
+from encode_frames import encode_mp4  # noqa: E402
 
 WIDTH, HEIGHT = 1920, 1080
 
@@ -210,6 +212,7 @@ def _setup_render(samples: int, ev100: float, write_exr: bool, exr_dir: Path) ->
     vl = sc.view_layers[0]
     vl.use_pass_z = write_exr
     vl.use_pass_vector = write_exr
+    vl.use_pass_position = write_exr
     if write_exr:
         sc.use_nodes = True
         tree = sc.node_tree
@@ -225,37 +228,16 @@ def _setup_render(samples: int, ev100: float, write_exr: bool, exr_dir: Path) ->
         fo.format.color_depth = "32"
         fo.format.exr_codec = "ZIP"
         fo.layer_slots.clear()
-        for sock in ("Image", "Depth", "Vector"):
+        for sock in ("Image", "Depth", "Vector", "Position"):
             fo.layer_slots.new(sock)
             tree.links.new(rl.outputs[sock], fo.inputs[sock])
 
 
-def _encode_mp4(frames_dir: Path, n: int, fps: int, out: Path) -> dict:
-    sc = bpy.data.scenes.new("encode")
-    sc.render.resolution_x, sc.render.resolution_y, sc.render.resolution_percentage = WIDTH, HEIGHT, 100
-    sc.render.fps = int(fps)
-    sc.frame_start, sc.frame_end = 1, n
-    # Frames are already display-referred AgX sRGB: do not tone-map them twice.
-    sc.view_settings.view_transform = "Standard"
-    sc.view_settings.look = "None"
-    sc.sequence_editor_create()
-    strips = getattr(sc.sequence_editor, "strips", None) or sc.sequence_editor.sequences
-    first = frames_dir / "frame_0000.png"
-    strip = strips.new_image(name="take", filepath=str(first), channel=1, frame_start=1)
-    for i in range(1, n):
-        strip.elements.append(f"frame_{i:04d}.png")
-    strip.colorspace_settings.name = "sRGB"
-    sc.render.image_settings.file_format = "FFMPEG"
-    sc.render.ffmpeg.format = "MPEG4"
-    sc.render.ffmpeg.codec = "H264"
-    sc.render.ffmpeg.constant_rate_factor = "HIGH"
-    sc.render.ffmpeg.ffmpeg_preset = "GOOD"
-    sc.render.ffmpeg.audio_codec = "NONE"
-    sc.render.filepath = str(out)
-    sc.render.use_file_extension = False
-    with bpy.context.temp_override(scene=sc):
-        bpy.ops.render.render(animation=True, scene=sc.name)
-    return {"path": out.name, "bytes": out.stat().st_size, "sha256": _sha256(out)}
+def _camera_state(obj) -> dict:
+    cam = obj.data
+    return {"matrix_world": [list(map(float, row)) for row in obj.matrix_world], "lens_mm": float(cam.lens),
+            "sensor_width_mm": float(cam.sensor_width), "sensor_fit": cam.sensor_fit, "shift_x": float(cam.shift_x),
+            "shift_y": float(cam.shift_y)}
 
 
 def main() -> None:
@@ -307,12 +289,14 @@ def main() -> None:
                 os.replace(src, dst)
             frames[-1]["exr"] = dst.name
             frames[-1]["exr_sha256"] = _sha256(dst)
+            # The enhancer reprojects Position with these to derive planar depth and check the Vector pass.
+            frames[-1]["camera"] = _camera_state(sc.camera)
         progress.update(state="rendering", frames_done=idx + 1, last_frame_s=frames[-1]["render_s"])
         _write_json(out_dir / "progress.json", progress)
 
     progress.update(state="encoding")
     _write_json(out_dir / "progress.json", progress)
-    video = _encode_mp4(frames_dir, n, int(take.get("fps", 24)), out_dir / "master.mp4")
+    video = encode_mp4(frames_dir, n, int(take.get("fps", 24)), out_dir / "master.mp4")
     receipt = {
         "renderer": "blender-cycles", "blender_version": bpy.app.version_string, "device": device,
         "samples": int(job.get("samples", 4096)), "adaptive_threshold": 0.005, "denoise": False,
@@ -324,7 +308,7 @@ def main() -> None:
         "elapsed_s": round(time.time() - t0, 3),
     }
     _write_json(out_dir / "receipt.json", receipt)
-    progress.update(state="done")
+    progress.update(state="rendered" if write_exr else "done")
     _write_json(out_dir / "progress.json", progress)
 
 

@@ -40,6 +40,7 @@ type fakeCycles struct {
 	errText  string
 	receipt  json.RawMessage
 	startErr error
+	tracks   [][]dlss5TrackEntry
 }
 
 func (c *fakeCycles) Identity(context.Context) (CyclesIdentity, error) {
@@ -49,7 +50,7 @@ func (c *fakeCycles) Identity(context.Context) (CyclesIdentity, error) {
 		ContainerID: "pod-11111111-2222-3333-4444-555555555555-cycles", BootID: "boot-1", GPUUUIDs: []string{c.gpu}}, nil
 }
 
-func (c *fakeCycles) StartJob(_ context.Context, jobID, pkgID string, _ json.RawMessage, _ string, samples int) (CyclesJob, error) {
+func (c *fakeCycles) StartJob(_ context.Context, jobID, pkgID string, _ json.RawMessage, _ string, samples int, track []dlss5TrackEntry) (CyclesJob, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.startErr != nil {
@@ -60,6 +61,7 @@ func (c *fakeCycles) StartJob(_ context.Context, jobID, pkgID string, _ json.Raw
 	}
 	c.started = append(c.started, jobID)
 	c.pkgs = append(c.pkgs, pkgID)
+	c.tracks = append(c.tracks, track)
 	c.state = "running"
 	return CyclesJob{JobID: jobID, State: "running"}, nil
 }
@@ -117,7 +119,24 @@ func newReplayFixture(t *testing.T, look string) *replayFixture {
 		frames["cycles/frames/"+name] = data
 		list = append(list, fr{Index: i, FrameID: int64(450 + 3*i), PNG: name, SHA256: sha256Hex(data)})
 	}
-	receipt, _ := json.Marshal(map[string]any{"frames": list, "video": map[string]any{"path": "master.mp4", "sha256": sha256Hex([]byte("mp4-bytes"))}, "ue5_started": false, "pak_read": false})
+	doc := map[string]any{"frames": list, "video": map[string]any{"path": "master.mp4", "sha256": sha256Hex([]byte("mp4-bytes"))}, "ue5_started": false, "pak_read": false}
+	var manifest *dlss5TakeSequenceManifest
+	if look == LookCyclesPlusDLSS5 {
+		// A19: the same Cycles job enhanced its frames; plus frames and master sit next to the raw ones.
+		frames["cycles/master_plus.mp4"] = []byte("mp4-plus")
+		var plusFrames []map[string]any
+		var track []dlss5TrackEntry
+		for _, f := range list {
+			data := []byte("plus-" + f.PNG)
+			frames["cycles/plus_frames/"+f.PNG] = data
+			plusFrames = append(plusFrames, map[string]any{"index": f.Index, "frame_id": f.FrameID, "enabled": true, "ngx_status": 0,
+				"png": f.PNG, "sha256": sha256Hex(data)})
+			track = append(track, dlss5TrackEntry{FrameID: int64(f.Index), Enabled: true, Preset: StagePreset, Passes: 2, Intensity: 0.85, LocalStructure: 0.5})
+		}
+		doc["enhancement"] = map[string]any{"frames": plusFrames, "video": map[string]any{"path": "master_plus.mp4", "sha256": sha256Hex([]byte("mp4-plus"))}}
+		manifest = &dlss5TakeSequenceManifest{Mode: "take_sequence", Passes: 2, Width: 1920, Height: 1080, TakeID: "take_1", EnhancerTrack: track}
+	}
+	receipt, _ := json.Marshal(doc)
 	cycles := &fakeCycles{gpu: leases.gpus[0], ready: true, receipt: receipt}
 	f := &replayFixture{clock: clock, store: store, leases: leases, engine: engine, cycles: cycles, files: &fakeReplayFiles{files: frames}, arts: newFakeArtifacts()}
 	f.arts.strictPrincipal = true
@@ -132,7 +151,8 @@ func newReplayFixture(t *testing.T, look string) *replayFixture {
 		Payload: payload, SHA256: sha256Hex(payload)}
 	plan, _ := json.Marshal(StageReplayPlan{ReplayJobID: "rpl_" + fmt.Sprintf("%032x", 1), OrganizationID: org, ProjectID: project, RequestedBy: "01a0fbf9-0000-7000-8000-000000000001",
 		TakeID: "take_1", TakeSHA256: sha256Hex(payload), Look: look, QualityProfile: "master", RuntimeSlot: "world-stage-ue5",
-		Cycles: stageReplayCycles{Samples: 4096, Width: 1920, Height: 1080}, SetRevisionID: "rev-1", SceneGLBSHA256: "aa", StageRigSHA256: "bb", FrameCount: 3, FPS: 24})
+		Cycles: stageReplayCycles{Samples: 4096, Width: 1920, Height: 1080}, SetRevisionID: "rev-1", SceneGLBSHA256: "aa", StageRigSHA256: "bb", FrameCount: 3, FPS: 24,
+		DLSS5Manifest: manifest})
 	job, created, err := store.CreateReplay(context.Background(), StageReplay{OrganizationID: org, ProjectID: project, ReplayJobID: "rpl_" + fmt.Sprintf("%032x", 1),
 		TakeID: "take_1", IdempotencyKey: "rp-1", RequestDigest: sha256Hex([]byte("rp-1")), LookReproducibility: look, QualityProfile: "master", Plan: plan, RuntimeSlot: "world-stage-ue5"})
 	if err != nil || !created {
@@ -297,5 +317,106 @@ func TestReplaySchedulerWaitsWhenNoCardFitsYet(t *testing.T) {
 	g.clock.Advance(replayCardWait + time.Minute)
 	if r := g.step(t, 1); r.State != ReplayFailed {
 		t.Fatalf("job must fail after waiting too long for a card: %s", r.State)
+	}
+}
+
+// runUntil steps the scheduler until the job reaches one of the states (or fails the test).
+func (f *replayFixture) runUntil(t *testing.T, states ...string) StageReplay {
+	t.Helper()
+	for i := 0; i < 20; i++ {
+		r := f.step(t, 1)
+		for _, st := range states {
+			if r.State == st {
+				return r
+			}
+		}
+	}
+	t.Fatalf("job never reached %v", states)
+	return StageReplay{}
+}
+
+func TestReplaySchedulerPlusEnhancesInTheCyclesJobAndPublishesBothMasters(t *testing.T) {
+	f := newReplayFixture(t, LookCyclesPlusDLSS5)
+	f.runUntil(t, ReplayRendering)
+	f.step(t, 1) // job start
+	if len(f.cycles.tracks) != 1 || len(f.cycles.tracks[0]) != 3 || f.cycles.tracks[0][0].Passes != 2 {
+		t.Fatalf("the Cycles job must carry the enhancer track: %+v", f.cycles.tracks)
+	}
+	f.cycles.mu.Lock()
+	f.cycles.state, f.cycles.done = "done", 3
+	f.cycles.mu.Unlock()
+	r := f.runUntil(t, ReplayDone, ReplayFailed)
+	if r.State != ReplayDone {
+		t.Fatalf("plus publish: %s %s %s", r.State, r.FailureReason, readProgress(r).LastError)
+	}
+	for _, w := range f.engine.workloads {
+		if w != "warm:"+CyclesWorkload && w != "reclaim:"+CyclesWorkload {
+			t.Fatalf("plus must stay on the one Cycles workload and lease: %v", f.engine.workloads)
+		}
+	}
+	var out struct {
+		Outputs []replayOutput `json:"outputs"`
+	}
+	_ = json.Unmarshal(r.Outputs, &out)
+	got := map[string]string{}
+	for _, o := range out.Outputs {
+		got[o.Name] = o.SHA256
+	}
+	if got["master_mp4"] != sha256Hex([]byte("mp4-plus")) || got["raw_master_mp4"] != sha256Hex([]byte("mp4-bytes")) {
+		t.Fatalf("master_mp4 must be the enhanced master and raw_master_mp4 the Cycles one: %v", got)
+	}
+	if got["keyframe_0000"] != sha256Hex([]byte("plus-frame_0000.png")) || got["keyframe_0002"] != sha256Hex([]byte("plus-frame_0002.png")) {
+		t.Fatalf("key frames must be the enhanced frames: %v", got)
+	}
+}
+
+func TestReplaySchedulerNeverPublishesRawCyclesAsPlus(t *testing.T) {
+	f := newReplayFixture(t, LookCyclesPlusDLSS5)
+	var doc map[string]any
+	_ = json.Unmarshal(f.cycles.receipt, &doc)
+	delete(doc, "enhancement")
+	f.cycles.receipt, _ = json.Marshal(doc)
+	f.runUntil(t, ReplayRendering)
+	f.step(t, 1)
+	f.cycles.mu.Lock()
+	f.cycles.state, f.cycles.done = "done", 3
+	f.cycles.mu.Unlock()
+	r := f.runUntil(t, ReplayDone, ReplayFailed)
+	if r.State != ReplayFailed || r.FailureReason != "ENHANCEMENT_RECEIPT_INVALID" {
+		t.Fatalf("a plus job without an enhancement record must fail: %s %s", r.State, r.FailureReason)
+	}
+	if f.arts.uploads != 0 {
+		t.Fatalf("nothing may be published: %d uploads", f.arts.uploads)
+	}
+}
+
+func TestExpandEnhancerTrackFollowsTheResampledCameraFrames(t *testing.T) {
+	doc := TakeLog{StartFrame: 10, FrameCount: 3, CameraTrack: []takeCameraFrame{{FrameID: 10}, {FrameID: 12}, {FrameID: 15}},
+		EnhancerTrack: []takeEnhancerEvent{
+			{FrameID: 10, Enabled: true, Passes: 1, Intensity: 0.5, HistoryReset: true},
+			{FrameID: 11, Enabled: true, Passes: 2, Intensity: 0.9, HistoryReset: true}, // engine frame dropped by 24 fps resampling
+			{FrameID: 14, Enabled: true, Passes: 2, Intensity: 0.7},
+		}}
+	track, passes, err := expandEnhancerTrack(doc)
+	if err != nil || passes != 2 || len(track) != 3 {
+		t.Fatalf("expand: %v %d %+v", err, passes, track)
+	}
+	want := []struct {
+		intensity float64
+		reset     int
+	}{{0.5, 1}, {0.9, 1}, {0.7, 0}}
+	for i, w := range want {
+		if track[i].FrameID != int64(i) || track[i].Intensity != w.intensity || track[i].HistoryReset != w.reset {
+			t.Fatalf("entry %d: %+v want %+v", i, track[i], w)
+		}
+	}
+	doc.CameraTrack[2].HistoryReset = true // a camera cut folded into this sample by the resampling
+	track, _, _ = expandEnhancerTrack(doc)
+	if track[2].HistoryReset != 1 {
+		t.Fatalf("a camera cut must reset history: %+v", track[2])
+	}
+	doc.CameraTrack = doc.CameraTrack[:2]
+	if _, _, err := expandEnhancerTrack(doc); err == nil {
+		t.Fatal("a camera track shorter than frame_count must be rejected")
 	}
 }

@@ -95,7 +95,8 @@ type CyclesJob struct {
 // StageCyclesClient drives the leased render worker.
 type StageCyclesClient interface {
 	Identity(ctx context.Context) (CyclesIdentity, error)
-	StartJob(ctx context.Context, jobID, pkgID string, take json.RawMessage, look string, samples int) (CyclesJob, error)
+	// track is the per-frame enhancer track for l2_cycles_plus_dlss5 (nil for raw Cycles).
+	StartJob(ctx context.Context, jobID, pkgID string, take json.RawMessage, look string, samples int, track []dlss5TrackEntry) (CyclesJob, error)
 	Job(ctx context.Context, jobID string) (CyclesJob, error)
 }
 
@@ -177,9 +178,12 @@ func (c *HTTPCyclesClient) Identity(ctx context.Context) (CyclesIdentity, error)
 	return out, json.Unmarshal(raw, &out)
 }
 
-func (c *HTTPCyclesClient) StartJob(ctx context.Context, jobID, pkgID string, take json.RawMessage, look string, samples int) (CyclesJob, error) {
-	status, raw, err := c.h.call(ctx, http.MethodPost, "/internal/v1/cycles/jobs",
-		map[string]any{"job_id": jobID, "pkg_id": pkgID, "take_log": take, "look": look, "samples": samples}, 8<<20)
+func (c *HTTPCyclesClient) StartJob(ctx context.Context, jobID, pkgID string, take json.RawMessage, look string, samples int, track []dlss5TrackEntry) (CyclesJob, error) {
+	body := map[string]any{"job_id": jobID, "pkg_id": pkgID, "take_log": take, "look": look, "samples": samples}
+	if track != nil {
+		body["enhancer_track"] = track
+	}
+	status, raw, err := c.h.call(ctx, http.MethodPost, "/internal/v1/cycles/jobs", body, 8<<20)
 	if err != nil {
 		return CyclesJob{}, err
 	}
@@ -322,6 +326,7 @@ func (s *ReplayScheduler) Step(ctx context.Context) error {
 	case ReplayPublishing:
 		return s.stepPublishing(ctx, r)
 	case ReplayEnhancing:
+		// Legacy two-lease phase: no longer entered since A19 (enhancement runs in the Cycles job).
 		return s.fail(ctx, r, "ENHANCER_PHASE_NOT_DEPLOYED")
 	}
 	return nil
@@ -541,7 +546,15 @@ func (s *ReplayScheduler) stepRendering(ctx context.Context, r StageReplay) erro
 			return s.failSettling(ctx, r, "TAKE_NOT_REPLAYABLE")
 		}
 		pkgID := stageCookPackageID(plan.SetRevisionID, plan.StageRigSHA256, plan.SceneGLBSHA256, s.BasePackage)
-		job, err := s.Cycles.StartJob(ctx, r.ReplayJobID, pkgID, take.Payload, r.LookReproducibility, plan.Cycles.Samples)
+		var track []dlss5TrackEntry
+		if r.LookReproducibility == LookCyclesPlusDLSS5 {
+			// A19: the leased Cycles Pod runs the L1 NGX daemon over its frames with this track.
+			if plan.DLSS5Manifest == nil || int64(len(plan.DLSS5Manifest.EnhancerTrack)) != plan.FrameCount {
+				return s.failSettling(ctx, r, "PLAN_UNREADABLE: plus replay without a full enhancer track")
+			}
+			track = plan.DLSS5Manifest.EnhancerTrack
+		}
+		job, err := s.Cycles.StartJob(ctx, r.ReplayJobID, pkgID, take.Payload, r.LookReproducibility, plan.Cycles.Samples, track)
 		if err != nil {
 			if errors.Is(err, errDependency) {
 				return err
@@ -652,10 +665,7 @@ func (s *ReplayScheduler) settle(ctx context.Context, r StageReplay, p replayPro
 	if p.PendingFailure != "" {
 		return s.fail(ctx, r, p.PendingFailure)
 	}
-	if r.LookReproducibility == LookCyclesPlusDLSS5 {
-		_, err := s.update(ctx, r, func(n *StageReplay, p *replayProgress) { n.State, p.Settling = ReplayEnhancing, false })
-		return err
-	}
+	// The plus branch was enhanced inside the same Cycles job (A19): both looks publish next.
 	_, err := s.update(ctx, r, func(n *StageReplay, p *replayProgress) { n.State, p.Settling = ReplayPublishing, false })
 	return err
 }
@@ -687,14 +697,54 @@ func (s *ReplayScheduler) stepPublishing(ctx context.Context, r StageReplay) err
 			Path   string `json:"path"`
 			SHA256 string `json:"sha256"`
 		} `json:"video"`
-		UE5Started bool `json:"ue5_started"`
-		PakRead    bool `json:"pak_read"`
+		UE5Started  bool `json:"ue5_started"`
+		PakRead     bool `json:"pak_read"`
+		Enhancement *struct {
+			Frames []struct {
+				Index     int    `json:"index"`
+				FrameID   int64  `json:"frame_id"`
+				Enabled   bool   `json:"enabled"`
+				NGXStatus int    `json:"ngx_status"`
+				PNG       string `json:"png"`
+				SHA256    string `json:"sha256"`
+			} `json:"frames"`
+			Video struct {
+				Path   string `json:"path"`
+				SHA256 string `json:"sha256"`
+			} `json:"video"`
+		} `json:"enhancement"`
 	}
 	if err := json.Unmarshal(p.RenderReceipt, &receipt); err != nil || len(receipt.Frames) == 0 || receipt.Video.Path == "" {
 		return s.fail(ctx, r, "RENDER_RECEIPT_INVALID")
 	}
 	if receipt.UE5Started || receipt.PakRead {
 		return s.fail(ctx, r, "RENDER_TOUCHED_UE5_ASSETS")
+	}
+	plus := r.LookReproducibility == LookCyclesPlusDLSS5
+	type keyframe struct {
+		index   int
+		frameID int64
+		rel     string
+		sha     string
+	}
+	keyframes := make([]keyframe, len(receipt.Frames))
+	for k, f := range receipt.Frames {
+		keyframes[k] = keyframe{f.Index, f.FrameID, "cycles/frames/" + f.PNG, f.SHA256}
+	}
+	masterRel, masterSHA := "cycles/"+receipt.Video.Path, receipt.Video.SHA256
+	if plus {
+		// Never publish raw Cycles as plus: every frame must carry an enhancement record.
+		e := receipt.Enhancement
+		if e == nil || len(e.Frames) != len(receipt.Frames) || e.Video.Path == "" {
+			return s.fail(ctx, r, "ENHANCEMENT_RECEIPT_INVALID")
+		}
+		for k, f := range e.Frames {
+			if f.Index != receipt.Frames[k].Index || f.FrameID != receipt.Frames[k].FrameID || f.PNG == "" || (f.Enabled && f.NGXStatus != 0) {
+				return s.fail(ctx, r, "ENHANCEMENT_RECEIPT_INVALID")
+			}
+			keyframes[k] = keyframe{f.Index, f.FrameID, "cycles/plus_frames/" + f.PNG, f.SHA256}
+		}
+		masterRel, masterSHA = "cycles/"+e.Video.Path, e.Video.SHA256
 	}
 	if p.WriteIDs == nil {
 		p.WriteIDs = map[string]string{}
@@ -738,14 +788,20 @@ func (s *ReplayScheduler) stepPublishing(ctx context.Context, r StageReplay) err
 			SHA256: sum, Bytes: len(data), FrameID: frameID, Index: index})
 		return nil
 	}
-	if err := publish("master_mp4", "cycles/"+receipt.Video.Path, "video/mp4", receipt.Video.SHA256, replayMaxMasterBytes, nil, nil); err != nil {
+	if err := publish("master_mp4", masterRel, "video/mp4", masterSHA, replayMaxMasterBytes, nil, nil); err != nil {
 		return s.publishErr(ctx, r, err)
+	}
+	if plus {
+		// The un-enhanced Cycles master is kept next to the plus master (design 6.2).
+		if err := publish("raw_master_mp4", "cycles/"+receipt.Video.Path, "video/mp4", receipt.Video.SHA256, replayMaxMasterBytes, nil, nil); err != nil {
+			return s.publishErr(ctx, r, err)
+		}
 	}
 	n := len(receipt.Frames)
 	for _, k := range []int{0, n / 2, n - 1} {
-		f := receipt.Frames[k]
-		fid, idx := f.FrameID, f.Index
-		name := fmt.Sprintf("keyframe_%04d", f.Index)
+		f := keyframes[k]
+		fid, idx := f.frameID, f.index
+		name := fmt.Sprintf("keyframe_%04d", f.index)
 		already := false
 		for _, o := range outputs {
 			already = already || o.Name == name
@@ -753,7 +809,7 @@ func (s *ReplayScheduler) stepPublishing(ctx context.Context, r StageReplay) err
 		if already {
 			continue
 		}
-		if err := publish(name, "cycles/frames/"+f.PNG, "image/png", f.SHA256, replayMaxFrameBytes, &fid, &idx); err != nil {
+		if err := publish(name, f.rel, "image/png", f.sha, replayMaxFrameBytes, &fid, &idx); err != nil {
 			return s.publishErr(ctx, r, err)
 		}
 	}

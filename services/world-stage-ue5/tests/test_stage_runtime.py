@@ -736,7 +736,14 @@ def test_replay_coordinator_serves_only_cycles_outputs_with_the_token(tmp_path: 
     r = client.get(f"/internal/v1/world/stage-replay/jobs/{job}/files?path=cycles/master.mp4", headers=auth)
     assert r.status_code == 200 and r.content == b"mp4"
     assert client.get(f"/internal/v1/world/stage-replay/jobs/{job}/files?path=cycles/frames/frame_0000.png", headers=auth).content == b"png"
-    for bad in ("cycles/../../x", "cycles/job.json", "replay_plan.json", "cycles/frames/x.png"):
+    # Plus branch (A19): enhanced frames and master next to the raw Cycles outputs.
+    (out / "plus_frames").mkdir()
+    (out / "plus_frames" / "frame_0000.png").write_bytes(b"plus")
+    (out / "master_plus.mp4").write_bytes(b"mp4+")
+    assert client.get(f"/internal/v1/world/stage-replay/jobs/{job}/files?path=cycles/plus_frames/frame_0000.png", headers=auth).content == b"plus"
+    assert client.get(f"/internal/v1/world/stage-replay/jobs/{job}/files?path=cycles/master_plus.mp4", headers=auth).content == b"mp4+"
+    for bad in ("cycles/../../x", "cycles/job.json", "replay_plan.json", "cycles/frames/x.png", "cycles/plus_frames/../job.json",
+                "cycles/dlss5-daemon.log"):
         assert client.get(f"/internal/v1/world/stage-replay/jobs/{job}/files", params={"path": bad}, headers=auth).status_code == 400
     # The synthetic in-process renderer is gone.
     assert client.post(f"/internal/v1/world/stage-replay/jobs/{job}/execute", headers=auth).status_code == 410

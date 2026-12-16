@@ -397,6 +397,27 @@ func TestStageHTTPRecordTakeAndReplayRender(t *testing.T) {
 	if status, out, _ := f.post(t, "/api/v1/world/stage/replay_render", f.user, map[string]any{"project_id": f.h.project, "take_id": takeID, "idempotency_key": "rp-4"}, nil); status != http.StatusServiceUnavailable || errorCode(out) != "ROUTE_RUNTIME_UNAVAILABLE" || len(f.replay.plans) != n {
 		t.Fatalf("plus_dlss5 not fail-closed: %d %v", status, out)
 	}
+	// A19: with the persisted scheduler the enhancer runs inside the leased Cycles Pod, so plus is
+	// queued (and fails closed there if NGX is missing) instead of probing a world-dlss5 route.
+	if rs, ok := f.h.cp.Store.(StageReplayStore); ok {
+		ssrv, _ := NewServer(ServerConfig{Store: NewMemoryJobStore(), Projects: f.h.projects, Artifacts: f.h.arts, ServiceToken: f.token, Stage: f.h.cp,
+			StageReplay: f.replay, StageReplayScheduler: &ReplayScheduler{Store: rs}})
+		sbiz, _ := ssrv.BusinessHandler(nil)
+		sched := *f
+		sched.api = sbiz
+		status, out, _ := sched.post(t, "/api/v1/world/stage/replay_render", f.user, map[string]any{"project_id": f.h.project, "take_id": takeID, "idempotency_key": "rp-7"}, nil)
+		routes, _ := out["routes"].([]any)
+		if status != http.StatusOK || out["status"] != ReplayQueued || len(routes) != 2 || routes[1] != "dlss5_in_cycles_pod" {
+			t.Fatalf("plus with the scheduler must queue in the Cycles Pod: %d %v", status, out)
+		}
+		job, err := rs.GetReplay(context.Background(), f.org, f.h.project, out["replay_job_id"].(string))
+		var plan StageReplayPlan
+		if err != nil || json.Unmarshal(job.Plan, &plan) != nil || plan.DLSS5Manifest == nil || int64(len(plan.DLSS5Manifest.EnhancerTrack)) != plan.FrameCount {
+			t.Fatalf("persisted plus plan must carry the full enhancer track: %v %+v", err, plan.DLSS5Manifest)
+		}
+	} else {
+		t.Fatal("stage store must also persist replays")
+	}
 	srv, _ := NewServer(ServerConfig{Store: NewMemoryJobStore(), Projects: f.h.projects, Artifacts: f.h.arts, ServiceToken: f.token, Stage: f.h.cp})
 	biz, _ := srv.BusinessHandler(nil)
 	bare := *f

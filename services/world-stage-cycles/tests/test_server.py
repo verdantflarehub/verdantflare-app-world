@@ -77,6 +77,23 @@ class ServerTest(unittest.TestCase):
                                         "take_log": self._take()})
         self.assertEqual((code, doc["code"]), (422, "LOOK_REPRODUCIBILITY_MISMATCH"))
 
+    def test_plus_requires_a_full_enhancer_track(self):
+        take = self._take(look_reproducibility="l2_cycles_plus_dlss5", frame_count=2)
+        req = {"job_id": "rpl_" + "f" * 32, "pkg_id": self.pkg_id, "look": "l2_cycles_plus_dlss5", "take_log": take}
+        code, doc = self.srv.start_job(req)
+        self.assertEqual((code, doc["field"]), (422, "enhancer_track"))
+        entry = {"frame_id": 0, "enabled": True, "preset": "honest_tench", "passes": 2, "intensity": 0.85, "local_tone": 0.0,
+                 "local_structure": 0.5, "history_reset": 1}
+        code, doc = self.srv.start_job(dict(req, enhancer_track=[entry]))
+        self.assertEqual(code, 422, "one entry for two frames")
+        second = dict(entry, frame_id=1, history_reset=0, passes=3)
+        code, doc = self.srv.start_job(dict(req, enhancer_track=[entry, second]))
+        self.assertEqual(code, 422, "passes must be 1|2")
+        off = [dict(entry, enabled=False), dict(entry, frame_id=1, enabled=False, history_reset=0)]
+        self.assertIn("no frame", self.srv._validate_track(off, 2))
+        ok = [entry, dict(entry, frame_id=1, history_reset=0)]
+        self.assertEqual(self.srv._validate_track(ok, 2), "")
+
     def test_rejects_package_path_escape(self):
         code, doc = self.srv.start_job({"job_id": "rpl_" + "c" * 32, "pkg_id": "../" + "a" * 29, "look": "l2_raw_cycles", "take_log": self._take()})
         self.assertEqual(code, 400)
