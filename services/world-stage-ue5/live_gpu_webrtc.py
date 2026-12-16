@@ -659,6 +659,9 @@ class LiveHardwareController:
                 stdin=subprocess.DEVNULL,
             )
             self.wine_worker_gen += 1
+            # A fresh daemon: the next E1 frame attaches to it instead of reusing a socket to the
+            # previous process (which may have died while no frame was in flight, A23).
+            self._close_v4()
             proc = self.wine_proc
         # Wait for the daemon's port without holding the controller lock: the frame pump publishes
         # under it, and a respawn (NGX context creation) takes seconds.
@@ -781,6 +784,7 @@ class LiveHardwareController:
                     os.kill(killed_pid, signal.SIGKILL)
                     self.wine_proc.wait(timeout=2)
                 self.wine_proc = None
+                self._close_v4()  # the socket pointed at the dead daemon
                 ev = bus.inject_sidecar_crash("SIDECAR_EXITED") if bus is not None else {}
                 return {"injected": kind, "killed": killed_pid is not None, "killed_pid": killed_pid, "event": ev}
             if kind in ("kill_ue5", "kill_ue5_main"):

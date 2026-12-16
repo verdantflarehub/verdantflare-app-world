@@ -129,3 +129,14 @@ def test_pace_depends_on_output_mode_and_passes() -> None:
     assert lgw.stream_pace_ms("e0", 2) == lgw.STREAM_PACE_E0_MS == 20
     assert lgw.stream_pace_ms("e1", 1) == lgw.STREAM_PACE_MS == 30
     assert lgw.stream_pace_ms("e1", 2) == lgw.STREAM_PACE_E1_2PASS_MS == 45
+
+
+def test_killing_the_daemon_drops_its_socket(tmp_path: Path) -> None:
+    """A23: a daemon killed while no frame was in flight must not leave a socket that the first frame
+    after recovery reuses (that frame failed and fell straight back to E0)."""
+    import threading
+    hw, _ = _hw(tmp_path)
+    closed = []
+    hw._v4_sock = SimpleNamespace(close=lambda: closed.append(True))
+    hw.inject_fault("kill_wine_sidecar", {"bus": None}, threading.RLock())
+    assert hw._v4_sock is None and closed == [True]
