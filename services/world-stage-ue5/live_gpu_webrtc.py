@@ -105,6 +105,8 @@ VF_PLANE_BYTES = 1920 * 1080 * 4
 VF_HDR_TRANSPORT_MODE = 12   # uint32 VFFrameTransportMode: 0 = E0 bypass, 1 = E1 /dev/shm
 VF_HDR_NGX_EVAL_STATUS = 92  # uint32, 0 = OK
 VF_HDR_ENHANCER_GPU_MS = 140  # float32
+VF_HDR_SLOT_GENERATION = 24  # uint64 (VFFrameBusSlotHeader.slot_generation)
+VF_HDR_FRAME_ID = 40  # uint64 (VFFrameBusSlotHeader.frame_id)
 HEADER_E1_FRAMES = 0
 # Camera cuts as seen in frame headers (T3.5): first engine frame of each new cut generation
 # (vf.Stage.HistoryReset) with the applied command seq, so a set_camera receipt can be checked
@@ -453,6 +455,11 @@ class LiveHardwareController:
         self.last_output_mode = "e0"
         self._scheduled: list[tuple[int, Any]] = []
         self._injected_delay_ms: list[float] = []
+        # A23: every E1-path frame as published: mode, split cut, the frame ids each half was taken
+        # from, slot generation at claim and at compose, history reset sent, enhancer wall time and
+        # any injected delay. Read with /internal/v1/stage/compose-log.
+        self.compose_log: "collections.deque[dict[str, Any]]" = collections.deque(maxlen=4096)
+        self._claim_slot_gen: dict[int, int] = {}
 
         yy, xx = np.mgrid[0:1080, 0:1920].astype(np.float32)
         self._xx_norm = (xx - 960.0) / 960.0
@@ -937,6 +944,15 @@ class LiveHardwareController:
             except (ValueError, BufferError, struct.error):
                 pass
             if claim:
+                with state_lock:
+                    # Enhancer (re)start, recovery after cooldown and pass changes reset NGX history on
+                    # the first enhanced frame (A23); camera cuts come from history_reset_for.
+                    if bus.pending_history_reset:
+                        reset, bus.pending_history_reset = 1, 0
+                try:
+                    self._claim_slot_gen[fid] = int(struct.unpack_from("<Q", ring, slot * VF_SLOT_BYTES + VF_HDR_SLOT_GENERATION)[0])
+                except (ValueError, BufferError, struct.error):
+                    pass
                 pending.put_nowait((fid, ready, slot, int(meta.mv_encoding), reset, spec,
                                     address, len(ring), ring, bus.shm_path))
             published = claim  # claimed frames are published by the E1 publish thread
@@ -981,6 +997,8 @@ class LiveHardwareController:
                         return
                     continue
                 fid, ready, slot, mv_encoding, reset, spec, address, ring_bytes, ring, ring_path = job
+                wall_ms: float | None = None
+                injected = 0.0
                 try:
                     if self._v4_sock is None:
                         self._v4_sock = dlss5_v4_attach(ring_path)
@@ -989,6 +1007,11 @@ class LiveHardwareController:
                                                  local_tone=spec.local_tone, local_structure=spec.local_structure,
                                                  history_reset=reset, has_depth=True, has_mv=True,
                                                  mv_encoding=mv_encoding)
+                    with self._lock:
+                        injected = self._injected_delay_ms.pop(0) if self._injected_delay_ms else 0.0
+                    if injected:
+                        # Fault injection (S7): the enhanced plane arrives late, as a slow NGX call would.
+                        time.sleep(injected / 1000.0)
                     # The 22 ms rule bounds the enhancer's per-frame latency (request -> enhanced plane
                     # ready); queueing before the request and composing after it are not part of it.
                     wall_ms = (time.perf_counter() - t_send) * 1000.0
@@ -1002,7 +1025,7 @@ class LiveHardwareController:
                     with state_lock:
                         bus.inject_sidecar_crash("SIDECAR_EXITED")
                     mode, gpu_ms, ngx_status = "e0", 0.0, 0
-                publish.put((job, mode, gpu_ms, ngx_status))
+                publish.put((job, mode, gpu_ms, ngx_status, None if wall_ms is None else round(wall_ms, 3), injected))
         finally:
             publish.put(None)
 
@@ -1013,7 +1036,7 @@ class LiveHardwareController:
             item = publish.get()
             if item is None:
                 return
-            (fid, ready, slot, _mv, _reset, spec, address, ring_bytes, ring, _path), mode, gpu_ms, ngx_status = item
+            (fid, ready, slot, _mv, _reset, spec, address, ring_bytes, ring, _path), mode, gpu_ms, ngx_status, wall, injected = item
             try:
                 stamp_slot_header(ring, slot, e1=(mode == "e1"), ngx_status=ngx_status,
                                   enhancer_gpu_ms=gpu_ms if mode == "e1" else 0.0)
@@ -1032,7 +1055,19 @@ class LiveHardwareController:
                 else:
                     out_rgb = np.ascontiguousarray(color[..., :3])
                 del color
+                try:
+                    hdr_fid = int(struct.unpack_from("<Q", ring, slot * VF_SLOT_BYTES + VF_HDR_FRAME_ID)[0])
+                    hdr_gen = int(struct.unpack_from("<Q", ring, slot * VF_SLOT_BYTES + VF_HDR_SLOT_GENERATION)[0])
+                except (ValueError, BufferError, struct.error):
+                    hdr_fid, hdr_gen = -1, -1
+                split = mode == "e1" and spec.mode == "split"
+                entry = {"frame_id": int(fid), "mode": mode, "spec_mode": spec.mode, "slot": int(slot),
+                         "left_frame_id": hdr_fid, "right_frame_id": int(fid) if mode == "e1" else hdr_fid,
+                         "split_cut_px": int(round(max(0.0, min(1.0, spec.split_x)) * 1920)) if split else None,
+                         "slot_generation_claim": self._claim_slot_gen.pop(fid, None), "slot_generation_compose": hdr_gen,
+                         "history_reset": int(_reset), "ngx_status": int(ngx_status), "wall_ms": wall, "injected_ms": injected}
                 with self._lock:
+                    self.compose_log.append(entry)
                     if fid > self._latest_frame_id:
                         self._latest_rgb = out_rgb
                         self._latest_frame_id = fid
@@ -1142,6 +1177,10 @@ class LiveWebRTCManager:
         self._thread: threading.Thread | None = None
         self._peers: dict[str, Any] = {}
         self._lock = threading.Lock()
+        # Per viewer (session:user): PeerConnections created so far and the open control channel.
+        # pc_generation counts real offers; every offer after the first is a renegotiation (A23).
+        self._pc_gen: dict[str, int] = {}
+        self._channels: dict[str, Any] = {}
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         with self._lock:
@@ -1224,6 +1263,8 @@ class LiveWebRTCManager:
         peer_key = f"{session_id}:{caller_user_id}"
 
         async def _create_answer() -> str:
+            with self._lock:
+                self._pc_gen[peer_key] = self._pc_gen.get(peer_key, 0) + 1
             old = self._peers.pop(peer_key, None)
             if old is not None:
                 try:
@@ -1248,6 +1289,8 @@ class LiveWebRTCManager:
             def on_datachannel(channel: Any) -> None:
                 if getattr(channel, "label", "") != "vf-stage-control":
                     return
+                with self._lock:
+                    self._channels[peer_key] = channel
 
                 @channel.on("message")
                 def on_message(message: Any) -> None:
@@ -1285,6 +1328,62 @@ class LiveWebRTCManager:
         fut = asyncio.run_coroutine_threadsafe(_create_answer(), loop)
         return fut.result(timeout=12.0)
 
+    def peer_stats(self, session_id: str | None = None) -> dict[str, dict[str, int]]:
+        """pc_generation and renegotiations per viewer (user id), counted from real offers."""
+        with self._lock:
+            out = {}
+            for key, gen in self._pc_gen.items():
+                sid, _, user = key.partition(":")
+                if session_id is None or sid == session_id:
+                    out[user] = {"pc_generation": gen, "renegotiations": max(0, gen - 1), "open": key in self._peers}
+            return out
+
+    def broadcast_seat(self, session_id: str, director_user_id: str, seat_generation: int) -> int:
+        """Tell every viewer of the session its role after a seat transfer (client handles seat_sync)."""
+        if self._loop is None:
+            return 0
+        with self._lock:
+            targets = [(k.partition(":")[2], ch) for k, ch in self._channels.items() if k.startswith(session_id + ":")]
+
+        async def _send() -> int:
+            sent = 0
+            for user, ch in targets:
+                try:
+                    ch.send(json.dumps({"type": "seat_sync", "seat_role": "director" if user == director_user_id else "observer",
+                                        "seat_generation": int(seat_generation)}))
+                    sent += 1
+                except Exception:
+                    pass
+            return sent
+
+        try:
+            return asyncio.run_coroutine_threadsafe(_send(), self._loop).result(timeout=3.0)
+        except Exception:
+            return 0
+
+    def close_peer(self, session_id: str, caller_user_id: str) -> bool:
+        """Close only this viewer's PeerConnection; other viewers keep streaming."""
+        if self._loop is None:
+            return False
+        key = f"{session_id}:{caller_user_id}"
+
+        async def _close() -> bool:
+            pc = self._peers.pop(key, None)
+            with self._lock:
+                self._channels.pop(key, None)
+            if pc is None:
+                return False
+            try:
+                await pc.close()
+            except Exception:
+                pass
+            return True
+
+        try:
+            return asyncio.run_coroutine_threadsafe(_close(), self._loop).result(timeout=3.0)
+        except Exception:
+            return False
+
     def close_all(self) -> None:
         if self._loop is None:
             return
@@ -1292,6 +1391,9 @@ class LiveWebRTCManager:
         async def _close() -> None:
             peers = list(self._peers.values())
             self._peers.clear()
+            with self._lock:
+                self._channels.clear()
+                self._pc_gen.clear()
             for p in peers:
                 try:
                     await p.close()

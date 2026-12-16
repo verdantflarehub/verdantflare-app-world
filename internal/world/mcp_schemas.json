@@ -2391,6 +2391,42 @@
     }
   },
   {
+    "name": "world.stage.transfer_director",
+    "description": "Hand the exclusive director seat of a live stage session to another user. Only the current director may call it; seat_generation bumps so the previous director's DataChannel messages are rejected.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "project_id",
+        "session_id",
+        "to_user_id",
+        "idempotency_key"
+      ],
+      "properties": {
+        "project_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "to_user_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      }
+    }
+  },
+  {
     "name": "world.stage.replay_status",
     "description": "Read an L2 replay job: state (queued, leasing, rendering, enhancing, publishing, done, failed), rendered frames, failure reason and the published master video, key frames and render receipt.",
     "inputSchema": {

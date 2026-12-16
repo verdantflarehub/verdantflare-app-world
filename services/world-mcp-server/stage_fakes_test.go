@@ -452,6 +452,8 @@ type fakeRuntime struct {
 	splits     []float64
 	samplesErr error
 	badReceipt bool
+	seats      []string
+	seatErr    error
 	// shown reports light cues as first visible on a frame (runtime light_applied).
 	shown map[int64][]StageLightApplied
 }
@@ -540,6 +542,16 @@ func (r *fakeRuntime) CameraSamples(_ context.Context, _ int64, start, end int64
 			SensorWidthMM: 36, SensorHeightMM: 20.25, FocalLengthMM: 35, ClipNearM: 0.1, ClipFarM: 1000, LightsApplied: r.shown[f]})
 	}
 	return out, nil
+}
+
+func (r *fakeRuntime) TransferSeat(_ context.Context, sessionID, toUserID string, seatGeneration int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.seatErr != nil {
+		return r.seatErr
+	}
+	r.seats = append(r.seats, fmt.Sprintf("%s/%s/%d", sessionID, toUserID, seatGeneration))
+	return nil
 }
 
 func (r *fakeRuntime) SetSplitX(_ context.Context, _, _, _ int64, x float64) error {

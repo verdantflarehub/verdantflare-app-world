@@ -310,6 +310,9 @@ type StageRuntimeClient interface {
 	Apply(ctx context.Context, cmd StageRuntimeCommand) (StageAppliedReceipt, error)
 	CameraSamples(ctx context.Context, generation, startFrame, endFrame int64) ([]StageCameraSample, error)
 	SetSplitX(ctx context.Context, generation, seatGeneration, seq int64, x float64) error
+	// TransferSeat moves the runtime's DataChannel authority to the new director at exactly the
+	// control plane's seat_generation (A23), so both sides agree on which messages are current.
+	TransferSeat(ctx context.Context, sessionID, toUserID string, seatGeneration int64) error
 }
 
 func (h *HTTPStageRuntime) Start(ctx context.Context, s StageSession, gpuUUID string) error {
@@ -520,6 +523,25 @@ func (h *HTTPStageRuntime) CameraSamples(ctx context.Context, generation, startF
 		}
 	}
 	return samples, nil
+}
+
+func (h *HTTPStageRuntime) TransferSeat(ctx context.Context, sessionID, toUserID string, seatGeneration int64) error {
+	raw, _ := json.Marshal(map[string]any{"session_id": sessionID, "new_director_user_id": toUserID, "seat_generation": seatGeneration})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.supervisorURL+"/internal/v1/stage/seat/transfer", bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errDependency, err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%w: seat transfer returned HTTP %d", errDependency, resp.StatusCode)
+	}
+	return nil
 }
 
 func (h *HTTPStageRuntime) SetSplitX(ctx context.Context, generation, seatGeneration, seq int64, x float64) error {

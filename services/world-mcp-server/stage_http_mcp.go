@@ -770,6 +770,23 @@ func (s *Server) dispatchStage(ctx context.Context, auth Authority, action strin
 			return nil, err
 		}
 		return s.commandView(res), nil
+	case "transfer_director":
+		var req struct {
+			stageRef
+			ToUserID string `json:"to_user_id"`
+		}
+		if err := decode(&req); err != nil {
+			return nil, err
+		}
+		project, sid, err := s.stageScope(ctx, auth, req.ProjectID, req.SessionID, req.StageSessionID)
+		if err != nil {
+			return nil, err
+		}
+		seat, err := s.stage.TransferDirector(ctx, auth, project, sid, req.ToUserID, req.IdempotencyKey)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"session_id": sid, "stage_session_id": sid, "director_user_id": seat.DirectorUserID, "seat_generation": seat.Generation}, nil
 	case "webrtc/session", "webrtc/ice", "webrtc/close":
 		return s.stageSignal(ctx, auth, strings.TrimPrefix(action, "webrtc/"), decode)
 	case "record_take":
@@ -1176,6 +1193,8 @@ func (s *Server) stageSignal(ctx context.Context, auth Authority, action string,
 		}
 		base["answer_sdp"] = ans.SDPAnswer
 		base["ice_candidates"] = cands
+		// Real PeerConnection generation for this viewer, counted by the runtime from offers (A23).
+		base["pc_generation"] = ans.PCGeneration
 		base["datachannel_label"] = stageDataChannelLabel
 		if len(ans.RTCConfig) > 0 {
 			base["rtc_config"] = ans.RTCConfig

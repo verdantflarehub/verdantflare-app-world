@@ -488,6 +488,24 @@ def test_http_runtime_gpu_fence_seat_revocation_and_drain(tmp_path: Path, monkey
     )
     assert stale_dir.status_code == 403
 
+    # A23: the control plane pins the generation; an older one is refused, the new director's
+    # first message with the new generation is accepted (seq restarts with the seat).
+    pinned = client.post("/internal/v1/stage/seat/transfer",
+                         json={"session_id": "s-live-1", "new_director_user_id": "user-director-3", "seat_generation": 5})
+    assert pinned.status_code == 200 and pinned.json()["seat_generation"] == 5 and pinned.json()["viewers_notified"] == 0
+    older = client.post("/internal/v1/stage/seat/transfer",
+                        json={"session_id": "s-live-1", "new_director_user_id": "user-director-2", "seat_generation": 4})
+    assert older.status_code == 409 and older.json()["detail"]["code"] == "STALE_SEAT_GENERATION"
+    new_dir = client.post("/internal/v1/stage/datachannel/split_x",
+                          json={"session_id": "s-live-1", "caller_user_id": "user-director-3", "seat_role": "director",
+                                "seat_generation": 5, "seq": 1, "x": 0.5})
+    assert new_dir.status_code == 200
+    old_gen = client.post("/internal/v1/stage/datachannel/split_x",
+                          json={"session_id": "s-live-1", "caller_user_id": "user-director-3", "seat_role": "director",
+                                "seat_generation": 4, "seq": 2, "x": 0.5})
+    assert old_gen.status_code == 403 and old_gen.json()["detail"]["code"] == "STALE_SEAT_GENERATION"
+    assert client.get("/internal/v1/stage/compose-log").json()["frames"] == []
+
     # 5. Camera cut command triggers history_reset=1 and returns applied_frame_id
     cam_cut = client.post(
         "/internal/v1/stage/command",

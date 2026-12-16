@@ -457,6 +457,7 @@ export function createStageClient(sdk: AppSDK) {
     let peerClosed = false
     let webrtcSessionId = ''
     let renegotiationCount = 0
+    let pcGeneration = 0 // server-counted PeerConnection generation for this viewer (A23)
     let dataChannel: DataChannelLike | null = null
 
     const splitController = createSplitXChannelController(() => dataChannel, {
@@ -537,6 +538,7 @@ export function createStageClient(sdk: AppSDK) {
         answer_sdp: string
         seat_role?: StageSeatRole
         seat_generation?: number
+        pc_generation?: number
         ice_candidates?: Array<{ candidate: string; sdp_mid?: string; sdp_mline_index?: number }>
       }>('stage.webrtc.session', {
         stage_session_id: options.stageSessionId,
@@ -549,6 +551,7 @@ export function createStageClient(sdk: AppSDK) {
       }
 
       webrtcSessionId = String(answerPayload.webrtc_session_id || 'wrtc_default')
+      if (typeof answerPayload.pc_generation === 'number' && answerPayload.pc_generation > 0) pcGeneration = answerPayload.pc_generation
       if (answerPayload.seat_role === 'director' || answerPayload.seat_role === 'observer') {
         splitController.updateSeat(
           answerPayload.seat_role,
@@ -574,6 +577,7 @@ export function createStageClient(sdk: AppSDK) {
         get webrtcSessionId() { return webrtcSessionId },
         get closed() { return peerClosed },
         get renegotiationCount() { return renegotiationCount },
+        get pcGeneration() { return pcGeneration },
         split: splitController,
         async closeSignalingAndPeer() {
           const sid = webrtcSessionId

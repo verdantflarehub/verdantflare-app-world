@@ -63,7 +63,7 @@ const errorMessage = ref('')
 const session = shallowRef<StageSessionView | null>(null)
 const seatRole = ref<StageSeatRole>('director')
 const seatGeneration = ref(1)
-const pcGeneration = ref(1)
+const pcGeneration = ref(0)
 const renegotiations = ref(0)
 const historyResetPulse = ref(false)
 
@@ -349,6 +349,7 @@ async function openLiveStage() {
       },
     })
     renegotiations.value = activePeer.renegotiationCount
+    pcGeneration.value = activePeer.pcGeneration
     startStatusPoll()
     statusNotice.value = 'L1 5090 实时影棚已就绪（1920x1080 单流 WebRTC + vf-stage-control 同轴卷轴通道已连接）。'
   } catch (cause) {

@@ -77,11 +77,15 @@ def test_publish_split_and_e0_fallback_read_from_held_slot(tmp_path: Path) -> No
     ring = _ring()
     publish: queue.Queue = queue.Queue()
     split = SimpleNamespace(mode="split", split_x=0.5)
-    publish.put(((5, 1, 1, 1, 0, split, 0, len(ring), ring, Path("x")), "e1", 7.5, 0))
+    struct.pack_into("<Q", ring, 1 * VF_SLOT_BYTES + lgw.VF_HDR_FRAME_ID, 5)
+    struct.pack_into("<Q", ring, 1 * VF_SLOT_BYTES + lgw.VF_HDR_SLOT_GENERATION, 9)
+    hw._claim_slot_gen[5] = 9
+    publish.put(((5, 1, 1, 1, 1, split, 0, len(ring), ring, Path("x")), "e1", 7.5, 0, 12.25, 0.0))
     publish.put(None)
     hw._e1_publish_loop(publish)
     assert int(hw._latest_rgb[0, 0, 0]) == 11 and int(hw._latest_rgb[0, 1919, 0]) == 201
-    publish.put(((6, 1, 2, 1, 0, split, 0, len(ring), ring, Path("x")), "e0", 0.0, 1))
+    struct.pack_into("<Q", ring, 2 * VF_SLOT_BYTES + lgw.VF_HDR_FRAME_ID, 6)
+    publish.put(((6, 1, 2, 1, 0, split, 0, len(ring), ring, Path("x")), "e0", 0.0, 1, 30.5, 28.5))
     publish.put(None)
     hw._e1_publish_loop(publish)
     assert int(hw._latest_rgb[0, 1919, 0]) == 12 and hw.last_output_mode == "e0"
@@ -90,6 +94,11 @@ def test_publish_split_and_e0_fallback_read_from_held_slot(tmp_path: Path) -> No
     hdr = lambda slot, off, fmt: struct.unpack_from(fmt, ring, slot * VF_SLOT_BYTES + off)[0]
     assert hdr(1, lgw.VF_HDR_TRANSPORT_MODE, "<I") == 1 and abs(hdr(1, lgw.VF_HDR_ENHANCER_GPU_MS, "<f") - 7.5) < 1e-6
     assert hdr(2, lgw.VF_HDR_TRANSPORT_MODE, "<I") == 0 and hdr(2, lgw.VF_HDR_NGX_EVAL_STATUS, "<I") == 1
+    # A23 compose log: both halves of the split frame came from frame 5 in an unchanged slot.
+    e1, e0 = list(hw.compose_log)
+    assert e1["left_frame_id"] == e1["right_frame_id"] == 5 and e1["split_cut_px"] == 960
+    assert e1["slot_generation_claim"] == e1["slot_generation_compose"] == 9 and e1["history_reset"] == 1 and e1["wall_ms"] == 12.25
+    assert e0["mode"] == "e0" and e0["split_cut_px"] is None and e0["injected_ms"] == 28.5
 
 
 def test_stream_stats_reports_output_rate_not_engine_rate(monkeypatch) -> None:

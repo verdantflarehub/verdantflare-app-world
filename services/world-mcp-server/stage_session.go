@@ -963,6 +963,13 @@ func (cp *StageControlPlane) TransferDirector(ctx context.Context, auth Authorit
 		}
 	}
 	cp.splitMu.Unlock()
+	// The runtime enforces DataChannel authority: hand it the same seat_generation. A retry with
+	// the same idempotency key (e.g. after this call failed) replays the command and pushes again.
+	if cp.Runtime != nil {
+		if err := cp.Runtime.TransferSeat(ctx, sessionID, s.Control.Seat.DirectorUserID, s.Control.Seat.Generation); err != nil {
+			return s.Control.Seat, stageErr(http.StatusServiceUnavailable, "RUNTIME_UNAVAILABLE", "seat recorded; runtime not yet updated, retry with the same idempotency_key")
+		}
+	}
 	return s.Control.Seat, nil
 }
 

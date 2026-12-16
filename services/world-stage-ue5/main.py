@@ -311,6 +311,8 @@ class SeatTransferRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     session_id: str = Field(min_length=1, max_length=128)
     new_director_user_id: str = Field(min_length=1, max_length=128)
+    # The control plane's seat_generation after the transfer (A23); omitted = local bump.
+    seat_generation: int | None = Field(default=None, ge=1)
 
 
 class WebRTCSignalingRequest(BaseModel):
@@ -580,7 +582,19 @@ def create_stage_runtime_app(
                 # Send-side stream timing (T3.3-r4): output frame rate as handed to the encoder,
                 # distinct from the engine frame rate in "fps".
                 **_lgw.stream_stats(),
+                # Real PeerConnection generations per viewer (A23).
+                "viewers": live_webrtc.peer_stats(active_session.get("session_id")),
+                "seat_generation": int(bus.seat_generation),
+                "director_user_id": bus.director_user_id,
             }
+
+    @app.get("/internal/v1/stage/compose-log")
+    def stage_compose_log(after_frame: int = Query(default=0, ge=0), limit: int = Query(default=600, ge=1, le=4096)) -> dict[str, Any]:
+        """E1-path frames as published (A23): mode, split cut, the frame id of each half, slot
+        generation at claim and compose, history reset, NGX status, enhancer wall time, injected delay."""
+        with live_hw._lock:
+            rows = [dict(e) for e in live_hw.compose_log if e["frame_id"] > after_frame]
+        return {"frames": rows[:limit], "fault_events": [dict(e) for e in getattr(active_session.get("bus"), "fallback_events", [])]}
 
     @app.get("/internal/v1/stage/camera-samples")
     def stage_camera_samples(
@@ -1273,8 +1287,13 @@ def create_stage_runtime_app(
     def transfer_director_seat(req: SeatTransferRequest) -> dict[str, Any]:
         with state_lock:
             bus = _require_active_bus(req.session_id)
-            new_gen = bus.set_director_seat(req.new_director_user_id, bump_generation=True)
-            return {"session_id": req.session_id, "director_user_id": req.new_director_user_id, "seat_generation": new_gen}
+            try:
+                new_gen = bus.set_director_seat(req.new_director_user_id, bump_generation=True, seat_generation=req.seat_generation)
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail={"code": str(exc)}) from exc
+        notified = live_webrtc.broadcast_seat(req.session_id, req.new_director_user_id, new_gen)
+        return {"session_id": req.session_id, "director_user_id": req.new_director_user_id, "seat_generation": new_gen,
+                "viewers_notified": notified}
 
     @app.post("/internal/v1/stage/datachannel/split_x")
     def datachannel_split_x(req: DataChannelSplitRequest) -> dict[str, Any]:
@@ -1321,14 +1340,17 @@ def create_stage_runtime_app(
                     cur_bus: FrameBusCoordinator | None = active_session.get("bus")
                     if cur_bus is None:
                         return
+                    # Authority is the current seat, not the role at signaling time (seat transfers, A23).
+                    role = "director" if req.caller_user_id == cur_bus.director_user_id else "observer"
                     try:
                         ack = cur_bus.update_split_x_datachannel(
                             caller_user_id=req.caller_user_id,
-                            seat_role=req.seat_role,
+                            seat_role=role,
                             seat_generation=int(doc.get("seat_generation", cur_bus.seat_generation)),
                             seq=int(doc.get("seq", 0)),
                             x=float(doc.get("x", 0.5)),
                         )
+                        ack.update(live_webrtc.peer_stats(req.session_id).get(req.caller_user_id, {}))
                         channel.send(json.dumps({"type": "split.ack", **ack}))
                     except Exception as exc:
                         channel.send(json.dumps({"type": "error", "code": str(exc)}))
@@ -1342,6 +1364,14 @@ def create_stage_runtime_app(
                 on_split_msg=_on_dc_split,
             )
             sdp_ans = real_sdp or "v=0\r\no=vf-frame-bus 1 1 IN IP4 0.0.0.0\r\ns=VFStage1080pSingleStream\r\n"
+            stats = live_webrtc.peer_stats(req.session_id)
+            if real_sdp:
+                pc_gen = stats.get(req.caller_user_id, {}).get("pc_generation", pc_gen)
+                with state_lock:
+                    cur = active_session.get("bus")
+                    if cur is not None and stats:
+                        cur.pc_generation = max(v["pc_generation"] for v in stats.values())
+                        cur.peer_renegotiations = sum(v["renegotiations"] for v in stats.values())
             out_sig: dict[str, Any] = {
                 "session_id": req.session_id,
                 "seat_role": req.seat_role,
@@ -1355,8 +1385,8 @@ def create_stage_runtime_app(
             return out_sig
         if sub_action == "ice":
             return {"session_id": req.session_id, "accepted": True, "pc_generation": pc_gen}
-        live_webrtc.close_all()
-        return {"session_id": req.session_id, "viewer_closed": True}
+        closed = live_webrtc.close_peer(req.session_id, req.caller_user_id)
+        return {"session_id": req.session_id, "viewer_closed": closed}
 
     @app.post("/internal/v1/stage/drain")
     def drain_stage(req: DrainSessionRequest) -> dict[str, Any]:

@@ -47,9 +47,11 @@ var StageToolRoutes = map[string]string{
 	"world.stage.close":           "/internal/v1/world/stage/close",
 	"world.stage.replay_render":   "/internal/v1/world/stage/replay_render",
 	"world.stage.replay_status":   "/internal/v1/world/stage/replay_status",
+	// transfer_director: the current director hands the exclusive seat to another user (A23).
+	"world.stage.transfer_director": "/internal/v1/world/stage/transfer_director",
 }
 
-// StageHTTPActions are the fourteen same-origin stage facade actions served by
+// StageHTTPActions are the fifteen same-origin stage facade actions served by
 // app-world (POST /api/v1/world/stage/{action}) and executed by
 // world-mcp-server (POST /internal/v1/world/stage/{action}). The three WebRTC
 // signaling actions have no MCP tool.
@@ -60,6 +62,8 @@ var StageHTTPActions = []string{
 	"backdrop",
 	// replay_status: read-only L2 replay job progress and published outputs.
 	"replay_status",
+	// transfer_director: hand the director seat over; seat_generation bumps on both sides.
+	"transfer_director",
 }
 
 // worldMCPOwned reports whether a tool belongs exclusively to world-mcp.

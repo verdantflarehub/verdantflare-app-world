@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -458,8 +459,8 @@ func TestStageMCPToolsRouteExplicitly(t *testing.T) {
 	}
 	_, list := call(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
 	tools := list["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 15 {
-		t.Fatalf("world-mcp must list 15 tools, got %d", len(tools))
+	if len(tools) != 16 {
+		t.Fatalf("world-mcp must list 16 tools, got %d", len(tools))
 	}
 	status, out := call(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": map[string]any{"name": "world.stage.enhancer.set", "arguments": map[string]any{
 		"session_id": sid, "spec": map[string]any{"mode": "on", "passes": 1, "intensity": 0.5, "local_tone": 0.1, "local_structure": 0.2, "split_x": 0.5}, "expected_revision": 0, "idempotency_key": "mcp-enh",
@@ -478,5 +479,45 @@ func TestStageMCPToolsRouteExplicitly(t *testing.T) {
 	}
 	if status, _ := call(map[string]any{"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": map[string]any{"name": "world.stage.webrtc.session", "arguments": map[string]any{}}}); status != http.StatusNotFound {
 		t.Fatalf("signaling must not be an MCP tool: %d", status)
+	}
+}
+
+// A23: the director hands the seat over; the runtime gets the same seat_generation, and the
+// previous director loses director-only operations.
+func TestStageTransferDirectorSyncsTheRuntimeSeat(t *testing.T) {
+	f := newStageHTTPFixture(t)
+	sid := f.streamingSession(t)
+	next := uuid.NewString()
+	f.h.projects.grant(f.org, f.h.project, true)
+	if status, out, _ := f.post(t, "/api/v1/world/stage/transfer_director", next, map[string]any{"stage_session_id": sid, "to_user_id": next, "idempotency_key": "seat-0"}, nil); status != http.StatusForbidden || errorCode(out) != "DIRECTOR_SEAT_REQUIRED" {
+		t.Fatalf("an observer must not take the seat: %d %v", status, out)
+	}
+	f.rt.mu.Lock()
+	f.rt.seatErr = errDependency
+	f.rt.mu.Unlock()
+	if status, out, _ := f.post(t, "/api/v1/world/stage/transfer_director", f.user, map[string]any{"stage_session_id": sid, "to_user_id": next, "idempotency_key": "seat-1"}, nil); status != http.StatusServiceUnavailable {
+		t.Fatalf("runtime failure must be reported for retry: %d %v", status, out)
+	}
+	f.rt.mu.Lock()
+	f.rt.seatErr = nil
+	f.rt.mu.Unlock()
+	status, out, _ := f.post(t, "/api/v1/world/stage/transfer_director", f.user, map[string]any{"stage_session_id": sid, "to_user_id": next, "idempotency_key": "seat-1"}, nil)
+	if status != http.StatusOK || out["director_user_id"] != next {
+		t.Fatalf("retry with the same key: %d %v", status, out)
+	}
+	gen := int64(out["seat_generation"].(float64))
+	f.rt.mu.Lock()
+	seats := append([]string{}, f.rt.seats...)
+	f.rt.mu.Unlock()
+	if len(seats) != 1 || seats[0] != fmt.Sprintf("%s/%s/%d", sid, next, gen) {
+		t.Fatalf("runtime must receive the same seat generation: %v (gen %d)", seats, gen)
+	}
+	_, st, _ := f.post(t, "/api/v1/world/stage/status", f.user, map[string]any{"stage_session_id": sid}, nil)
+	if st["seat_role"] != "observer" {
+		t.Fatalf("previous director must now be an observer: %v", st["seat_role"])
+	}
+	spec := map[string]any{"mode": "off", "passes": 1, "intensity": 1, "local_tone": 0, "local_structure": 0, "split_x": 0.5}
+	if status, out, _ := f.post(t, "/api/v1/world/stage/enhancer/set", f.user, map[string]any{"stage_session_id": sid, "spec": spec, "expected_revision": 0}, nil); status != http.StatusForbidden {
+		t.Fatalf("previous director must lose enhancer control: %d %v", status, out)
 	}
 }

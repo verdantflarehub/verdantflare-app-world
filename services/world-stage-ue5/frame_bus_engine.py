@@ -226,10 +226,18 @@ class FrameBusCoordinator:
                 "preset": "honest_tench",
             }
 
-    def set_director_seat(self, director_user_id: str, bump_generation: bool = True) -> int:
+    def set_director_seat(self, director_user_id: str, bump_generation: bool = True, seat_generation: int | None = None) -> int:
+        """Move DataChannel authority. ``seat_generation`` pins the control plane's value (A23); it may
+        only move forward, so a replayed transfer cannot resurrect an older seat."""
         with self._lock:
+            if seat_generation is not None and int(seat_generation) < self.seat_generation:
+                raise ValueError("STALE_SEAT_GENERATION")  # refused before anything changes
             self.director_user_id = director_user_id
-            if bump_generation:
+            if seat_generation is not None:
+                if int(seat_generation) > self.seat_generation:
+                    self.seat_generation = int(seat_generation)
+                    self.last_split_seq = 0
+            elif bump_generation:
                 self.seat_generation += 1
                 self.last_split_seq = 0
             return self.seat_generation
