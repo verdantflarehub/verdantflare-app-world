@@ -770,3 +770,31 @@ def test_replay_coordinator_serves_only_cycles_outputs_with_the_token(tmp_path: 
         assert client.get(f"/internal/v1/world/stage-replay/jobs/{job}/files", params={"path": bad}, headers=auth).status_code == 400
     # The synthetic in-process renderer is gone.
     assert client.post(f"/internal/v1/world/stage-replay/jobs/{job}/execute", headers=auth).status_code == 410
+
+
+def test_runtime_event_seq_is_stable_and_sidecar_crash_is_one_event(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A23: fallbacks and recoveries share one append-only log, so a seq never moves once handed out,
+    and a sidecar crash reported twice (injector + dead socket) is a single fallback event."""
+    monkeypatch.setenv("VF_MOCK_PHYSICAL_GPU_UUID", "GPU-29a56c24-484e-d51d-fac9-b141be9e24c5")
+    monkeypatch.delenv("NVIDIA_VISIBLE_DEVICES", raising=False)
+    ngx_dir = tmp_path / "ngx_host"
+    ngx_dir.mkdir()
+    (ngx_dir / "nvngx_dlssnr.dll").write_bytes(b"MZ_MOCK_NGX_310_9_16_0")
+    client = TestClient(create_stage_runtime_app(workspace_dir=tmp_path / "ws", ddc_dir=tmp_path / "ddc", shm_dir=tmp_path / "shm", ngx_mount_dir=ngx_dir))
+    assert client.post("/internal/v1/stage/start", json={"session_id": "s-ev", "session_generation": 1, "leased_gpu_uuid": "GPU-29a56c24-484e-d51d-fac9-b141be9e24c5",
+                                                          "lease_id": "lease-1", "fencing_token": 101, "director_user_id": "u1"}).status_code == 200
+    sess = client.app.state.active_session
+    assert client.post("/internal/v1/stage/fault-inject", json={"kind": "kill_wine_sidecar"}).status_code == 200
+    first = client.get("/internal/v1/stage/events").json()["events"]
+    assert [e["type"] for e in first] == ["enhancer.fallback"] and first[0]["seq"] == 1
+    # The E1 thread then hits the dead socket: same fallback, no second event.
+    again = client.post("/internal/v1/stage/fault-inject", json={"kind": "kill_wine_sidecar"}).json()
+    assert again["event"].get("already_degraded") is True
+    assert len(client.get("/internal/v1/stage/events").json()["events"]) == 1
+    # A recovery lands, then a new fallback: seqs already handed out never move.
+    sess["runtime_events"].append({"type": "enhancer.recovered", "frame_id": 50, "worker_generation": 2})
+    sess["bus"].degraded_bypass = False
+    assert client.post("/internal/v1/stage/fault-inject", json={"kind": "kill_wine_sidecar"}).status_code == 200
+    events = client.get("/internal/v1/stage/events").json()["events"]
+    assert [(e["seq"], e["type"]) for e in events] == [(1, "enhancer.fallback"), (2, "enhancer.recovered"), (3, "enhancer.fallback")]
+    assert [e["seq"] for e in client.get("/internal/v1/stage/events?after=2").json()["events"]] == [3]

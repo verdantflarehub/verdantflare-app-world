@@ -355,6 +355,11 @@ class FrameBusCoordinator:
             for slot in self.slots:
                 if slot.state == SlotState.ENHANCING:
                     slot.state = SlotState.QUARANTINED
+            if self.degraded_bypass and self.fallback_events:
+                # Already in bypass (e.g. the injector killed the sidecar, then the E1 thread hit the
+                # dead socket): one fallback, one event.
+                self.quarantine_release_settled_slots(old_worker_gen)
+                return {**self.fallback_events[-1], "already_degraded": True}
             self._trigger_degraded_bypass(self._frame_seq, reason)
             # Exited process releases its user-space mappings; settle quarantined slots from dead worker gen
             self.quarantine_release_settled_slots(old_worker_gen)

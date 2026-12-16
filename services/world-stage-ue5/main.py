@@ -396,6 +396,7 @@ def create_stage_runtime_app(
     replay_idem: dict[tuple[str, str, str], dict[str, Any]] = {}
     live_hw = LiveHardwareController(ddc_root=ddc_root, ngx_root=eff_ngx_root)
     app.state.live_hw = live_hw
+    app.state.active_session = active_session
     live_webrtc = LiveWebRTCManager(live_hw)
 
     def _check_env_leased_gpu_mismatch(gpu_ident: dict[str, Any]) -> bool:
@@ -416,6 +417,7 @@ def create_stage_runtime_app(
                 enhancer_available=dll_path is not None,
                 shm_dir=shm_root,
             )
+            bus._on_fallback = lambda evt: active_session.setdefault("runtime_events", []).append(dict(evt))
             wp = f"/tmp/vf-wine-{sid}"
             active_session.update({
                 "session_id": sid,
@@ -531,7 +533,9 @@ def create_stage_runtime_app(
             if bus is None:
                 return {"events": []}
             out_events: list[dict[str, Any]] = []
-            combined_raw = list(bus.fallback_events) + list(active_session.get("runtime_events", []))
+            # One append-only log in the order events happened (fallbacks arrive through the bus
+            # hook), so a seq once handed out never moves (A23: the control plane's cursor relies on it).
+            combined_raw = list(active_session.get("runtime_events", []))
             for idx, ev in enumerate(combined_raw, start=1):
                 if idx <= after:
                     continue
@@ -1135,6 +1139,7 @@ def create_stage_runtime_app(
                 shm_dir=shm_root,
                 allocate_full_shm=os.environ.get("VF_ENABLE_LIVE_GPU") == "1",
             )
+            bus._on_fallback = lambda evt: active_session.setdefault("runtime_events", []).append(dict(evt))
             if req.director_user_id:
                 bus.set_director_seat(req.director_user_id, bump_generation=False)
 
