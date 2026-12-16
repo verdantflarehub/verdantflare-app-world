@@ -111,11 +111,21 @@ class Daemon:
             if src.is_file() and not (bin_dir / src.name).is_file():
                 shutil.copy2(src, bin_dir / src.name)
         shutil.copy2(DAEMON_EXE, bin_dir / DAEMON_EXE.name)
-        for setup in (Path("/opt/vf-wine-stage/setup_prefix.sh"), Path("/work/setup_prefix.sh")):
+        try:  # the daemon's fallback load path, as the L1 runtime stages it
+            work_rt = Path("/work/runtime")
+            work_rt.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(NGX_ROOT / "nvngx_dlssnr.dll", work_rt / "nvngx_dlssnr.dll")
+        except OSError:
+            pass
+        self.setup = {"script": None, "exit_code": None}
+        for setup in (Path("/work/setup_prefix.sh"), Path("/opt/vf-wine-stage/setup_prefix.sh")):
             if setup.is_file():
+                self.setup["script"] = str(setup)
                 if not (self.prefix / "system.reg").is_file():
-                    subprocess.run(["/bin/bash", str(setup), str(self.prefix)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   timeout=120, check=False)
+                    with self.log_path.with_name("wine-setup.log").open("ab") as slog:
+                        res = subprocess.run(["/bin/bash", str(setup), str(self.prefix)], stdout=slog, stderr=subprocess.STDOUT,
+                                             timeout=180, check=False, env=dict(os.environ, HOME=str(home)))
+                    self.setup["exit_code"] = res.returncode
                 break
         Path("/tmp/.X99-lock").unlink(missing_ok=True)
         self.xvfb = subprocess.Popen(["Xvfb", ":99", "-noreset", "-screen", "0", "1280x720x24", "-nolisten", "tcp"],
@@ -131,11 +141,11 @@ class Daemon:
         deadline = time.time() + timeout_s
         while time.time() < deadline:
             if self.proc.poll() is not None:
-                raise EnhancerUnavailable(f"daemon exited with {self.proc.returncode} before listening")
+                raise EnhancerUnavailable(f"daemon exited with {self.proc.returncode} before listening (prefix setup {self.setup})")
             try:
                 with socket.create_connection(("127.0.0.1", PORT), timeout=1.0):
                     return {"daemon_sha256": _sha256(DAEMON_EXE), "ngx_dll_sha256": _sha256(NGX_ROOT / "nvngx_dlssnr.dll"),
-                            "wine": str(wine), "port": PORT}
+                            "wine": str(wine), "port": PORT, "prefix_setup": self.setup}
             except OSError:
                 time.sleep(1.0)
         raise EnhancerUnavailable(f"daemon did not listen within {timeout_s:.0f} s")
