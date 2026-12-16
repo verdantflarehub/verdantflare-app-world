@@ -98,7 +98,8 @@ func TestStageRCAdapterWireFormatAndReceipt(t *testing.T) {
 	sup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/internal/v1/stage/camera-samples":
-			_ = json.NewEncoder(w).Encode(map[string]any{"samples": []map[string]any{{"frame_id": 1, "timestamp_us": 10, "location_cm": []float64{100, 0, 160}, "rotation_quat_xyzw": []float64{0, 0, 0, 1}, "sensor_width_mm": 36, "sensor_height_mm": 20.25, "focal_length_mm": 35, "clip_near_cm": 10, "clip_far_cm": 100000}}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"samples": []map[string]any{{"frame_id": 1, "timestamp_us": 10, "location_cm": []float64{100, 0, 160}, "rotation_quat_xyzw": []float64{0, 0, 0, 1}, "sensor_width_mm": 36, "sensor_height_mm": 20.25, "focal_length_mm": 35, "clip_near_cm": 10, "clip_far_cm": 100000}},
+				"light_applied": []map[string]any{{"command_seq": 5, "light_id": "lamp1", "frame_id": 1}, {"command_seq": 5, "light_id": "lamp2", "frame_id": 9}}})
 		case "/internal/v1/stage/identity":
 			_ = json.NewEncoder(w).Encode(map[string]any{"protocol_version": StageRuntimeProtocol, "ready": true, "gpu_uuids": []string{"GPU-1"}})
 		default:
@@ -130,6 +131,9 @@ func TestStageRCAdapterWireFormatAndReceipt(t *testing.T) {
 	}
 	if p := samples[0].PositionM; !near(p[0], 0) || !near(p[1], 1.6) || !near(p[2], -1) || !near(samples[0].ClipFarM, 1000) {
 		t.Fatal("sample not converted back to metres", samples[0])
+	}
+	if la := samples[0].LightsApplied; len(la) != 1 || la[0].LightID != "lamp1" || la[0].CommandSeq != 5 {
+		t.Fatal("light cue seen on frame 1 not attached to its sample", la)
 	}
 	raw, _ := json.Marshal(samples)
 	if strings.Contains(string(raw), "cm") {

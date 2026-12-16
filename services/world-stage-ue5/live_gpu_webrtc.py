@@ -441,7 +441,11 @@ class LiveHardwareController:
         self._latest_applied_seq: int = 0
         self._seq_first_frame: dict[int, int] = {}
         # Real per-engine-frame record for Take camera samples: frame_id -> (ready_ns, applied_command_seq, cut_gen).
-        self._frame_log: "collections.OrderedDict[int, tuple[int, int, int]]" = collections.OrderedDict()
+        # frame_id -> (ready_ns, applied_command_seq, cut_gen, luma): luma is the Rec.709 mean of the
+        # raw engine frame on a 1/8 grid (0..255), a cheap probe for when a light change shows up.
+        self._frame_log: "collections.OrderedDict[int, tuple[int, int, int, float]]" = collections.OrderedDict()
+        # Scheduled light cues as actually applied: {command_seq, light_id, frame_id}.
+        self.light_applied: list[dict[str, Any]] = []
         self._cut_seqs: set[int] = set()
         self._last_stamped_seq = 0
         self._cut_gen = 0
@@ -673,6 +677,7 @@ class LiveHardwareController:
             self._latest_applied_seq = 0
             self._seq_first_frame = {}
             self._frame_log.clear()
+            self.light_applied = []
             self._cut_seqs = set()
             self._last_stamped_seq = 0
             self._cut_gen = 0
@@ -924,6 +929,8 @@ class LiveHardwareController:
                 bus.record_engine_frame(fid, ready, monotonic_raw_ns(), ue_gpu_ms=meta.ue_gpu_ms or None)
                 spec = bus.spec
             reset = self.history_reset_for(int(meta.applied_command_seq), int(meta.history_reset))
+            probe = rgba[::8, ::8, :3]
+            luma = round(float(0.2126 * probe[..., 0].mean() + 0.7152 * probe[..., 1].mean() + 0.0722 * probe[..., 2].mean()), 3)
             try:
                 # Raw (claimed, not yet enhanced) and E0 frames are E0 until enhancement succeeds.
                 stamp_slot_header(ring, slot if slot >= 0 else fid % 3, e1=False)
@@ -945,7 +952,7 @@ class LiveHardwareController:
                 if meta.applied_command_seq and int(meta.applied_command_seq) not in self._seq_first_frame:
                     self._seq_first_frame[int(meta.applied_command_seq)] = fid
                 cut_gen = self._cut_gen if reset else 0
-                self._frame_log[int(fid)] = (int(ready), int(meta.applied_command_seq), cut_gen)
+                self._frame_log[int(fid)] = (int(ready), int(meta.applied_command_seq), cut_gen, luma)
                 while len(self._frame_log) > FRAME_LOG_MAX:
                     self._frame_log.popitem(last=False)
                 if cut_gen:
@@ -1067,8 +1074,8 @@ class LiveHardwareController:
                 self._cut_gen += 1
             return reset
 
-    def frame_records(self, start: int, end: int) -> list[tuple[int, int, int, int]] | None:
-        """(frame_id, ready_ns, applied_command_seq, cut_gen) for every engine frame in [start, end],
+    def frame_records(self, start: int, end: int) -> list[tuple[int, int, int, int, float]] | None:
+        """(frame_id, ready_ns, applied_command_seq, cut_gen, luma) for every engine frame in [start, end],
         or None when any frame in the window is no longer (or not yet) in the log."""
         with self._lock:
             out = []

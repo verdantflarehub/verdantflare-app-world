@@ -192,3 +192,39 @@ func TestTakeSampleIndicesResampleEngineRateTo24FPS(t *testing.T) {
 		t.Fatalf("24 fps input must be kept whole, got %d", len(got))
 	}
 }
+
+// A21: a light cue is recorded on the frame where the runtime saw it show up, not on the
+// nominal applied frame + offset (Remote Control lands one call per engine tick).
+func TestTakeLightCuesUseTheFrameTheRuntimeSawThemShowUp(t *testing.T) {
+	h := newStageHarness(t)
+	s := h.streaming("k")
+	ctx := context.Background()
+	on := true
+	if _, err := h.cp.SequenceLights(ctx, h.auth, h.project, s.SessionID, []StageSequenceCue{{LightID: "lamp1", FrameOffset: 12, Patch: StageLightPatch{Enabled: &on}}}, nil, 48, 24, ""); err != nil {
+		t.Fatal(err)
+	}
+	lampOn := func(key string) (int64, int64) {
+		take, err := h.cp.RecordTake(ctx, h.auth, h.project, s.SessionID, recordReq(key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc TakeLog
+		if err := json.Unmarshal(take.Payload, &doc); err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range doc.LightTrack {
+			if l.LightID == "lamp1" && l.Enabled && l.FrameID > doc.StartFrame {
+				return l.FrameID, l.CommandSeq
+			}
+		}
+		t.Fatalf("lamp1 cue missing: %+v", doc.LightTrack)
+		return 0, 0
+	}
+	nominal, seq := lampOn("take-nominal")
+	h.runtime.mu.Lock()
+	h.runtime.shown = map[int64][]StageLightApplied{nominal + 7: {{CommandSeq: seq, LightID: "lamp1"}}}
+	h.runtime.mu.Unlock()
+	if got, _ := lampOn("take-measured"); got != nominal+7 {
+		t.Fatalf("lamp1 recorded at %d, runtime saw it at %d", got, nominal+7)
+	}
+}

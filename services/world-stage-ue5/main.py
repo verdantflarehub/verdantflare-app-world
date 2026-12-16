@@ -40,6 +40,31 @@ from live_gpu_webrtc import LiveHardwareController, LiveWebRTCManager, issue_tur
 # Frames between the first engine frame completed after a Remote Control batch and the first
 # frame that shows it (game -> render -> 3-slot GPU readback ring); conservative, see T3.3-r2.
 RC_APPLY_LATENCY_FRAMES = int(os.environ.get("VF_RC_APPLY_LATENCY_FRAMES", "3"))
+# Frames between the engine frame that is current when a light's effect call returns and the first
+# frame that shows it (calibrated on 5090 dev with the frame-log luma probe).
+LIGHT_EFFECT_LATENCY_FRAMES = int(os.environ.get("VF_LIGHT_EFFECT_LATENCY_FRAMES", str(RC_APPLY_LATENCY_FRAMES)))
+
+
+def _monotonic_raw_ns() -> int:
+    return time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW) if hasattr(time, "CLOCK_MONOTONIC_RAW") else time.monotonic_ns()
+
+
+def run_light_cues(rc: Any, live_hw: Any, lights: list[dict[str, Any]], tail: list[dict[str, Any]]) -> list[tuple[str, int]]:
+    """Send light cues (changed properties only, visible change last) and then ``tail``.
+
+    Returns (light_id, effect_ns) per light whose look changed: the moment its effect call
+    returned, which the caller converts to the frame that first shows it."""
+    effects: list[tuple[str, int]] = []
+    for light in lights:
+        calls, eff = rc.light_delta_calls(rc.actor(str(light["LightId"])), light)
+        if eff < 0:
+            continue
+        rc.run(calls[: eff + 1])
+        effects.append((str(light["LightId"]), _monotonic_raw_ns()))
+        rc.run(calls[eff + 1:])
+    if tail:
+        rc.run(tail)
+    return effects
 
 
 def _encode_ms_p50() -> float | None:
@@ -576,7 +601,7 @@ def create_stage_runtime_app(
             raise HTTPException(status_code=409, detail={"code": "CAMERA_POSE_UNKNOWN"})
         samples: list[dict[str, Any]] = []
         prev_cut = None
-        for fid, ready_ns, applied_seq, cut_gen in records:
+        for fid, ready_ns, applied_seq, cut_gen, luma in records:
             # Pose in force on this frame: the newest camera command whose sequence the frame
             # header already carries (the exporter stamps every frame rendered after a command).
             pose = history[0][1]
@@ -595,9 +620,12 @@ def create_stage_runtime_app(
                 "clip_far_cm": float(pose["clip_far_cm"]),
                 "applied_command_seq": int(applied_seq),
                 "history_reset": fid == start_f or (cut_gen != 0 and cut_gen != prev_cut),
+                "luma": luma,
             })
             prev_cut = cut_gen
-        return {"generation": generation, "samples": samples}
+        # Light cues as they actually showed up (Remote Control lands one call per engine tick).
+        applied = [dict(e) for e in getattr(live_hw, "light_applied", []) if start_f <= int(e["frame_id"]) <= upper]
+        return {"generation": generation, "samples": samples, "light_applied": applied}
 
     @app.post("/internal/v1/stage/split-x")
     def control_plane_split_x(req: ControlPlaneSplitXRequest) -> dict[str, Any]:
@@ -727,7 +755,7 @@ def create_stage_runtime_app(
         # Remote Control I/O and the wait for the first post-command engine frame run outside
         # state_lock: the frame pump needs the lock to record engine frames.
         try:
-            calls = rc.build(cmd, now_lights)
+            calls = rc.build(cmd, [])
             if cmd.get("bHistoryReset"):
                 # No separate vf.Stage.HistoryReset call (Remote Control runs one request per engine
                 # tick, so it landed a frame away from the seq stamp): the frame pump marks the cut on
@@ -735,14 +763,22 @@ def create_stage_runtime_app(
                 live_hw.register_cut(cmd_seq)
             # Stamp last: the exporter copies this into every frame rendered after the command.
             calls.append(rc.console_call(f"vf.Stage.AppliedCommandSeq {cmd_seq}"))
-            rc.run(calls)
-            applied_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW) if hasattr(time, "CLOCK_MONOTONIC_RAW") else time.monotonic_ns()
+            now_effects = run_light_cues(rc, live_hw, now_lights, calls)
+            applied_ns = _monotonic_raw_ns()
             stamped = live_hw.wait_command_seq(cmd_seq, timeout=0.5)
             applied_frame = (stamped if stamped is not None
                              else live_hw.wait_frame_after(applied_ns, timeout=1.0) + RC_APPLY_LATENCY_FRAMES)
+            def record_effects(effects: list[tuple[str, int]], seq: int = cmd_seq) -> None:
+                for light_id, effect_ns in effects:
+                    frame = live_hw.wait_frame_after(effect_ns, timeout=1.0) + LIGHT_EFFECT_LATENCY_FRAMES
+                    with state_lock:
+                        live_hw.light_applied.append({"command_seq": seq, "light_id": light_id, "frame_id": int(frame)})
+                        del live_hw.light_applied[:-512]
+
+            record_effects(now_effects)
             for light in later_lights:
-                live_hw.schedule_at_frame(applied_frame + int(light["StartFrameOffset"]) - RC_APPLY_LATENCY_FRAMES,
-                                          lambda l=light: rc.run(rc.build({}, [l])))
+                live_hw.schedule_at_frame(applied_frame + int(light["StartFrameOffset"]) - RC_APPLY_LATENCY_FRAMES - 1,
+                                          lambda l=light: record_effects(run_light_cues(rc, live_hw, [l], [])))
         except (StageRCError, TimeoutError) as exc:
             with state_lock:
                 active_session.get("rc_inflight", set()).discard(key)

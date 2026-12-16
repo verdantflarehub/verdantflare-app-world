@@ -290,6 +290,15 @@ type StageCameraSample struct {
 	ClipNearM      float64    `json:"clip_near_m"`
 	ClipFarM       float64    `json:"clip_far_m"`
 	HistoryReset   bool       `json:"history_reset"`
+	// LightsApplied lists light cues that first showed on this frame, as the runtime measured
+	// them (Remote Control lands one call per engine tick, so cues show after their nominal frame).
+	LightsApplied []StageLightApplied `json:"lights_applied,omitempty"`
+}
+
+// StageLightApplied is one light cue as it actually showed up in the engine.
+type StageLightApplied struct {
+	CommandSeq int64  `json:"command_seq"`
+	LightID    string `json:"light_id"`
 }
 
 // StageRuntimeClient is the in-Pod runtime surface used by the control plane.
@@ -484,6 +493,11 @@ func (h *HTTPStageRuntime) CameraSamples(ctx context.Context, generation, startF
 			ClipFarCM      float64    `json:"clip_far_cm"`
 			HistoryReset   bool       `json:"history_reset"`
 		} `json:"samples"`
+		LightApplied []struct {
+			CommandSeq int64  `json:"command_seq"`
+			LightID    string `json:"light_id"`
+			FrameID    int64  `json:"frame_id"`
+		} `json:"light_applied"`
 	}
 	q := fmt.Sprintf("/internal/v1/stage/camera-samples?generation=%d&from=%d&to=%d", generation, startFrame, endFrame)
 	if err := h.getJSON(ctx, q, &out); err != nil {
@@ -497,6 +511,13 @@ func (h *HTTPStageRuntime) CameraSamples(ctx context.Context, generation, startF
 			SensorWidthMM: s.SensorWidthMM, SensorHeightMM: s.SensorHeightMM, FocalLengthMM: s.FocalLengthMM,
 			ClipNearM: s.ClipNearCM / 100, ClipFarM: s.ClipFarCM / 100, HistoryReset: s.HistoryReset,
 		})
+	}
+	for _, l := range out.LightApplied {
+		for i := range samples {
+			if samples[i].FrameID == l.FrameID {
+				samples[i].LightsApplied = append(samples[i].LightsApplied, StageLightApplied{CommandSeq: l.CommandSeq, LightID: l.LightID})
+			}
+		}
 	}
 	return samples, nil
 }

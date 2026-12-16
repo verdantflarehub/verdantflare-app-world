@@ -639,7 +639,9 @@ def test_go_control_plane_rc_gateway_and_supervisor_endpoints(tmp_path: Path, mo
     assert client.get("/internal/v1/stage/camera-samples?generation=1&from=0&to=3").status_code == 409
     log = client.app.state.live_hw._frame_log
     for fid in range(4):
-        log[fid] = (1_000_000_000 + fid * 16_666_667, 7 if fid >= 2 else 6, 1 if fid == 2 else 0)
+        log[fid] = (1_000_000_000 + fid * 16_666_667, 7 if fid >= 2 else 6, 1 if fid == 2 else 0, 40.0 + fid)
+    client.app.state.live_hw.light_applied = [{"command_seq": 6, "light_id": "awning_globe_01", "frame_id": 3},
+                                              {"command_seq": 5, "light_id": "key_top", "frame_id": 9}]
     samples = client.get("/internal/v1/stage/camera-samples?generation=1&from=0&to=3")
     assert samples.status_code == 200
     got = samples.json()["samples"]
@@ -649,6 +651,9 @@ def test_go_control_plane_rc_gateway_and_supervisor_endpoints(tmp_path: Path, mo
     # The set_camera (seq 7) pose applies from the first frame whose header carries seq 7.
     assert got[2]["location_cm"] == [120.0, -40.0, 165.0]
     assert got[2]["history_reset"] is True and got[3]["history_reset"] is False
+    # Luma probe per frame, and only the light cues that showed up inside the window.
+    assert [s["luma"] for s in got] == [40.0, 41.0, 42.0, 43.0]
+    assert samples.json()["light_applied"] == [{"command_seq": 6, "light_id": "awning_globe_01", "frame_id": 3}]
 
 
 def test_l2_stage_replay_coordinator_raw_and_plus_dlss5_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

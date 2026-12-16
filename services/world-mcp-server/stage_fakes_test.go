@@ -452,6 +452,8 @@ type fakeRuntime struct {
 	splits     []float64
 	samplesErr error
 	badReceipt bool
+	// shown reports light cues as first visible on a frame (runtime light_applied).
+	shown map[int64][]StageLightApplied
 }
 
 func newFakeRuntime(gpus []string) *fakeRuntime {
@@ -535,7 +537,7 @@ func (r *fakeRuntime) CameraSamples(_ context.Context, _ int64, start, end int64
 	for f := start; f <= end; f++ {
 		x := float64(f-start) * 0.02
 		out = append(out, StageCameraSample{FrameID: f, TimestampUS: 1_000_000 + (f-start)*41_667, PositionM: [3]float64{x, 1.6, 5 - x}, RotationXYZW: directionQuat(float64(f-start)*0.5, -2),
-			SensorWidthMM: 36, SensorHeightMM: 20.25, FocalLengthMM: 35, ClipNearM: 0.1, ClipFarM: 1000})
+			SensorWidthMM: 36, SensorHeightMM: 20.25, FocalLengthMM: 35, ClipNearM: 0.1, ClipFarM: 1000, LightsApplied: r.shown[f]})
 	}
 	return out, nil
 }

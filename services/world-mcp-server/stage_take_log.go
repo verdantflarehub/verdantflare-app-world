@@ -355,6 +355,20 @@ func buildTakeLog(s StageSession, commands []StageCommand, samples []StageCamera
 		return applied[i].CommandSeq < applied[j].CommandSeq
 	})
 	cuts := map[int64]bool{}
+	// Frames on which the runtime saw each light cue show up; the nominal frame (applied frame +
+	// cue offset) is only a fallback for runtimes that do not report them.
+	type cueKey struct {
+		seq   int64
+		light string
+	}
+	shown := map[cueKey]int64{}
+	for _, smp := range samples {
+		for _, la := range smp.LightsApplied {
+			if _, ok := shown[cueKey{la.CommandSeq, la.LightID}]; !ok {
+				shown[cueKey{la.CommandSeq, la.LightID}] = smp.FrameID
+			}
+		}
+	}
 	var lights []lightPoint
 	enh := []enhancerPoint{{frame: -1, spec: DefaultEnhancerSpec(), active: "off"}}
 	firstSeq, lastSeq := int64(0), int64(0)
@@ -372,7 +386,11 @@ func buildTakeLog(s StageSession, commands []StageCommand, samples []StageCamera
 		switch c.Kind {
 		case "control_light", "sequence_lights":
 			for _, cue := range rc.Lights {
-				lights = append(lights, lightPoint{frame: frame + cue.FrameOffset, seq: c.CommandSeq, light: cue.Light})
+				at := frame + cue.FrameOffset
+				if f, ok := shown[cueKey{c.CommandSeq, cue.Light.LightID}]; ok {
+					at = f
+				}
+				lights = append(lights, lightPoint{frame: at, seq: c.CommandSeq, light: cue.Light})
 			}
 		case "set_camera":
 			if rc.HistoryReset {

@@ -120,6 +120,8 @@ class StageRemoteControl:
         # Last values sent per camera actor, and the current view target (None until the first cut).
         self._camera_state: dict[str, dict[str, float]] = {}
         self._view_target: str | None = None
+        # Last values sent per light actor (call name -> parameters).
+        self._light_state: dict[str, dict[str, Any]] = {}
         self._pc: str | None = None
         self._lock = threading.Lock()
 
@@ -166,12 +168,39 @@ class StageRemoteControl:
     def build(self, cmd: dict[str, Any], lights: list[dict[str, Any]]) -> list[dict[str, Any]]:
         calls: list[dict[str, Any]] = []
         for light in lights:
-            calls += light_calls(self.actor(str(light["LightId"])), light)
+            calls += self.light_delta_calls(self.actor(str(light["LightId"])), light)[0]
         cam = cmd.get("Camera")
         if isinstance(cam, dict):
             tag = cam.get("CameraId") or "cam_dolly_main"
             calls += self.camera_delta_calls(self.actor(str(tag)), cam)
         return calls
+
+    def light_delta_calls(self, actor: str, light: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
+        """Only the light calls whose values changed, ordered so the visible change is one call.
+
+        Remote Control serves one request per engine tick, so a full light update spreads over
+        up to six frames. A light being switched on gets its properties while still hidden and
+        becomes visible with the last call; a light being switched off is hidden first. Returns
+        (calls, effect_index): the index of the call whose tick shows the change (-1: no change).
+        """
+        full = light_calls(actor, light)
+        visibility = full[-1]
+        props = full[:-1]
+        with self._lock:
+            prev = self._light_state.get(actor)
+            changed = [c for c in props if prev is None or prev.get(c["functionName"]) != c["parameters"]]
+            vis_changed = prev is None or prev.get(visibility["functionName"]) != visibility["parameters"]
+            self._light_state[actor] = {c["functionName"]: c["parameters"] for c in full}
+        visible = bool(light["bVisible"])
+        if not vis_changed:
+            return changed, len(changed) - 1  # visible stays as is: the last property call lands last
+        if visible:
+            return changed + [visibility], len(changed)  # props while hidden, then show it
+        return [visibility] + changed, 0  # hide it first; the rest is invisible
+
+    def forget_lights(self) -> None:
+        with self._lock:
+            self._light_state.clear()
 
     def camera_delta_calls(self, actor: str, cam: dict[str, Any]) -> list[dict[str, Any]]:
         """Only the camera calls whose values changed; the view-changing call goes last."""
@@ -197,5 +226,6 @@ class StageRemoteControl:
             try:
                 self._put("/remote/object/call", call)
             except StageRCError as exc:
+                self.forget_lights()  # the next light command resends every property
                 raise StageRCError(f"remote control call {index + 1} of {len(calls)} "
                                    f"({call['functionName']}) failed: {exc}") from exc

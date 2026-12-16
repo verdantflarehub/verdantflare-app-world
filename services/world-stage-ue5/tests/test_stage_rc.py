@@ -108,7 +108,7 @@ def test_point_light_sets_units_and_unknown_tag_fails():
 def test_call_failure_names_the_failed_step():
     fake = FakeRC({"key_top": [LEVEL + ".DirectionalLight_0"]}, fail_function="SetTemperature")
     rc = StageRemoteControl(MAP, opener=fake)
-    with pytest.raises(StageRCError, match=r"call 3 of 5 \(SetTemperature\)"):
+    with pytest.raises(StageRCError, match=r"call 4 of 5 \(SetTemperature\)"):
         rc.run(rc.build({}, [LIGHT]))
 
 
@@ -274,3 +274,33 @@ def test_cut_is_derived_from_the_first_frame_stamped_with_the_cut_seq(tmp_path):
     assert hw.history_reset_for(9, 0) == 0  # later non-cut commands
     hw.register_cut(11)
     assert hw.history_reset_for(12, 0) == 1  # a skipped-over cut seq still resets once
+
+
+def test_light_delta_calls_switch_on_and_off_in_one_visible_tick():
+    fake = FakeRC({"key_top": [LEVEL + ".DirectionalLight_0"]})
+    rc = StageRemoteControl(MAP, opener=fake)
+    actor = rc.actor("key_top")
+    on = dict(LIGHT, bVisible=True)
+    calls, eff = rc.light_delta_calls(actor, on)
+    # First send: every property while hidden-or-unknown, then the visibility call that shows it.
+    assert calls[-1]["functionName"] == "SetVisibility" and eff == len(calls) - 1
+    calls, eff = rc.light_delta_calls(actor, on)
+    assert calls == [] and eff == -1, "nothing changed, nothing sent"
+    calls, eff = rc.light_delta_calls(actor, dict(on, Intensity=on["Intensity"] * 2))
+    assert [c["functionName"] for c in calls] == ["SetIntensity"] and eff == 0
+    off = dict(on, bVisible=False, Intensity=0.0)
+    calls, eff = rc.light_delta_calls(actor, off)
+    # Switching off hides first: the rest of the update is invisible.
+    assert [c["functionName"] for c in calls] == ["SetVisibility", "SetIntensity"] and eff == 0
+    back = dict(off, bVisible=True, Intensity=400.0)
+    calls, eff = rc.light_delta_calls(actor, back)
+    assert [c["functionName"] for c in calls] == ["SetIntensity", "SetVisibility"] and eff == 1
+
+
+def test_failed_light_update_resends_everything():
+    fake = FakeRC({"key_top": [LEVEL + ".DirectionalLight_0"]}, fail_function="SetTemperature")
+    rc = StageRemoteControl(MAP, opener=fake)
+    with pytest.raises(StageRCError):
+        rc.run(rc.build({}, [LIGHT]))
+    calls, _ = rc.light_delta_calls(rc.actor("key_top"), LIGHT)
+    assert len(calls) == 5, "state is forgotten after a failure"
