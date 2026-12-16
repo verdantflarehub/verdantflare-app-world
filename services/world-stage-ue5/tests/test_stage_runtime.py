@@ -798,3 +798,26 @@ def test_runtime_event_seq_is_stable_and_sidecar_crash_is_one_event(tmp_path: Pa
     events = client.get("/internal/v1/stage/events").json()["events"]
     assert [(e["seq"], e["type"]) for e in events] == [(1, "enhancer.fallback"), (2, "enhancer.recovered"), (3, "enhancer.fallback")]
     assert [e["seq"] for e in client.get("/internal/v1/stage/events?after=2").json()["events"]] == [3]
+
+
+def test_director_reconnect_restarts_split_seq(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A23: the client numbers split_x from 1 on every new connection; a director who reloads the page
+    must not be locked out by the previous connection's seq."""
+    monkeypatch.setenv("VF_MOCK_PHYSICAL_GPU_UUID", "GPU-29a56c24-484e-d51d-fac9-b141be9e24c5")
+    monkeypatch.delenv("NVIDIA_VISIBLE_DEVICES", raising=False)
+    ngx_dir = tmp_path / "ngx_host"
+    ngx_dir.mkdir()
+    (ngx_dir / "nvngx_dlssnr.dll").write_bytes(b"MZ_MOCK_NGX_310_9_16_0")
+    client = TestClient(create_stage_runtime_app(workspace_dir=tmp_path / "ws", ddc_dir=tmp_path / "ddc", shm_dir=tmp_path / "shm", ngx_mount_dir=ngx_dir))
+    assert client.post("/internal/v1/stage/start", json={"session_id": "s-rc", "session_generation": 1, "leased_gpu_uuid": "GPU-29a56c24-484e-d51d-fac9-b141be9e24c5",
+                                                          "lease_id": "lease-1", "fencing_token": 101, "director_user_id": "dir"}).status_code == 200
+    split = lambda seq: client.post("/internal/v1/stage/datachannel/split_x", json={"session_id": "s-rc", "caller_user_id": "dir", "seat_role": "director",
+                                                                                   "seat_generation": 1, "seq": seq, "x": 0.4})
+    assert split(500).status_code == 200
+    assert split(1).status_code == 422, "same connection: an older seq is a replay"
+    assert client.post("/internal/v1/stage/webrtc/session", json={"session_id": "s-rc", "caller_user_id": "dir", "seat_role": "director", "sdp_offer": ""}).status_code == 200
+    assert split(1).status_code == 200, "new connection numbers from 1 again"
+    # An observer opening a connection does not reset the director's sequence.
+    assert split(2).status_code == 200
+    assert client.post("/internal/v1/stage/webrtc/session", json={"session_id": "s-rc", "caller_user_id": "viewer", "seat_role": "observer", "sdp_offer": ""}).status_code == 200
+    assert split(2).status_code == 422

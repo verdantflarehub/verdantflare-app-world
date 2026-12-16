@@ -1333,6 +1333,10 @@ def create_stage_runtime_app(
                     raise HTTPException(status_code=409, detail={"code": "STAGE_SESSION_CLOSING"})
                 if req.seat_role == "director" and req.caller_user_id:
                     bus.director_user_id = req.caller_user_id
+                if req.caller_user_id and req.caller_user_id == bus.director_user_id:
+                    # A new PeerConnection replaces the director's old one (and its DataChannel), and
+                    # the client numbers split_x from 1 again: seq is scoped to the connection (A23).
+                    bus.last_split_seq = 0
             else:
                 bus = _require_active_bus(req.session_id)
             seat_gen = int(bus.seat_generation)
