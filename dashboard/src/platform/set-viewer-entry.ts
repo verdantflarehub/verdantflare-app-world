@@ -18,6 +18,7 @@ export interface DetectedWorldSetPackage {
   setId: string
   setJsonFile: WorldManifestFile
   sceneGlbFile?: WorldManifestFile
+  sceneSpzFile?: WorldManifestFile
 }
 
 export type ViewerLaunchOutcome = 'opened' | 'not_installed' | 'forbidden' | 'failed'
@@ -38,24 +39,28 @@ export function detectWorldSetPackage(
     const m = /^sets\/([^/]+)\/set\.json$/.exec(pathStr)
     if (m) {
       const setId = m[1]
-      const glb = byPath.get(`sets/${setId}/scene.glb`)
+      const glb = byPath.get(`sets/${setId}/scene.glb`) || byPath.get(`sets/${setId}/backdrop/scene.glb`)
+      const spz = byPath.get(`sets/${setId}/scene.spz`) || byPath.get(`sets/${setId}/backdrop/scene.spz`)
       if (glb && SET_ID_RE.test(setId)) {
         return {
           setId,
           setJsonFile: file,
           sceneGlbFile: glb,
+          ...(spz ? { sceneSpzFile: spz } : {}),
         }
       }
     }
   }
 
-  const rootSet = byPath.get('set.json')
-  const rootGlb = byPath.get('scene.glb')
-  if (rootSet && rootGlb) {
+  const rootSet = byPath.get('set.json') || byPath.get('rig/stage_rig.json') || byPath.get('stage_rig.json')
+  const rootGlb = byPath.get('scene.glb') || byPath.get('backdrop/scene.glb')
+  const rootSpz = byPath.get('scene.spz') || byPath.get('backdrop/scene.spz')
+  if (rootSet && (rootGlb || rootSpz)) {
     return {
       setId: 'default',
       setJsonFile: rootSet,
-      sceneGlbFile: rootGlb,
+      ...(rootGlb ? { sceneGlbFile: rootGlb } : {}),
+      ...(rootSpz ? { sceneSpzFile: rootSpz } : {}),
     }
   }
 
@@ -64,7 +69,8 @@ export function detectWorldSetPackage(
     return {
       setId: 'default',
       setJsonFile: byRole,
-      sceneGlbFile: rootGlb,
+      ...(rootGlb ? { sceneGlbFile: rootGlb } : {}),
+      ...(rootSpz ? { sceneSpzFile: rootSpz } : {}),
     }
   }
 

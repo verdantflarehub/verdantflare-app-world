@@ -18,7 +18,9 @@ import { useHost } from '../platform/host'
 import { isID, readAsset, readAssetList, type AssetItem, type AssetOpen } from '../platform/world-model'
 import AssetCardArt from '../components/AssetCardArt.vue'
 import ReferenceAssetDetail from '../components/ReferenceAssetDetail.vue'
+import SceneAssetDetail from '../components/SceneAssetDetail.vue'
 import { isReferenceAsset } from '../platform/reference-assets'
+import { isSceneDetailAsset } from '../platform/scene-asset'
 import { liveStagePath, projectTarget, useAssetTarget, resultRouteBase } from '../platform/route-links'
 import {
   buildWorldViewerOpenTarget,
@@ -34,7 +36,7 @@ const showSceneReferencePreview = false
 const route = useRoute(), router = useRouter()
 const setViewerState = ref<ViewerLaunchOutcome | 'idle'>('idle')
 const setViewerBusy = ref(false)
-const setPackageDownloadUrl = ref('')
+const setPackageDownloading = ref(false)
 const detectedSetPackage = computed(() => detectWorldSetPackage(selectedAsset.value?.manifest.files))
 
 async function openWorldSetViewer() {
@@ -59,11 +61,12 @@ async function openWorldSetViewer() {
   }
 }
 
-async function prepareWorldSetPackageDownload() {
+async function downloadWorldSetPackageDirect() {
   const asset = selectedAsset.value
   const pkg = detectedSetPackage.value
-  const file = pkg?.sceneGlbFile || pkg?.setJsonFile
-  if (!asset || !file) return
+  const file = pkg?.sceneGlbFile || pkg?.sceneSpzFile || pkg?.setJsonFile
+  if (!asset || !file || setPackageDownloading.value) return
+  setPackageDownloading.value = true
   try {
     const res = (await appSDK.capabilities.call('artifact.read', {
       mode: 'download',
@@ -71,10 +74,19 @@ async function prepareWorldSetPackageDownload() {
       access: { asset_id: asset.asset_id, asset_version_id: asset.asset_version_id },
     })) as { content_path?: string }
     if (res?.content_path) {
-      setPackageDownloadUrl.value = controlledReviewPath(res.content_path)
+      const url = controlledReviewPath(res.content_path)
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = file.path.split('/').pop() || 'set-package'
+      anchor.rel = 'noopener'
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
     }
   } catch (cause) {
     error.value = message(cause)
+  } finally {
+    setPackageDownloading.value = false
   }
 }
 
@@ -219,7 +231,7 @@ if(rememberedShotList){assets.value=rememberedShotList.items;cursor.value=rememb
       <WorldConcept v-if="!filtered" @browse="browse"/>
       <section v-if="!domain" class="domain-section" aria-label="按内容类型查找"><div class="asset-section-title"><div><h2>你的创作资产</h2></div><span class="toolbar-note">按内容类型，找到可复用的东西</span></div><nav class="domain-tiles"><RouterLink v-for="d in worldDomains" :key="d.key" :to="categoryPath(d.key)"><svg viewBox="0 0 24 24" aria-hidden="true"><path :d="domainIcons[d.key]"/></svg><strong>{{d.label}}</strong><small>{{domainDescriptions[d.key]}}</small></RouterLink></nav></section>
       <div v-if="!domain" class="asset-section-title"><div><span>YOUR CREATIVE ASSETS</span><h2>资产目录</h2></div><RouterLink class="btn" to="/knowledge?asset_type=prompt">提示词资产 ↗</RouterLink></div>
-      <div ref="library" tabindex="-1" class="catalog-controls"><form class="searchbar" @submit.prevent="search"><input v-model="query" type="search" maxlength="256" aria-label="搜索资产" :placeholder="domain?'搜索'+domain.label+'名称、标签…':'搜索资产名称、标签…'"><button class="btn" :disabled="loading">搜索</button></form><label>来源<select v-model="relation" aria-label="来源"><option value="">全部来源</option><option value="curated_in">参考沉淀</option><option value="produced_in">原创与制作</option></select></label><button v-if="assetType||relation||query" class="btn" @click="clearFilters">清除筛选</button><span class="toolbar-note">已加载 {{assets.length}} 项{{cursor?' · 可继续加载':''}}</span></div>
+      <div ref="library" tabindex="-1" class="catalog-controls"><form class="searchbar" @submit.prevent="search"><input v-model="query" type="search" maxlength="256" aria-label="搜索资产" :placeholder="domain?'搜索'+domain.label+'名称、标签…':'搜索资产名称、标签…'"><button class="btn" :disabled="loading">搜索</button></form><select v-model="relation" class="origin-select" aria-label="来源"><option value="">全部来源</option><option value="produced_in">原创与制作</option><option value="curated_in">参考沉淀</option></select><button v-if="assetType||relation||query" class="btn" @click="clearFilters">清除筛选</button><span class="toolbar-note">已加载 {{assets.length}} 项{{cursor?' · 可继续加载':''}}</span></div>
       <nav class="domain-filters" aria-label="资产类型"><button v-for="item in assetTypes" :key="item.value" :aria-pressed="assetType===item.value" @click="assetType=item.value">{{item.label}}</button><button v-if="assetType&&!assetTypes.some(t=>t.value===assetType)" aria-pressed="true">{{assetTypeLabel(assetType)}}</button></nav>
       <div v-if="loading && !assets.length" class="state loading-state" role="status">正在读取资产…</div>
       <section v-else aria-label="可复用资产"><div v-if="assets.length === 0 && !error" class="state empty-state"><strong>没有匹配的资产</strong><span>可以调整分类或搜索，或先收录一份值得学习的内容。</span><RouterLink class="btn" to="/collections">收录内容</RouterLink></div><section v-for="group in sections" :key="group.key">
@@ -229,43 +241,23 @@ if(rememberedShotList){assets.value=rememberedShotList.items;cursor.value=rememb
     <template v-else>
       <div v-if="detailLoading" class="state" role="status">正在读取固定版本…</div>
       <template v-else-if="selectedAsset">
-        <component :is="isReferenceAsset(selectedAsset.manifest.asset_type)?ReferenceAssetDetail:AssetResults" :key="selectedAsset.asset_id+':'+selectedAsset.asset_version_id" :asset="selectedAsset" :parents="[{label:'数字世界',to:domain?'/':listRoute},...(domain?[{label:domain.label,to:listRoute}]:[])]" @new-project="newProject" @use-project="bringIntoProject"><div class="asset-actions"><span v-if="showSceneReferencePreview && assetDomain(selectedAsset.manifest.asset_type)?.key === 'scene' && selectedAsset.manifest.asset_type !== 'prop'" class="version-pill empty-set-pill">空景 · 无人物</span><button v-if="assetDomain(selectedAsset.manifest.asset_type)?.key === 'scene'" class="btn" @click="openSetReview">片场审阅 →</button><button v-if="assetDomain(selectedAsset.manifest.asset_type)?.key === 'scene'" class="btn primary" @click="openLiveStageWorkbench">L1 实时影棚 (UE5 + DLSS 5) →</button><template v-if="detectedSetPackage"><button class="btn primary" :disabled="setViewerBusy" @click="openWorldSetViewer">在片场查看器中打开</button><button v-if="!setPackageDownloadUrl" class="btn" @click="prepareWorldSetPackageDownload">准备下载片场包</button><a v-else class="btn" :href="setPackageDownloadUrl" download>下载片场包</a></template><span class="version-pill">固定版本 {{shortID(selectedAsset.asset_version_id)}}</span><button class="btn" @click="bringIntoProject">选择项目并引用此版本</button></div><div v-if="setViewerState === 'not_installed'" class="state" role="status" style="margin-top:12px"><strong>当前工作站尚未安装「片场查看器 (viewer)」</strong><span>安装后可在浏览器内三维环绕、第一人称漫游与核对 Blender 实拍机位；您仍可直接下载片场包。</span><button class="btn" @click="openSetViewerAppCenter">前往应用中心安装</button></div><div v-else-if="setViewerState === 'forbidden'" class="state error-state" role="alert" style="margin-top:12px"><strong>无访问权限</strong><span>当前会话无权打开片场查看器或读取此固定资产版本。</span></div></component>
-        <section v-if="showSceneReferencePreview && assetDomain(selectedAsset.manifest.asset_type)?.key === 'scene' && selectedAsset.manifest.asset_type !== 'prop'" class="detail-panel world-project-refs" aria-label="被项目引用">
-          <div class="section-title">
-            <div>
-              <strong>被项目引用</strong>
-              <small style="display:block;margin-top:4px">世界空景不含剧集人物与剧情打光；项目引用此固定空景版本后，在项目内派生各故事状态与戏份布景（仅展示当前身份有读取权限的项目）。</small>
-            </div>
-            <span class="version-pill empty-set-pill">空景 · 无人物 · v1.1</span>
-          </div>
-          <div v-if="selectedAsset.manifest.source.kind !== 'world_draft'" class="project-ref-list">
-            <div class="project-ref-card">
-              <div class="project-ref-meta">
-                <strong>来源／引用项目 {{shortID(selectedAsset.manifest.source.project_id)}}</strong>
-                <small>固定项目修订 {{shortID(selectedAsset.manifest.source.project_revision_id)}} · {{selectedAsset.manifest.source.relation === 'produced_in' ? '项目制作沉淀并引用此空景' : '参考收录并关联项目'}}</small>
-              </div>
-              <div class="project-ref-actions">
-                <button class="btn primary" @click="openSource">查看项目场景 →</button>
-                <button class="btn" @click="bringIntoProject">在其他项目中引用此空景</button>
-              </div>
-            </div>
-          </div>
-          <div v-else class="project-ref-list">
-            <div class="project-ref-card">
-              <div class="project-ref-meta">
-                <strong>尚未绑定特定来源项目</strong>
-                <small>来自数字世界工作区修订 {{shortID(selectedAsset.manifest.source.draft_id)}} · 可直接引入任意短剧项目作为场景空景基底。</small>
-              </div>
-              <div class="project-ref-actions">
-                <button class="btn primary" @click="bringIntoProject">选择项目并引用此空景</button>
-              </div>
-            </div>
-          </div>
-        </section>
-        <details class="detail-panel"><summary>资产信息与已保存文件</summary>
-          <dl class="facts"><dt>资产类型</dt><dd>{{selectedAsset.manifest.asset_type}}</dd><dt>主体</dt><dd>{{selectedAsset.manifest.subjects.join('、') || '未标主体'}}</dd><template v-if="selectedAsset.manifest.source.kind === 'world_draft'"><dt>来源工作区修订</dt><dd>{{shortID(selectedAsset.manifest.source.draft_id)}} · {{shortID(selectedAsset.manifest.source.draft_revision_id)}}</dd></template><template v-else><dt>来源项目修订</dt><dd>{{shortID(selectedAsset.manifest.source.project_id)}} · {{shortID(selectedAsset.manifest.source.project_revision_id)}}</dd></template></dl>
-          <ul class="plain-list"><li v-for="file in selectedAsset.manifest.files" :key="file.file_id"><span>{{file.path}}</span><small>{{file.role}} · {{shortID(file.file_id)}}</small></li></ul><button v-if="selectedAsset.manifest.source.kind !== 'world_draft'" class="btn detail-action" @click="openSource">查看来源项目的固定修订</button>
-        </details>
+        <SceneAssetDetail
+          v-if="isSceneDetailAsset(selectedAsset.manifest)"
+          :key="selectedAsset.asset_id + ':' + selectedAsset.asset_version_id"
+          :asset="selectedAsset"
+          :parents="[{ label: '数字世界', to: domain ? '/' : listRoute }, ...(domain ? [{ label: domain.label, to: listRoute }] : [])]"
+          @use-project="bringIntoProject"
+          @open-source="openSource"
+          @open-review="openSetReview"
+          @open-live-stage="openLiveStageWorkbench"
+        />
+        <template v-else>
+          <component :is="isReferenceAsset(selectedAsset.manifest.asset_type)?ReferenceAssetDetail:AssetResults" :key="selectedAsset.asset_id+':'+selectedAsset.asset_version_id" :asset="selectedAsset" :parents="[{label:'数字世界',to:domain?'/':listRoute},...(domain?[{label:domain.label,to:listRoute}]:[])]" @new-project="newProject" @use-project="bringIntoProject"><div class="asset-actions"><button v-if="assetDomain(selectedAsset.manifest.asset_type)?.key === 'scene'" class="btn" @click="openSetReview">片场审阅 →</button><button v-if="assetDomain(selectedAsset.manifest.asset_type)?.key === 'scene'" class="btn primary" @click="openLiveStageWorkbench">L1 实时影棚 (UE5 + DLSS 5) →</button><template v-if="detectedSetPackage"><button class="btn primary" :disabled="setViewerBusy" @click="openWorldSetViewer">在片场查看器中打开</button><button class="btn" :disabled="setPackageDownloading" @click="downloadWorldSetPackageDirect">{{ setPackageDownloading ? '正在读取片场包…' : '下载片场包' }}</button></template><span class="version-pill">固定版本 {{shortID(selectedAsset.asset_version_id)}}</span><button class="btn" @click="bringIntoProject">选择项目并引用此版本</button></div><div v-if="setViewerState === 'not_installed'" class="state" role="status" style="margin-top:12px"><strong>当前工作站尚未安装「片场查看器 (viewer)」</strong><span>安装后可在浏览器内三维环绕、第一人称漫游与核对 Blender 实拍机位；您仍可直接下载片场包。</span><button class="btn" @click="openSetViewerAppCenter">前往应用中心安装</button></div><div v-else-if="setViewerState === 'forbidden'" class="state error-state" role="alert" style="margin-top:12px"><strong>无访问权限</strong><span>当前会话无权打开片场查看器或读取此固定资产版本。</span></div></component>
+          <details class="detail-panel"><summary>资产信息与已保存文件</summary>
+            <dl class="facts"><dt>资产类型</dt><dd>{{selectedAsset.manifest.asset_type}}</dd><dt>主体</dt><dd>{{selectedAsset.manifest.subjects.join('、') || '未标主体'}}</dd><template v-if="selectedAsset.manifest.source.kind === 'world_draft'"><dt>来源工作区修订</dt><dd>{{shortID(selectedAsset.manifest.source.draft_id)}} · {{shortID(selectedAsset.manifest.source.draft_revision_id)}}</dd></template><template v-else><dt>来源项目修订</dt><dd>{{shortID(selectedAsset.manifest.source.project_id)}} · {{shortID(selectedAsset.manifest.source.project_revision_id)}}</dd></template></dl>
+            <ul class="plain-list"><li v-for="file in selectedAsset.manifest.files" :key="file.file_id"><span>{{file.path}}</span><small>{{file.role}} · {{shortID(file.file_id)}}</small></li></ul><button v-if="selectedAsset.manifest.source.kind !== 'world_draft'" class="btn detail-action" @click="openSource">查看来源项目的固定修订</button>
+          </details>
+        </template>
       </template>
     </template>
   </div></main>
@@ -277,7 +269,7 @@ if(rememberedShotList){assets.value=rememberedShotList.items;cursor.value=rememb
 .person-heading span {color:var(--muted);font-size:13px;white-space:nowrap}
 .domain-tiles{display:grid;grid-template-columns:repeat(9,minmax(0,1fr));gap:12px}.domain-tiles a{display:flex;flex-direction:column;gap:7px;padding:20px 16px;border:1px solid var(--line);border-radius:12px;background:var(--shell-panel);color:var(--ink);text-decoration:none;box-shadow:0 3px 12px #00000005;transition:transform .2s,box-shadow .2s}.domain-tiles a:hover{transform:translateY(-3px);box-shadow:0 6px 20px #0000000b}.domain-tiles svg{width:24px;height:24px;fill:none;stroke:var(--accent);stroke-width:1.4;margin-bottom:10px}.domain-tiles strong{font-size:14px;font-weight:550}.domain-tiles small{font-size:11px;color:var(--muted);line-height:1.7}@media(max-width:1500px){.domain-tiles{grid-template-columns:repeat(5,minmax(0,1fr))}}@media(max-width:1100px){.domain-tiles{grid-template-columns:repeat(3,minmax(0,1fr))}}@media(max-width:600px){.domain-tiles{grid-template-columns:repeat(2,minmax(0,1fr))}.toolbar{flex-wrap:wrap}}@media(prefers-reduced-motion:reduce){.domain-tiles a{transition:none}}
 
-.catalog-controls{display:flex;align-items:end;gap:14px;flex-wrap:wrap;margin:24px 0 14px}.catalog-controls .searchbar{flex:1;min-width:220px;max-width:560px;margin:0}.catalog-controls label{min-width:160px}.catalog-controls .toolbar-note{margin-left:auto;padding:10px 0}.catalog-controls:focus{outline:none}.domain-filters button{padding:8px 16px;border:1px solid var(--line);border-radius:24px;background:var(--shell-panel);color:var(--muted);font:inherit;font-size:12px;cursor:pointer}.domain-filters button[aria-pressed=true]{background:var(--paper);color:var(--button-ink);border-color:var(--paper)}.domain-filters button:focus-visible{outline:2px solid var(--accent);outline-offset:3px}.heading-actions{display:flex;gap:10px;flex-wrap:wrap}.asset-section-title{display:flex;align-items:end;justify-content:space-between;gap:12px;margin:28px 0 20px}.asset-section-title>div>span{font:10px/1.5 ui-monospace,monospace;letter-spacing:1.5px;color:var(--muted)}.asset-section-title h2{font-size:22px;margin-top:5px;color:var(--ink);scroll-margin-top:24px}.searchbar{display:flex;gap:12px;margin:18px 0}.searchbar input{flex:1;min-width:0;padding:12px 16px;border:1px solid var(--line);background:var(--shell-panel);color:var(--ink);border-radius:8px}.domain-filters{display:flex;gap:8px;flex-wrap:wrap;margin:20px 0}.domain-filters a{padding:8px 18px;border:1px solid var(--line);border-radius:30px;color:var(--muted);font-size:13px}.domain-filters a[aria-current=page]{background:var(--paper);color:var(--button-ink);border-color:var(--paper)}.asset-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}.asset-card{display:flex;flex-direction:column;min-width:0;text-align:left;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--shell-panel);color:var(--ink)}.asset-card:hover{border-color:var(--accent)}.card-body{display:grid;align-content:start;gap:14px;padding:22px;flex:1}.card-body small{font-size:11px;color:var(--accent)}.card-body strong{font-size:17px;line-height:1.6;overflow-wrap:anywhere}.card-body>span{font-size:12px;color:var(--muted);overflow-wrap:anywhere}.card-foot{display:flex;justify-content:space-between;padding:16px 22px;border-top:1px solid var(--line);font-size:12px}.card-foot>span{color:var(--accent)}@media(max-width:1100px){.asset-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:700px){.asset-grid{grid-template-columns:1fr}.domain-filters a{padding:7px 12px}.heading-actions{margin-top:12px}}
+.catalog-controls{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:18px 0 14px}.catalog-controls .searchbar{flex:1;min-width:220px;max-width:520px;margin:0;align-items:center}.catalog-controls .searchbar input{height:38px;padding:0 14px}.catalog-controls .btn,.catalog-controls .origin-select{height:38px;min-height:38px;padding:0 14px}.catalog-controls .origin-select{width:auto;min-width:148px}.catalog-controls .toolbar-note{margin-left:auto;padding:8px 0}.catalog-controls:focus{outline:none}.domain-filters button{padding:8px 16px;border:1px solid var(--line);border-radius:24px;background:var(--shell-panel);color:var(--muted);font:inherit;font-size:12px;cursor:pointer}.domain-filters button[aria-pressed=true]{background:var(--paper);color:var(--button-ink);border-color:var(--paper)}.domain-filters button:focus-visible{outline:2px solid var(--accent);outline-offset:3px}.heading-actions{display:flex;gap:10px;flex-wrap:wrap}.asset-section-title{display:flex;align-items:end;justify-content:space-between;gap:12px;margin:28px 0 20px}.asset-section-title>div>span{font:10px/1.5 ui-monospace,monospace;letter-spacing:1.5px;color:var(--muted)}.asset-section-title h2{font-size:22px;margin-top:5px;color:var(--ink);scroll-margin-top:24px}.searchbar{display:flex;gap:12px;margin:18px 0}.searchbar input{flex:1;min-width:0;padding:12px 16px;border:1px solid var(--line);background:var(--shell-panel);color:var(--ink);border-radius:8px}.domain-filters{display:flex;gap:8px;flex-wrap:wrap;margin:20px 0}.domain-filters a{padding:8px 18px;border:1px solid var(--line);border-radius:30px;color:var(--muted);font-size:13px}.domain-filters a[aria-current=page]{background:var(--paper);color:var(--button-ink);border-color:var(--paper)}.asset-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}.asset-card{display:flex;flex-direction:column;min-width:0;text-align:left;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--shell-panel);color:var(--ink)}.asset-card:hover{border-color:var(--accent)}.card-body{display:grid;align-content:start;gap:14px;padding:22px;flex:1}.card-body small{font-size:11px;color:var(--accent)}.card-body strong{font-size:17px;line-height:1.6;overflow-wrap:anywhere}.card-body>span{font-size:12px;color:var(--muted);overflow-wrap:anywhere}.card-foot{display:flex;justify-content:space-between;padding:16px 22px;border-top:1px solid var(--line);font-size:12px}.card-foot>span{color:var(--accent)}@media(max-width:1100px){.asset-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:700px){.asset-grid{grid-template-columns:1fr}.domain-filters a{padding:7px 12px}.heading-actions{margin-top:12px}}
 
 .back-link{display:inline-block;margin-bottom:18px;color:var(--muted);font-size:12px}.asset-actions{display:flex;gap:16px;align-items:center;flex-wrap:wrap}.detail-panel summary{cursor:pointer;margin-bottom:18px;color:var(--muted);font-size:13px}
 .project-world-page { max-width: none; }
