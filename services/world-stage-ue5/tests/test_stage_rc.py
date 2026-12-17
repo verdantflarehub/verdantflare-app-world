@@ -343,20 +343,42 @@ def test_batch_transport_failure_forgets_light_state():
     assert len(calls) == 5
 
 
-def test_light_cues_and_stamp_go_out_in_one_request(monkeypatch):
+def test_light_phases_keep_one_color_setter_per_tick():
+    rc = StageRemoteControl(MAP, opener=FakeRC({"key_top": [LEVEL + ".DirectionalLight_0"]}), batch=True)
+    actor = rc.actor("key_top")
+    a = dict(LIGHT, bVisible=True)
+    rc.light_phases(actor, a)
+    b = dict(a, RotationQuatXYZW=[0, 0, 0, 1], Intensity=20000.0, TemperatureK=8000.0)
+    phases, eff = rc.light_phases(actor, b)
+    # S3 key command: the move and the brightness step together, the temperature one tick later.
+    assert [[c["functionName"] for c in p] for p in phases] == [["K2_SetActorLocationAndRotation", "SetIntensity"], ["SetTemperature"]]
+    assert eff == 0
+    assert rc.light_phases(actor, b) == ([], -1)
+    phases, eff = rc.light_phases(actor, dict(b, bVisible=False))
+    assert [[c["functionName"] for c in p] for p in phases] == [["SetVisibility"]] and eff == 0
+
+
+def test_light_cues_go_out_in_phases_with_the_stamp_last(monkeypatch):
+    import itertools
     import main
 
-    monkeypatch.setattr(main, "_monotonic_raw_ns", lambda: 42)
+    ticks = itertools.count(100)
+    monkeypatch.setattr(main, "_monotonic_raw_ns", lambda: next(ticks))
     fake = FakeRC({"key_top": [LEVEL + ".DirectionalLight_0"], "fill": [LEVEL + ".PointLight_2"]})
     rc = StageRemoteControl(MAP, opener=fake, batch=True)
     rc.actor("key_top"), rc.actor("fill")
     stamp = rc.console_call("vf.Stage.AppliedCommandSeq 7")
+    # key_top is switched on (shown in its own last phase); fill starts hidden (hidden in the first).
     lights = [dict(LIGHT, bVisible=True), dict(LIGHT, LightId="fill", IntensityUnits="Candelas")]
     before = len(fake.requests)
     effects = main.run_light_cues(rc, None, lights, [stamp])
-    assert len(fake.requests) == before + 1
-    assert fake.applied[-1] == stamp and len(fake.applied) == 5 + 6 + 1
-    assert effects == [("key_top", 42), ("fill", 42)]
+    sent = fake.requests[before:]
+    assert len(sent) == 4, "phases: move+brightness, temperature, color, show key_top with the stamp"
+    assert fake.applied[-2]["functionName"] == "SetVisibility" and fake.applied[-1] == stamp
+    first = [c["functionName"] for c in json.loads(sent[0][1]["parameters"]["CallsJson"])]
+    assert first == ["K2_SetActorLocationAndRotation", "SetIntensity", "SetVisibility", "K2_SetActorLocationAndRotation",
+                     "SetIntensityUnits", "SetIntensity"]
+    assert effects == [("key_top", 103), ("fill", 100)]
     before = len(fake.requests)
     assert main.run_light_cues(rc, None, lights, []) == [], "unchanged lights send nothing"
     assert len(fake.requests) == before

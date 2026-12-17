@@ -9,7 +9,9 @@ Remote Control serves one request per engine tick, and ``/remote/batch`` termina
 the packaged UE 5.5.4 runtime (``StaticShutdownAfterError``, observed on 5090 dev
 2026-12-14). A command's calls are therefore sent as one ordinary call to the frame
 exporter's ``VFStageBatchLibrary.ApplyCalls``, which runs them in order within one
-game-thread tick, so the change and the command-seq stamp land on the same frame.
+game-thread tick. A light's color and brightness setters are spread over consecutive
+requests, one per tick (``light_phases``): a directional light whose temperature changes
+in the same tick as its intensity ramps up over several frames instead of stepping.
 ``VF_STAGE_RC_BATCH=0`` sends the calls one by one instead (one tick each); the
 builders still send only changed values with the visible change last for that path.
 """
@@ -28,6 +30,8 @@ GAMEPLAY_STATICS = "/Script/Engine.Default__GameplayStatics"
 KISMET_SYSTEM = "/Script/Engine.Default__KismetSystemLibrary"
 # Frame exporter plugin entry that runs a list of calls within one engine tick.
 STAGE_BATCH_LIBRARY = "/Script/VFFrameBusExporter.Default__VFStageBatchLibrary"
+# Light setters that change color or brightness; batched requests carry at most one per light.
+COLOR_SETTERS = ("SetIntensity", "SetTemperature", "SetLightColor")
 LIGHT_COMPONENT = "LightComponent0"
 CAMERA_COMPONENT = "CameraComponent"
 # ueIntensityUnit (world-mcp) -> ELightUnits enum names accepted by Remote Control.
@@ -203,6 +207,28 @@ class StageRemoteControl:
         if visible:
             return changed + [visibility], len(changed)  # props while hidden, then show it
         return [visibility] + changed, 0  # hide it first; the rest is invisible
+
+    def light_phases(self, actor: str, light: dict[str, Any]) -> tuple[list[list[dict[str, Any]]], int]:
+        """Batched form of light_delta_calls: one Remote Control request per phase.
+
+        Changing a directional light's temperature in the same engine tick as its intensity turns
+        the visible step into a ramp over several frames (5090 dev, T3.5: 35 % of the step at
+        p50 267 ms instead of 157 ms), so a phase carries at most one color or brightness setter,
+        intensity first. A light being switched on is shown in its own last phase; one being
+        switched off is hidden in the first. Returns (phases, effect_phase); -1 when nothing changed.
+        """
+        calls, eff = self.light_delta_calls(actor, light)
+        if eff < 0:
+            return [], -1
+        vis = [c for c in calls if c["functionName"] == "SetVisibility"]
+        color = [c for c in calls if c["functionName"] in COLOR_SETTERS]
+        other = [c for c in calls if c not in vis and c not in color]
+        phases = [p for p in [other + color[:1]] + [[c] for c in color[1:]] if p]
+        if not vis:
+            return phases, 0
+        if light["bVisible"]:
+            return phases + [vis], len(phases)
+        return [vis + (phases[0] if phases else [])] + phases[1:], 0
 
     def forget_lights(self) -> None:
         with self._lock:

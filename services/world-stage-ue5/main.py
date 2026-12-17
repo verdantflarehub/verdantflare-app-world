@@ -56,17 +56,24 @@ def run_light_cues(rc: Any, live_hw: Any, lights: list[dict[str, Any]], tail: li
     returned, which the caller converts to the frame that first shows it."""
     effects: list[tuple[str, int]] = []
     if getattr(rc, "batch", False):
-        # One Remote Control request: every light and the tail land within the same engine tick.
-        calls: list[dict[str, Any]] = []
-        changed: list[str] = []
+        # One Remote Control request per phase (see StageRemoteControl.light_phases); the tail (camera
+        # and seq stamp) goes with the last phase, after every light has its final values.
+        requests: list[list[dict[str, Any]]] = [[]]
+        effect_phase: list[tuple[str, int]] = []
         for light in lights:
-            light_calls, eff = rc.light_delta_calls(rc.actor(str(light["LightId"])), light)
-            if eff >= 0:
-                changed.append(str(light["LightId"]))
-            calls += light_calls
-        rc.run(calls + tail)
-        done_ns = _monotonic_raw_ns()
-        return [(light_id, done_ns) for light_id in changed]
+            phases, eff = rc.light_phases(rc.actor(str(light["LightId"])), light)
+            if eff < 0:
+                continue
+            requests += [[] for _ in range(len(phases) - len(requests))]
+            for index, phase in enumerate(phases):
+                requests[index] += phase
+            effect_phase.append((str(light["LightId"]), eff))
+        requests[-1] += tail
+        done_ns: list[int] = []
+        for request in requests:
+            rc.run(request)
+            done_ns.append(_monotonic_raw_ns())
+        return [(light_id, done_ns[index]) for light_id, index in effect_phase]
     for light in lights:
         calls, eff = rc.light_delta_calls(rc.actor(str(light["LightId"])), light)
         if eff < 0:
