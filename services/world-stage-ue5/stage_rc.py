@@ -5,17 +5,19 @@ The packaged stage runtime exposes the stock Remote Control HTTP API on loopback
 importer carry their Stage Rig id as an actor tag, so commands are resolved with
 ``GameplayStatics.GetAllActorsWithTag`` and applied through ordinary engine
 functions (light component setters, actor transform, camera FOV, view target).
-Calls are sent one by one: ``/remote/batch`` terminates the packaged UE 5.5.4
-runtime (``StaticShutdownAfterError``, observed on 5090 dev 2026-12-14), and Remote
-Control serves one request per engine tick. Camera commands therefore send only the
-calls whose values changed, with the call that changes the rendered view last, right
-before the command-seq stamp; the frame showing the change can still lead the stamped
-frame by one tick (closing that needs a single plugin call that moves and stamps).
+Remote Control serves one request per engine tick, and ``/remote/batch`` terminates
+the packaged UE 5.5.4 runtime (``StaticShutdownAfterError``, observed on 5090 dev
+2026-12-14). A command's calls are therefore sent as one ordinary call to the frame
+exporter's ``VFStageBatchLibrary.ApplyCalls``, which runs them in order within one
+game-thread tick, so the change and the command-seq stamp land on the same frame.
+``VF_STAGE_RC_BATCH=0`` sends the calls one by one instead (one tick each); the
+builders still send only changed values with the visible change last for that path.
 """
 from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import threading
 import urllib.error
@@ -24,6 +26,8 @@ from typing import Any, Callable
 
 GAMEPLAY_STATICS = "/Script/Engine.Default__GameplayStatics"
 KISMET_SYSTEM = "/Script/Engine.Default__KismetSystemLibrary"
+# Frame exporter plugin entry that runs a list of calls within one engine tick.
+STAGE_BATCH_LIBRARY = "/Script/VFFrameBusExporter.Default__VFStageBatchLibrary"
 LIGHT_COMPONENT = "LightComponent0"
 CAMERA_COMPONENT = "CameraComponent"
 # ueIntensityUnit (world-mcp) -> ELightUnits enum names accepted by Remote Control.
@@ -109,13 +113,15 @@ class StageRemoteControl:
     """Resolves tagged rig actors in the loaded stage map and applies commands."""
 
     def __init__(self, map_path: str, base_url: str = "http://127.0.0.1:30010", timeout: float = 2.0,
-                 opener: Callable[[urllib.request.Request, float], Any] | None = None) -> None:
+                 opener: Callable[[urllib.request.Request, float], Any] | None = None,
+                 batch: bool | None = None) -> None:
         if not map_path.startswith("/StagePkg_") or ":" in map_path:
             raise StageRCError("unexpected stage map path")
         self.level = f"{map_path}:PersistentLevel" if "." in map_path else f"{map_path}.{map_path.rsplit('/', 1)[-1]}:PersistentLevel"
         self.base = base_url.rstrip("/")
         self.timeout = timeout
         self._open = opener or (lambda req, t: urllib.request.urlopen(req, timeout=t))
+        self.batch = os.environ.get("VF_STAGE_RC_BATCH", "1") != "0" if batch is None else batch
         self._actors: dict[str, str] = {}
         # Last values sent per camera actor, and the current view target (None until the first cut).
         self._camera_state: dict[str, dict[str, float]] = {}
@@ -222,6 +228,9 @@ class StageRemoteControl:
         return out
 
     def run(self, calls: list[dict[str, Any]]) -> None:
+        if self.batch and len(calls) > 1:
+            self._run_batch(calls)
+            return
         for index, call in enumerate(calls):
             try:
                 self._put("/remote/object/call", call)
@@ -229,3 +238,20 @@ class StageRemoteControl:
                 self.forget_lights()  # the next light command resends every property
                 raise StageRCError(f"remote control call {index + 1} of {len(calls)} "
                                    f"({call['functionName']}) failed: {exc}") from exc
+
+    def _run_batch(self, calls: list[dict[str, Any]]) -> None:
+        """All calls in one Remote Control request, applied within one engine tick."""
+        body = _call(STAGE_BATCH_LIBRARY, "ApplyCalls", {"CallsJson": json.dumps(calls, separators=(",", ":"))})
+        try:
+            error = str(self._put("/remote/object/call", body).get("ReturnValue") or "")
+        except StageRCError as exc:
+            self.forget_lights()
+            raise StageRCError(f"remote control batch of {len(calls)} calls failed: {exc}") from exc
+        if not error:
+            return
+        self.forget_lights()  # calls before the failed one were applied; resend every property next time
+        index, _, rest = error.partition(":")
+        function, _, reason = rest.partition(": ")
+        if index.lstrip("-").isdigit() and 0 <= int(index) < len(calls):
+            raise StageRCError(f"remote control call {int(index) + 1} of {len(calls)} ({function}) failed: {reason}")
+        raise StageRCError(f"remote control batch of {len(calls)} calls failed: {error}")

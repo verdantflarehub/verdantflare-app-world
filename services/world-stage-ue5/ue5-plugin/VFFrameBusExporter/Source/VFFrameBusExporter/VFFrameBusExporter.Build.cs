@@ -19,7 +19,9 @@ public class VFFrameBusExporter : ModuleRules
 
         PrivateDependencyModuleNames.AddRange(new string[]
         {
-            "Projects"
+            "Projects",
+            "Json",
+            "JsonUtilities"
         });
     }
 }

@@ -67,7 +67,7 @@ RUN mkdir -p /app/build && \
         "uvicorn>=0.30.0"
 
 COPY --from=stage-runtime /Linux/ /opt/vf-stage-base/Linux/
-# T3.3-r3 game binary (exporter with depth, velocity, GPU timestamps and command stamps) over the frozen package.
+# Game binary (exporter with depth, velocity, GPU timestamps, command stamps and the one-call ApplyCalls entry) over the frozen package.
 COPY --from=stage-binary /BistroStagePoC /opt/vf-stage-base/Linux/BistroStagePoC/Binaries/Linux/BistroStagePoC
 COPY --from=dlss5-daemon /src/dlss5_stream_daemon.exe /app/dlss5-daemon/dlss5_stream_daemon.exe
 ENV PATH="/opt/venv/bin:${PATH}" \

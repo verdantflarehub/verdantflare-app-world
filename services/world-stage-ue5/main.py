@@ -55,6 +55,18 @@ def run_light_cues(rc: Any, live_hw: Any, lights: list[dict[str, Any]], tail: li
     Returns (light_id, effect_ns) per light whose look changed: the moment its effect call
     returned, which the caller converts to the frame that first shows it."""
     effects: list[tuple[str, int]] = []
+    if getattr(rc, "batch", False):
+        # One Remote Control request: every light and the tail land within the same engine tick.
+        calls: list[dict[str, Any]] = []
+        changed: list[str] = []
+        for light in lights:
+            light_calls, eff = rc.light_delta_calls(rc.actor(str(light["LightId"])), light)
+            if eff >= 0:
+                changed.append(str(light["LightId"]))
+            calls += light_calls
+        rc.run(calls + tail)
+        done_ns = _monotonic_raw_ns()
+        return [(light_id, done_ns) for light_id in changed]
     for light in lights:
         calls, eff = rc.light_delta_calls(rc.actor(str(light["LightId"])), light)
         if eff < 0:

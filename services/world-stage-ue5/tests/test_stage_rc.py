@@ -24,6 +24,7 @@ class FakeRC:
         self.tags = tags
         self.fail_function = fail_function
         self.requests: list[tuple[str, dict]] = []
+        self.applied: list[dict] = []  # engine calls actually run, batched or not
 
     def __call__(self, req, timeout):
         body = json.loads(req.data)
@@ -36,10 +37,19 @@ class FakeRC:
             out = {"ReturnValue": LEVEL + ".PlayerController_1"}
         elif path == "/remote/batch":
             raise AssertionError("batch crashes the packaged runtime and must not be used")
+        elif path == "/remote/object/call" and body["functionName"] == "ApplyCalls":
+            assert body["objectPath"] == "/Script/VFFrameBusExporter.Default__VFStageBatchLibrary"
+            out = {"ReturnValue": ""}
+            for index, call in enumerate(json.loads(body["parameters"]["CallsJson"])):
+                if call["functionName"] == self.fail_function:
+                    out = {"ReturnValue": f"{index}:{call['functionName']}: parameters do not match the function"}
+                    break
+                self.applied.append(call)
         elif path == "/remote/object/call":
             if body["functionName"] == self.fail_function:
                 import urllib.error
                 raise urllib.error.HTTPError(req.full_url, 400, "bad", {}, None)
+            self.applied.append(body)
             out = {}
         else:
             raise AssertionError(path)
@@ -89,8 +99,8 @@ def test_build_and_run_light_and_camera_sequentially():
     assert fov == pytest.approx(horizontal_fov_deg(36, 24))
     before = len(fake.requests)
     rc.run(calls)
-    sent = [b for _, b in fake.requests[before:]]
-    assert sent == calls
+    assert len(fake.requests) == before + 1, "one Remote Control request per command"
+    assert fake.applied == calls
     # actor lookups are cached per tag
     rc.build({}, [LIGHT])
     assert sum(1 for p, b in fake.requests if b.get("functionName") == "GetAllActorsWithTag") == 2
@@ -304,3 +314,49 @@ def test_failed_light_update_resends_everything():
         rc.run(rc.build({}, [LIGHT]))
     calls, _ = rc.light_delta_calls(rc.actor("key_top"), LIGHT)
     assert len(calls) == 5, "state is forgotten after a failure"
+
+
+def test_unbatched_runtime_sends_calls_one_by_one(monkeypatch):
+    monkeypatch.setenv("VF_STAGE_RC_BATCH", "0")
+    fake = FakeRC({"key_top": [LEVEL + ".DirectionalLight_0"]}, fail_function="SetTemperature")
+    rc = StageRemoteControl(MAP, opener=fake)
+    assert rc.batch is False
+    calls = rc.build({}, [LIGHT])
+    before = len(fake.requests)
+    with pytest.raises(StageRCError, match=r"call 4 of 5 \(SetTemperature\)"):
+        rc.run(calls)
+    assert [b["functionName"] for _, b in fake.requests[before:]] == [c["functionName"] for c in calls[:4]]
+
+
+def test_batch_transport_failure_forgets_light_state():
+    rc = StageRemoteControl(MAP, opener=FakeRC({"key_top": [LEVEL + ".DirectionalLight_0"]}), batch=True)
+    rc.actor("key_top")
+
+    def broken(req, timeout):
+        import urllib.error
+        raise urllib.error.HTTPError(req.full_url, 500, "boom", {}, None)
+
+    rc._open = broken
+    with pytest.raises(StageRCError, match="batch of 5 calls failed"):
+        rc.run(rc.build({}, [LIGHT]))
+    calls, _ = rc.light_delta_calls(rc.actor("key_top"), LIGHT)
+    assert len(calls) == 5
+
+
+def test_light_cues_and_stamp_go_out_in_one_request(monkeypatch):
+    import main
+
+    monkeypatch.setattr(main, "_monotonic_raw_ns", lambda: 42)
+    fake = FakeRC({"key_top": [LEVEL + ".DirectionalLight_0"], "fill": [LEVEL + ".PointLight_2"]})
+    rc = StageRemoteControl(MAP, opener=fake, batch=True)
+    rc.actor("key_top"), rc.actor("fill")
+    stamp = rc.console_call("vf.Stage.AppliedCommandSeq 7")
+    lights = [dict(LIGHT, bVisible=True), dict(LIGHT, LightId="fill", IntensityUnits="Candelas")]
+    before = len(fake.requests)
+    effects = main.run_light_cues(rc, None, lights, [stamp])
+    assert len(fake.requests) == before + 1
+    assert fake.applied[-1] == stamp and len(fake.applied) == 5 + 6 + 1
+    assert effects == [("key_top", 42), ("fill", 42)]
+    before = len(fake.requests)
+    assert main.run_light_cues(rc, None, lights, []) == [], "unchanged lights send nothing"
+    assert len(fake.requests) == before

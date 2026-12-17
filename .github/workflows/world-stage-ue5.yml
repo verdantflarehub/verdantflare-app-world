@@ -97,15 +97,16 @@ jobs:
           # The runtime drops to the ubuntu user: every directory must be traversable.
           if find "$RUNNER_TEMP/stage-runtime" -type d ! -perm -0055 | grep -q .; then echo "runtime directories not world-traversable"; exit 1; fi
           test -x "$RUNNER_TEMP/stage-runtime/Linux/BistroStagePoC/Binaries/Linux/BistroStagePoC"
-      - name: Fetch the T3.3-r3 game binary from Google Drive
+      - name: Fetch the game binary from Google Drive
         shell: bash
         env:
           GDRIVE_SA_KEY_B64: ${{ secrets.GDRIVE_SA_KEY_B64 }}
-          # BistroStagePoC (UE 5.5.4 Development) rebuilt with the depth/velocity exporter, overlaid on the
-          # frozen package; stored as .gdrive/managed/ci-inputs/world-stage-ue5/world-stage-ue5-game-b799dad8.gz.
-          BINARY_FILE_ID: 1MF7fsqNthF4pZGitxAQ7NGyzZhLmjjy1
-          BINARY_GZ_SHA256: 63332fef74901005335e95d689d03c8888aeb9ee21bbe8857d0019b2b5b2707d
-          BINARY_SHA256: b799dad87399e3908bca0a97ea8e8ce2e1e8bfa6e2c2329c41f0771c7acb9649
+          # BistroStagePoC (UE 5.5.4 Development) rebuilt with the depth/velocity exporter and the one-call
+          # VFStageBatchLibrary.ApplyCalls entry, overlaid on the frozen package; stored as
+          # .gdrive/managed/ci-inputs/world-stage-ue5/world-stage-ue5-game-061e3855.gz.
+          BINARY_FILE_ID: 1OTctpxx4rJwspDpcort9sD2RGJ7RLTRB
+          BINARY_GZ_SHA256: bfcaccffe46d0c5c914af1e281fe345b66fc2b7c56e410c12ca029db6ad12a3b
+          BINARY_SHA256: 061e38554137eabbba1bc1581ecedfcd3fd998e31ee987e8c468814fe94ee386
         run: |
           set -euo pipefail
           [[ "$BINARY_FILE_ID" =~ ^[A-Za-z0-9_-]{20,}$ ]] || exit 1
