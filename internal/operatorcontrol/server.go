@@ -173,7 +173,7 @@ func World3DGSSpec() OperatorSpec {
 func WorldDLSS5Spec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "world-dlss5",
-		AppVersion:  "0.1.4",
+		AppVersion:  "0.1.5",
 		DisplayName: "DLSS 5 Sim2Real",
 		Subtitle:    "停帧与六机位鸟瞰图神经渲染增强算子应用（路线 C）。",
 		GPUCount:    1,
