@@ -218,6 +218,7 @@ def _run_sfm(
         db_path.unlink()
 
     reader_opts = pycolmap.ImageReaderOptions()
+    reader_opts.camera_model = 'OPENCV'
     if masks_dir is not None and masks_dir.is_dir():
         reader_opts.mask_path = str(masks_dir)
 
@@ -229,7 +230,7 @@ def _run_sfm(
         database_path=str(db_path),
         image_path=str(images_dir),
         camera_mode=pycolmap.CameraMode.SINGLE,
-        camera_model="OPENCV",
+
         reader_options=reader_opts,
         extraction_options=ext_opts,
     )
