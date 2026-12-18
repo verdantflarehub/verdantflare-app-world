@@ -78,7 +78,7 @@ class CaptureManifest(BaseModel):
     route: Literal["route_d"] = "route_d"
     units: Literal["meters"] = "meters"
     scene_name: str = Field(default="real_capture", min_length=1, max_length=128)
-    train_steps: int = Field(default=30000, ge=500, le=30000)
+    train_steps: int = Field(default=30000, ge=1500, le=30000)
     sfm_overlap: int = Field(default=25, ge=5, le=60)
     enable_person_mask: bool = False
     enable_delighting: bool = False

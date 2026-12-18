@@ -183,6 +183,18 @@ def test_source_isolation_rejects_non_real_capture_and_route_c_with_422(tmp_path
     assert r5.status_code == 422
     assert r5.json()["detail"]["code"] == "INVALID_SOURCE_MANIFEST"
 
+    # 6. train_steps < 1500 (e.g. 500 which skips refine_start_iter=500) rejected with 422
+    m_low_steps, _ = _make_frames_and_manifest()
+    m_low_steps["train_steps"] = 500
+    r6 = cli.post("/v1/reconstruct", json={
+        "project_id": "p",
+        "idempotency_key": "k6",
+        "route": "route_d",
+        "source_manifest": m_low_steps,
+    })
+    assert r6.status_code == 422
+    assert r6.json()["detail"]["code"] == "INVALID_SOURCE_MANIFEST"
+
 
 def test_shared_pvc_staging_and_experimental_dual_metrics_delivery(tmp_path: Path) -> None:
     app = create_app(workspace_root=tmp_path, runner=_fake_runner, require_lease=True, min_psnr=0.0)

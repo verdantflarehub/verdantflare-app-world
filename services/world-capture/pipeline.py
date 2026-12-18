@@ -1205,6 +1205,9 @@ def run_capture_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str
         peak_vram_mib = round(max(vram.peak_mib, torch.cuda.max_memory_allocated() / (1024 * 1024)), 2)
         elapsed_sec = round(time.perf_counter() - t0, 2)
 
+        spz_meta = gs_summary["spz_meta"]
+        initial_gaussians = int(sfm_audit["num_points3d"])
+        final_gaussians = int(spz_meta["exported_gaussians"])
         capture_audit = {
             "route": "route_d",
             "scene_name": manifest.scene_name,
@@ -1212,6 +1215,18 @@ def run_capture_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str
             "sfm_same_submodel": bool(sfm_audit["same_submodel_verified"]),
             "scale": scale_audit,
             "dynamic_mask": mask_audit,
+            "training": {
+                "trainer": "gsplat_official/simple_trainer.py",
+                "strategy": "DefaultStrategy",
+                "steps": int(gs_summary["train_steps"]),
+                "refine_start_iter": 500,
+                "refine_every": 100,
+                "refine_stop_iter": 15000,
+                "initial_gaussians": initial_gaussians,
+                "final_gaussians": final_gaussians,
+                "densify_triggered": bool(final_gaussians > initial_gaussians and int(gs_summary["train_steps"]) > 500),
+                "train_elapsed_sec": gs_summary["train_elapsed_sec"],
+            },
             "train_metrics": gs_summary["train_metrics"],
             "held_out_metrics": gs_summary["held_out_metrics"],
             "mesh_draft": mesh_audit,
@@ -1230,7 +1245,6 @@ def run_capture_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str
         audit_path = out_dir / "capture_audit.json"
         audit_path.write_text(json.dumps(capture_audit, indent=2, ensure_ascii=False), encoding="utf-8")
 
-        spz_meta = gs_summary["spz_meta"]
         files_list: list[dict[str, Any]] = [
             {
                 "path": "scene.spz",
