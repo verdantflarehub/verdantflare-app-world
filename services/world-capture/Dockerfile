@@ -3,7 +3,10 @@ FROM registry.cn-qingdao.aliyuncs.com/wod/verdantflare-app:world-capture-v0.1.2
 WORKDIR /app
 ENV TORCH_HOME=/opt/torch_home
 
-RUN pip install --no-cache-dir imageio-ffmpeg
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends libegl1 libgl1 libgomp1 && \
+    rm -rf /var/lib/apt/lists/* && \
+    pip install --no-cache-dir imageio-ffmpeg
 
 COPY VERSION pyproject.toml main.py pipeline.py spz_v2.py setup_gsplat_vendor.py /app/
 RUN python3 /app/setup_gsplat_vendor.py /app/gsplat_official && \
