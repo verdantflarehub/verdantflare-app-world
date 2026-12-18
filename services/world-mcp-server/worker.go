@@ -766,7 +766,8 @@ func (w *Worker) ExecuteJob(ctx context.Context, job JobRecord) error {
 				workerSettled := false
 				if warmed {
 					recRes, rErr := routeCtrl.Reclaim(bgCtx, dec.LeaseID)
-					if rErr != nil || !recRes.ScaledToZero || !recRes.WorkerSettled {
+					for retry := 0; retry < 25 && bgCtx.Err() == nil && (rErr != nil || !recRes.ScaledToZero || !recRes.WorkerSettled); retry++ {
+						time.Sleep(2 * time.Second)
 						recRes, rErr = routeCtrl.Reclaim(bgCtx, dec.LeaseID)
 					}
 					cleanupFailed = rErr != nil || !recRes.ScaledToZero || !recRes.WorkerSettled
@@ -800,12 +801,18 @@ func (w *Worker) ExecuteJob(ctx context.Context, job JobRecord) error {
 					ReclaimMode:     reclaimMode,
 					RunNonce:        runNonce,
 				}
+				if reclaimMode == "container_exited" && workerSettled && podUID != "" {
+					relReq.ReclaimProof = map[string]any{"mode": "container_exited", "pod_uid": podUID, "container_id": contID, "boot_id": bootID, "gpu_uuids": dec.GPUUUIDs, "scaled_to_zero": true, "worker_settled": true, "desired_replicas": 0, "ready_replicas": 0}
+				}
 				if reclaimMode == "epoch_unload" && len(proof) > 0 {
 					relReq.ReclaimProof = proof
 				}
 				releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer releaseCancel()
-				for attempt := 0; attempt < 3; attempt++ {
+				for attempt := 0; attempt < 15 && releaseCtx.Err() == nil; attempt++ {
+					if attempt > 0 {
+						time.Sleep(2 * time.Second)
+					}
 					released, relErr := routeCtrl.Release(releaseCtx, dec.LeaseID, relReq)
 					if relErr == nil && released.Terminal() {
 						return
