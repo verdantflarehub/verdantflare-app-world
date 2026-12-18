@@ -526,10 +526,12 @@ def _train_official_gsplat_and_eval(
         "--disable_viewer",
         "--test_every", "16",
     ]
-    rc = subprocess.call(cmd, env=env)
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    rc = proc.returncode
     ckpt_path = gsplat_out / "ckpts" / f"ckpt_{train_steps - 1}_rank0.pt"
     if rc != 0 or not ckpt_path.is_file():
-        raise RuntimeError(f"OFFICIAL_GSPLAT_FAILED: rc={rc} ckpt_exists={ckpt_path.is_file()}")
+        tail_err = (proc.stderr or proc.stdout or "")[-800:].strip()
+        raise RuntimeError(f"OFFICIAL_GSPLAT_FAILED: rc={rc} ckpt_exists={ckpt_path.is_file()} detail={tail_err}")
 
     train_elapsed = round(time.perf_counter() - t0, 2)
 

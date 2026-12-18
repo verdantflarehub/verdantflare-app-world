@@ -1,28 +1,20 @@
-FROM registry.cn-qingdao.aliyuncs.com/wod/verdantflare-app:world-3dgs-v0.1.5
+FROM registry.cn-qingdao.aliyuncs.com/wod/verdantflare-app:world-capture-v0.1.1
 
 WORKDIR /app
-COPY VERSION pyproject.toml main.py pipeline.py spz_v2.py setup_gsplat_vendor.py /app/
+ENV TORCH_HOME=/opt/torch_home
 
 RUN pip install --no-cache-dir \
-      pycolmap==4.2.1 \
-      open3d==0.20.0 \
-      trimesh \
-      scipy \
-      lpips \
-      diffusers \
-      transformers \
-      accelerate \
-      safetensors \
-      tyro \
-      pyyaml \
-      imageio \
-      scikit-image \
-      tensorboard \
-      opencv-python-headless && \
-    python3 -c "import urllib.request, tarfile, io; raw = urllib.request.urlopen('https://github.com/nerfstudio-project/gsplat/archive/refs/tags/v1.5.3.tar.gz', timeout=120).read(); tf = tarfile.open(fileobj=io.BytesIO(raw), mode='r:gz'); tf.extractall('/opt')" && \
-    mv /opt/gsplat-1.5.3/examples /app/gsplat_official && \
-    rm -rf /opt/gsplat-1.5.3 && \
-    python3 /app/setup_gsplat_vendor.py /app/gsplat_official
+      torchmetrics \
+      scikit-learn \
+      matplotlib \
+      tqdm && \
+    mkdir -p /opt/torch_home && \
+    python3 -c "import torchvision, lpips; torchvision.models.alexnet(weights='DEFAULT'); lpips.LPIPS(net='alex')" && \
+    chmod -R a+rX /opt/torch_home
+
+COPY VERSION pyproject.toml main.py pipeline.py spz_v2.py setup_gsplat_vendor.py /app/
+RUN python3 /app/setup_gsplat_vendor.py /app/gsplat_official && \
+    HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python3 -c "import sys; sys.path.insert(0, '/app/gsplat_official'); import simple_trainer; import lpips; lpips.LPIPS(net='alex'); print('GSPLAT_OFFLINE_VERIFY_OK')"
 
 ENV WORLD_CAPTURE_WORKSPACE=/workspace
 ENV WORLD_CAPTURE_MODELS_DIR=/models/world-capture

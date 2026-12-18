@@ -49,6 +49,15 @@ def fused_ssim(img1: torch.Tensor, img2: torch.Tensor, padding: str = "same", tr
 '''
     (ex_dir / "fused_ssim.py").write_text(fused_ssim_code, encoding="utf-8")
 
+    viser_code = '''class ViserServer:
+    def __init__(self, *a, **kw):
+        pass
+
+def __getattr__(name):
+    return ViserServer
+'''
+    (ex_dir / "viser.py").write_text(viser_code, encoding="utf-8")
+
     nerfview_code = '''class CameraState:
     pass
 
