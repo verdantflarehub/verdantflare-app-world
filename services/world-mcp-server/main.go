@@ -257,6 +257,10 @@ func runServe(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	captureClient, err := NewHTTPWorldMirrorClient(os.Getenv("WORLD_CAPTURE_URL"), os.Getenv("WORLD_CAPTURE_CA_FILE"))
+	if err != nil {
+		return err
+	}
 
 	dashDir := strings.TrimSpace(os.Getenv("WORLD_MCP_DASHBOARD_DIR"))
 	if dashDir == "" {
@@ -270,36 +274,53 @@ func runServe(ctx context.Context) error {
 		}
 	}
 
-	ns := strings.TrimSpace(os.Getenv("WORLD_MIRROR_NAMESPACE"))
 	opMirrorURL := strings.TrimSpace(os.Getenv("WORLDMIRROR_OPERATOR_MCP_URL"))
 	op3dgsURL := strings.TrimSpace(os.Getenv("WORLD3DGS_OPERATOR_MCP_URL"))
 	opDlss5URL := strings.TrimSpace(os.Getenv("WORLDDLSS5_OPERATOR_MCP_URL"))
+	opCaptureURL := strings.TrimSpace(os.Getenv("WORLDCAPTURE_OPERATOR_MCP_URL"))
 
-	var mirrorScaler, cyclesScaler, dlssScaler WorldMirrorScaler
-	if opMirrorURL == "" {
-		mirrorScaler = NewK8sDeploymentScaler(ns, "world-mirror")
+	controls := map[string]OperatorControlProxy{}
+	registerRouteControl := func(route, explicitURL, fallbackMCPURL, tokenEnv, caEnv string) {
+		ctrlURL := strings.TrimSpace(os.Getenv(explicitURL))
+		if ctrlURL == "" {
+			ctrlURL = strings.TrimSuffix(strings.TrimSpace(fallbackMCPURL), "/mcp")
+		}
+		tok := strings.TrimSpace(os.Getenv(tokenEnv))
+		if ctrlURL == "" || tok == "" {
+			return
+		}
+		cli, cErr := NewHTTPStageControlClient(ctrlURL, tok, os.Getenv(caEnv))
+		if cErr != nil {
+			fmt.Fprintf(os.Stderr, "world-mcp-server warning: invalid control proxy for %s: %v\n", route, cErr)
+			return
+		}
+		if cli != nil {
+			controls[route] = cli
+		}
 	}
-	if op3dgsURL == "" {
-		cyclesScaler = NewK8sDeploymentScaler(ns, "world-3dgs")
-	}
-	if opDlss5URL == "" {
-		dlssScaler = NewK8sDeploymentScaler(ns, "world-dlss5")
-	}
-	if opMirrorURL != "" && op3dgsURL != "" && opDlss5URL != "" {
-		sched = nil
+	registerRouteControl("route_a", "WORLD_MIRROR_CONTROL_URL", opMirrorURL, "WORLD_MIRROR_CONTROL_TOKEN", "WORLD_MIRROR_CONTROL_CA_FILE")
+	registerRouteControl("route_b", "WORLD_3DGS_CONTROL_URL", op3dgsURL, "WORLD_3DGS_CONTROL_TOKEN", "WORLD_3DGS_CONTROL_CA_FILE")
+	registerRouteControl("route_c", "WORLD_DLSS5_CONTROL_URL", opDlss5URL, "WORLD_DLSS5_CONTROL_TOKEN", "WORLD_DLSS5_CONTROL_CA_FILE")
+	registerRouteControl("route_d", "WORLD_CAPTURE_CONTROL_URL", opCaptureURL, "WORLD_CAPTURE_CONTROL_TOKEN", "WORLD_CAPTURE_CONTROL_CA_FILE")
+
+	sharedInputsDir := strings.TrimSpace(os.Getenv("WORLD_CAPTURE_SHARED_DIR"))
+	if sharedInputsDir == "" {
+		if st, sErr := os.Stat("/var/lib/world-capture/inputs"); sErr == nil && st.IsDir() {
+			sharedInputsDir = "/var/lib/world-capture/inputs"
+		}
 	}
 
 	worker := &Worker{
-		store:        store,
-		projects:     projects,
-		artifacts:    artifacts,
-		scheduler:    sched,
-		mirror:       mirror,
-		scaler:       mirrorScaler,
-		cycles:       cyclesClient,
-		cyclesScaler: cyclesScaler,
-		dlss:         dlssClient,
-		dlssScaler:   dlssScaler,
+		store:              store,
+		projects:           projects,
+		artifacts:          artifacts,
+		scheduler:          sched,
+		mirror:             mirror,
+		cycles:             cyclesClient,
+		dlss:               dlssClient,
+		capture:            captureClient,
+		controls:           controls,
+		sharedWorkspaceDir: sharedInputsDir,
 	}
 	stagePool, err := openStageDB(ctx)
 	if err != nil {
@@ -335,11 +356,12 @@ func runServe(ctx context.Context) error {
 		Assets:            assets,
 		ServiceToken:      serviceToken,
 		FreezeSubmissions: strings.EqualFold(strings.TrimSpace(os.Getenv("WORLD_MCP_FREEZE_SUBMISSIONS")), "true") || os.Getenv("WORLD_MCP_FREEZE_SUBMISSIONS") == "1",
-		AutoDispatch:      mirror != nil || cyclesClient != nil || dlssClient != nil,
+		AutoDispatch:      mirror != nil || cyclesClient != nil || dlssClient != nil || captureClient != nil,
 		OperatorMCPURLs: map[string]string{
 			"route_a": opMirrorURL,
 			"route_b": op3dgsURL,
 			"route_c": opDlss5URL,
+			"route_d": opCaptureURL,
 		},
 		Stage:                stage,
 		StageReplay:          replayExec,

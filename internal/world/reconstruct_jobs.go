@@ -256,7 +256,7 @@ func (r reconstructRequest) validate() error {
 		return ErrInvalid
 	}
 	switch r.Route {
-	case "route_a", "route_b", "route_c":
+	case "route_a", "route_b", "route_c", "route_d":
 	default:
 		return ErrInvalid
 	}

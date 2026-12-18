@@ -9,13 +9,13 @@ import (
 
 func TestReconstructInputs(t *testing.T) {
 	r := reconstructRequest{Project: testID(1), Prior: testID(2), Inputs: []string{testID(3)}, Key: "sample"}
-	for _, route := range []string{"route_a", "route_b", "route_c"} {
+	for _, route := range []string{"route_a", "route_b", "route_c", "route_d"} {
 		r.Route = route
 		if err := r.validate(); err != nil {
 			t.Fatal(err)
 		}
 	}
-	r.Route = "route_d"
+	r.Route = "route_e"
 	if r.validate() == nil {
 		t.Fatal("accepted invalid route")
 	}

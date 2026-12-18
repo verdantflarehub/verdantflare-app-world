@@ -14,6 +14,7 @@ test('World MCP ReconstructJobsPage preserves tasks default tab, maps all 4 loca
     ['HY-WorldMirror-2.0', 'world-mirror'],
     ['World 3DGS', 'world-3dgs'],
     ['World DLSS 5', 'world-dlss5'],
+    ['World Capture', 'world-capture'],
     ['World Live Stage UE5', 'world-stage-ue5'],
   ]
   for (const [modelName, appId] of expectedOperators) {
@@ -29,6 +30,9 @@ test('World MCP ReconstructJobsPage preserves tasks default tab, maps all 4 loca
   assert.match(src, /v-if="m\.operatorAppId"/)
   assert.match(src, /打开算子/)
   assert.match(src, /appSDK\.capabilities\.call\('navigation\.openApp',\s*\{\s*appId,\s*path:\s*'\/'\s*\}\)/)
+
+  // Route D experimental filter label
+  assert.match(src, /<option value="route_d">Route D 实拍重建（实验）<\/option>/)
 
   // D1: zero Pod / replica counters added
   assert.equal(/\bpods?\b/i.test(src), false, 'ReconstructJobsPage must not display Pod counts')

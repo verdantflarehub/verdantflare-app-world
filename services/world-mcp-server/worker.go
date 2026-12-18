@@ -17,8 +17,10 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -191,18 +193,27 @@ type WorldMirrorResponse struct {
 	ReclaimProof    map[string]any `json:"reclaim_proof"`
 	RuntimeIdentity map[string]any `json:"runtime_identity"`
 	Result          struct {
-		EngineVersion     string                   `json:"engine_version"`
-		Purpose           string                   `json:"purpose"`
-		ElapsedSec        float64                  `json:"elapsed_sec"`
-		PeakVRAMMiB       float64                  `json:"peak_vram_mib"`
-		SpzBytes          int64                    `json:"spz_bytes"`
-		SpzSHA256         string                   `json:"spz_sha256"`
-		ExportedGaussians int64                    `json:"exported_gaussians"`
+		EngineVersion      string                   `json:"engine_version"`
+		Purpose            string                   `json:"purpose"`
+		ElapsedSec         float64                  `json:"elapsed_sec"`
+		PeakVRAMMiB        float64                  `json:"peak_vram_mib"`
+		SpzBytes           int64                    `json:"spz_bytes"`
+		SpzSHA256          string                   `json:"spz_sha256"`
+		ExportedGaussians  int64                    `json:"exported_gaussians"`
 		OutputPreview      string                   `json:"output_preview"`
 		MeanHeldOutPSNR    float64                  `json:"mean_held_out_psnr"`
 		MaxEmptyPixelRatio float64                  `json:"max_empty_pixel_ratio"`
+		CaptureAudit       map[string]any           `json:"capture_audit,omitempty"`
 		Files              []WorldMirrorDeliverable `json:"files"`
 	} `json:"result"`
+}
+
+// OperatorControlProxy combines lease proxying and operator-engine 0<->1 warm/reclaim
+// through an operator control plane (world-mirror-control, world-3dgs-control,
+// world-dlss5-control, world-capture-control) without direct K8s RBAC.
+type OperatorControlProxy interface {
+	StageLeaseClient
+	StageEngineClient
 }
 
 type WorldMirrorClient interface {
@@ -211,11 +222,17 @@ type WorldMirrorClient interface {
 	DownloadSPZ(ctx context.Context, taskID, projectID string) ([]byte, error)
 }
 
-// MultiRouteEngineClient extends WorldMirrorClient for Route B / Route C structured manifests and multi-file outputs.
+// MultiRouteEngineClient extends WorldMirrorClient for Route B / Route C / Route D structured manifests and multi-file outputs.
 type MultiRouteEngineClient interface {
 	WorldMirrorClient
 	ReconstructManifest(ctx context.Context, route string, lease GPUSchedulerLease, projectID, idempotencyKey string, sourceManifest map[string]any, inputFilesB64 map[string]string) (WorldMirrorResponse, error)
 	DownloadFile(ctx context.Context, taskID, projectID, relPath string) ([]byte, error)
+}
+
+// SharedInputsEngineClient extends MultiRouteEngineClient with shared PVC directory handoff for large Route D frame bundles.
+type SharedInputsEngineClient interface {
+	MultiRouteEngineClient
+	ReconstructManifestShared(ctx context.Context, route string, lease GPUSchedulerLease, projectID, idempotencyKey string, sourceManifest map[string]any, sharedInputsDir string, inputFilesB64 map[string]string) (WorldMirrorResponse, error)
 }
 
 type HTTPWorldMirrorClient struct {
@@ -232,7 +249,7 @@ func NewHTTPWorldMirrorClient(baseURL, caFile string) (*HTTPWorldMirrorClient, e
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, errors.New("invalid WORLD_MIRROR_URL")
 	}
-	client, err := newHTTPClientWithCA(caFile, 32*time.Minute)
+	client, err := newHTTPClientWithCA(caFile, 45*time.Minute)
 	if err != nil {
 		return nil, err
 	}
@@ -291,11 +308,18 @@ func (c *HTTPWorldMirrorClient) Reconstruct(ctx context.Context, lease GPUSchedu
 }
 
 func (c *HTTPWorldMirrorClient) ReconstructManifest(ctx context.Context, route string, lease GPUSchedulerLease, projectID, idempotencyKey string, sourceManifest map[string]any, inputFilesB64 map[string]string) (WorldMirrorResponse, error) {
+	return c.ReconstructManifestShared(ctx, route, lease, projectID, idempotencyKey, sourceManifest, "", inputFilesB64)
+}
+
+func (c *HTTPWorldMirrorClient) ReconstructManifestShared(ctx context.Context, route string, lease GPUSchedulerLease, projectID, idempotencyKey string, sourceManifest map[string]any, sharedInputsDir string, inputFilesB64 map[string]string) (WorldMirrorResponse, error) {
 	bodyMap := map[string]any{
 		"project_id":      projectID,
 		"idempotency_key": idempotencyKey,
 		"route":           route,
 		"source_manifest": sourceManifest,
+	}
+	if strings.TrimSpace(sharedInputsDir) != "" {
+		bodyMap["shared_inputs_dir"] = strings.TrimSpace(sharedInputsDir)
 	}
 	if len(inputFilesB64) > 0 {
 		bodyMap["input_files_b64"] = inputFilesB64
@@ -316,10 +340,15 @@ func (c *HTTPWorldMirrorClient) ReconstructManifest(ctx context.Context, route s
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		log.Printf("world-mcp downstream /v1/reconstruct route=%s status=%d body=%s", route, resp.StatusCode, strings.TrimSpace(string(rawErr)))
+		if resp.StatusCode == http.StatusUnprocessableEntity {
+			return WorldMirrorResponse{}, errInvalid
+		}
 		return WorldMirrorResponse{}, errDependency
 	}
 	var out WorldMirrorResponse
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&out); err != nil || out.TaskID == "" {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&out); err != nil || out.TaskID == "" {
 		return WorldMirrorResponse{}, errDependency
 	}
 	return out, nil
@@ -503,16 +532,20 @@ func (s *K8sDeploymentScaler) Scale(ctx context.Context, replicas int) error {
 }
 
 type Worker struct {
-	store        JobStore
-	projects     ProjectClient
-	artifacts    ArtifactClient
-	scheduler    *GPUSchedulerClient
-	mirror       WorldMirrorClient
-	scaler       WorldMirrorScaler
-	cycles       WorldMirrorClient
-	cyclesScaler WorldMirrorScaler
-	dlss         WorldMirrorClient
-	dlssScaler   WorldMirrorScaler
+	store              JobStore
+	projects           ProjectClient
+	artifacts          ArtifactClient
+	scheduler          *GPUSchedulerClient
+	mirror             WorldMirrorClient
+	scaler             WorldMirrorScaler
+	cycles             WorldMirrorClient
+	cyclesScaler       WorldMirrorScaler
+	dlss               WorldMirrorClient
+	dlssScaler         WorldMirrorScaler
+	capture            WorldMirrorClient
+	captureScaler      WorldMirrorScaler
+	controls           map[string]OperatorControlProxy
+	sharedWorkspaceDir string
 }
 
 func probeModelStatus(ctx context.Context, appID, route, engine string, client WorldMirrorClient) map[string]any {
@@ -537,16 +570,18 @@ func probeModelStatus(ctx context.Context, appID, route, engine string, client W
 }
 
 func (w *Worker) ModelsStatus(ctx context.Context) map[string]any {
-	var mirrorClient, cyclesClient, dlssClient WorldMirrorClient
+	var mirrorClient, cyclesClient, dlssClient, captureClient WorldMirrorClient
 	if w != nil {
 		mirrorClient = w.mirror
 		cyclesClient = w.cycles
 		dlssClient = w.dlss
+		captureClient = w.capture
 	}
 	models := []map[string]any{
 		probeModelStatus(ctx, "world-mirror", "route_a", "HY-WorldMirror-2.0", mirrorClient),
 		probeModelStatus(ctx, "world-3dgs", "route_b", "Cycles + 3DGS", cyclesClient),
 		probeModelStatus(ctx, "world-dlss5", "route_c", "DLSS 5 Sim2Real", dlssClient),
+		probeModelStatus(ctx, "world-capture", "route_d", "Real-Capture 3DGS (Experimental)", captureClient),
 	}
 	var gpu map[string]any
 	if w != nil && w.scheduler != nil {
@@ -560,7 +595,7 @@ func (w *Worker) ModelsStatus(ctx context.Context) map[string]any {
 	}
 }
 
-// ExecuteJob runs one Route A / Route B / Route C reconstruction job using the
+// ExecuteJob runs one Route A / Route B / Route C / Route D reconstruction job using the
 // frozen authority and write_id persisted on the JobRecord (design section 7.1).
 func (w *Worker) ExecuteJob(ctx context.Context, job JobRecord) error {
 	if w == nil || w.projects == nil || w.artifacts == nil || w.store == nil {
@@ -576,6 +611,8 @@ func (w *Worker) ExecuteJob(ctx context.Context, job JobRecord) error {
 		engineClient, engineScaler, routeTag = w.cycles, w.cyclesScaler, "world_3dgs"
 	case "route_c":
 		engineClient, engineScaler, routeTag = w.dlss, w.dlssScaler, "world_dlss5"
+	case "route_d":
+		engineClient, engineScaler, routeTag = w.capture, w.captureScaler, "world_capture"
 	default:
 		_ = w.store.UpdateState(ctx, job.JobID, "failed", "unsupported_route", "", nil)
 		return errInvalid
@@ -584,6 +621,15 @@ func (w *Worker) ExecuteJob(ctx context.Context, job JobRecord) error {
 		_ = w.store.UpdateState(ctx, job.JobID, "failed", routeTag+"_not_configured", "", nil)
 		return errDependency
 	}
+	var routeCtrl OperatorControlProxy
+	if w.controls != nil {
+		routeCtrl = w.controls[job.Route]
+		if routeCtrl == nil {
+			_ = w.store.UpdateState(ctx, job.JobID, "failed", "control_unavailable", "", nil)
+			return errDependency
+		}
+	}
+
 	auth := Authority{
 		UserID:         job.AuthorityUserID,
 		OrganizationID: job.OrganizationID,
@@ -606,6 +652,22 @@ func (w *Worker) ExecuteJob(ctx context.Context, job JobRecord) error {
 			Ref  ContentRef
 		}{Path: f.Path, Ref: f.ContentRef}
 	}
+
+	useSharedDir := job.Route == "route_d" && strings.TrimSpace(w.sharedWorkspaceDir) != ""
+	var stagedJobDir string
+	var sharedRelDir string
+	var sharedSourceManifest map[string]any
+	if useSharedDir {
+		stagedJobDir = filepath.Join(strings.TrimSpace(w.sharedWorkspaceDir), job.JobID)
+		if mkErr := os.MkdirAll(stagedJobDir, 0o755); mkErr != nil {
+			log.Printf("world-mcp worker job=%s stage=shared_dir_mkdir_failed err=%v", job.JobID, mkErr)
+			_ = w.store.UpdateState(ctx, job.JobID, "failed", "input_stage_failed", "", nil)
+			return errDependency
+		}
+		defer func() { _ = os.RemoveAll(stagedJobDir) }()
+		sharedRelDir = path.Join("world-capture-inputs", job.JobID)
+	}
+
 	images := make(map[string]string, len(job.InputFileIDs))
 	for i, fid := range job.InputFileIDs {
 		entry, ok := fileVer[fid]
@@ -614,20 +676,36 @@ func (w *Worker) ExecuteJob(ctx context.Context, job JobRecord) error {
 			_ = w.store.UpdateState(ctx, job.JobID, "failed", "input_missing", "", nil)
 			return errNotFound
 		}
-		var buf bytes.Buffer
-		if _, err := w.artifacts.DownloadContent(ctx, auth, entry.Ref, job.ProjectID, job.PriorRevisionID, &buf, 32<<20); err != nil {
-			log.Printf("world-mcp worker job=%s stage=input_download_failed file_id=%s err=%v", job.JobID, fid, err)
-			_ = w.store.UpdateState(ctx, job.JobID, "failed", "input_download_failed", "", nil)
-			return err
-		}
 		var name string
 		if job.Route == "route_a" {
 			name = path.Base(entry.Path)
 		} else {
 			name = strings.TrimPrefix(path.Clean("/"+strings.ReplaceAll(entry.Path, "\\", "/")), "/")
 		}
-		if name == "" || name == "." || name == "/" {
+		if name == "" || name == "." || name == "/" || strings.Contains(name, "..") {
 			name = fmt.Sprintf("input_%02d.png", i)
+		}
+		var buf bytes.Buffer
+		if _, err := w.artifacts.DownloadContent(ctx, auth, entry.Ref, job.ProjectID, job.PriorRevisionID, &buf, 32<<20); err != nil {
+			log.Printf("world-mcp worker job=%s stage=input_download_failed file_id=%s err=%v", job.JobID, fid, err)
+			_ = w.store.UpdateState(ctx, job.JobID, "failed", "input_download_failed", "", nil)
+			return err
+		}
+		if useSharedDir {
+			if strings.HasSuffix(strings.ToLower(name), "manifest.json") {
+				_ = json.Unmarshal(buf.Bytes(), &sharedSourceManifest)
+				continue
+			}
+			dst := filepath.Join(stagedJobDir, filepath.FromSlash(name))
+			if mkErr := os.MkdirAll(filepath.Dir(dst), 0o755); mkErr != nil {
+				_ = w.store.UpdateState(ctx, job.JobID, "failed", "input_stage_failed", "", nil)
+				return errDependency
+			}
+			if wErr := os.WriteFile(dst, buf.Bytes(), 0o644); wErr != nil {
+				_ = w.store.UpdateState(ctx, job.JobID, "failed", "input_stage_failed", "", nil)
+				return errDependency
+			}
+			continue
 		}
 		images[name] = base64.StdEncoding.EncodeToString(buf.Bytes())
 	}
@@ -638,102 +716,418 @@ func (w *Worker) ExecuteJob(ctx context.Context, job JobRecord) error {
 		budgetMiB = 16384
 	case "route_c":
 		budgetMiB = 8192
+	case "route_d":
+		budgetMiB = 10240
 	}
 	attemptNum := job.Attempt
 	if attemptNum <= 0 {
 		attemptNum = 1
 	}
-	lease, err := w.scheduler.Acquire(ctx, job.JobID, budgetMiB, job.Route, fmt.Sprintf("attempt-%d", attemptNum))
-	if err != nil {
-		log.Printf("world-mcp worker job=%s stage=gpu_lease_failed err=%v", job.JobID, err)
-		_ = w.store.UpdateState(ctx, job.JobID, "failed", "gpu_lease_failed", "", nil)
-		return err
-	}
-	scaleDown := func() {
-		if engineScaler == nil {
-			return
+
+	var lease GPUSchedulerLease
+	var ctrlMu sync.Mutex
+	var ctrlDecision StageLeaseDecision
+	var ctrlRunNonce string
+	var ctrlWarmed bool
+	var ctrlBoundPodUID, ctrlBoundContainerID, ctrlBoundBootID string
+	var hbCancel context.CancelFunc
+	var hbDone chan struct{}
+	var settledOnce sync.Once
+	var cleanupFailed bool
+	runCtx, stopRun := context.WithCancel(ctx)
+	defer stopRun()
+
+	stopHeartbeat := func() {
+		if hbCancel != nil {
+			hbCancel()
 		}
-		downCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		_ = engineScaler.Scale(downCtx, 0)
+		if hbDone != nil {
+			<-hbDone
+			hbDone = nil
+		}
 	}
-	if engineScaler != nil {
+
+	settleGPU := func(proof map[string]any, identity map[string]any, gpuEpoch int64) {
+		settledOnce.Do(func() {
+			stopHeartbeat()
+			if routeCtrl != nil {
+				bgCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+				defer cancel()
+				ctrlMu.Lock()
+				dec := ctrlDecision
+				warmed := ctrlWarmed
+				runNonce := ctrlRunNonce
+				podUID, contID, bootID := ctrlBoundPodUID, ctrlBoundContainerID, ctrlBoundBootID
+				ctrlMu.Unlock()
+				if dec.LeaseID == "" {
+					return
+				}
+				reclaimMode := "abort_unstarted"
+				workerSettled := false
+				if warmed {
+					recRes, rErr := routeCtrl.Reclaim(bgCtx, dec.LeaseID)
+					if rErr != nil || !recRes.ScaledToZero || !recRes.WorkerSettled {
+						recRes, rErr = routeCtrl.Reclaim(bgCtx, dec.LeaseID)
+					}
+					cleanupFailed = rErr != nil || !recRes.ScaledToZero || !recRes.WorkerSettled
+					if rErr != nil {
+						log.Printf("world-mcp worker job=%s stage=control_reclaim_warning lease=%s err=%v", job.JobID, dec.LeaseID, rErr)
+					}
+					if rErr == nil && recRes.ScaledToZero && recRes.WorkerSettled {
+						reclaimMode = "container_exited"
+						workerSettled = true
+					} else if len(proof) > 0 {
+						reclaimMode = "epoch_unload"
+						workerSettled = true
+					} else {
+						reclaimMode = "container_exited"
+						workerSettled = false
+					}
+				}
+				if podUID == "" && identity != nil {
+					podUID, _ = identity["pod_uid"].(string)
+					contID, _ = identity["container_id"].(string)
+					bootID, _ = identity["boot_id"].(string)
+				}
+				relReq := StageReleaseRequest{
+					IdempotencyKey:  "world-mcp-release-" + dec.LeaseID,
+					FencingToken:    dec.FencingToken,
+					ExpectedVersion: dec.Version,
+					WorkerSettled:   workerSettled,
+					PodUID:          podUID,
+					ContainerID:     contID,
+					BootID:          bootID,
+					ReclaimMode:     reclaimMode,
+					RunNonce:        runNonce,
+				}
+				if reclaimMode == "epoch_unload" && len(proof) > 0 {
+					relReq.ReclaimProof = proof
+				}
+				releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer releaseCancel()
+				for attempt := 0; attempt < 3; attempt++ {
+					released, relErr := routeCtrl.Release(releaseCtx, dec.LeaseID, relReq)
+					if relErr == nil && released.Terminal() {
+						return
+					}
+					latest, gErr := routeCtrl.Get(releaseCtx, dec.LeaseID)
+					if gErr == nil {
+						if latest.Terminal() {
+							return
+						}
+						if latest.FencingToken != dec.FencingToken {
+							break
+						}
+						if latest.Version > relReq.ExpectedVersion {
+							relReq.ExpectedVersion = latest.Version
+							relReq.IdempotencyKey = fmt.Sprintf("world-mcp-release-%s-v%d", dec.LeaseID, latest.Version)
+						}
+					}
+				}
+				cleanupFailed = true
+				log.Printf("world-mcp worker job=%s stage=control_release_unconfirmed lease=%s", job.JobID, dec.LeaseID)
+				return
+			}
+			if engineScaler != nil {
+				downCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				_ = engineScaler.Scale(downCtx, 0)
+			}
+			_ = w.scheduler.Release(context.Background(), lease, proof, identity, gpuEpoch)
+		})
+	}
+
+	if routeCtrl != nil {
+		ctrlRunNonce = uuid.Must(uuid.NewV7()).String()
+		acqReq := StageAcquireRequest{
+			IdempotencyKey:   fmt.Sprintf("world-mcp-acquire-%s-attempt-%d", job.JobID, attemptNum),
+			ConsumerKind:     "world_reconstruct",
+			TaskID:           job.JobID,
+			AttemptID:        fmt.Sprintf("attempt-%d", attemptNum),
+			StageID:          job.Route,
+			CardCount:        1,
+			K8sSlotsRequired: 1,
+			PeakBudgetMiB:    budgetMiB,
+			StartupFreeMiB:   budgetMiB,
+			PriorityClass:    "shared_slice",
+			TTLSeconds:       600,
+			RunNonce:         ctrlRunNonce,
+		}
+		dec, status, acqErr := routeCtrl.Acquire(ctx, acqReq)
+		if acqErr != nil {
+			log.Printf("world-mcp worker job=%s stage=gpu_lease_failed err=%v", job.JobID, acqErr)
+			_ = w.store.UpdateState(ctx, job.JobID, "failed", "gpu_lease_failed", "", nil)
+			return acqErr
+		}
+		ctrlMu.Lock()
+		ctrlDecision = dec
+		ctrlMu.Unlock()
+		if status == http.StatusAccepted || !dec.Granted() {
+			_ = w.store.UpdateState(ctx, job.JobID, "acquiring", "waiting_gpu_lease", dec.LeaseID, nil)
+			waitDeadline := time.Now().Add(15 * time.Minute)
+			for !dec.Granted() && time.Now().Before(waitDeadline) {
+				if dec.Terminal() {
+					_ = w.store.UpdateState(ctx, job.JobID, "failed", "gpu_lease_expired", dec.LeaseID, nil)
+					return errDependency
+				}
+				select {
+				case <-ctx.Done():
+					settleGPU(nil, nil, 0)
+					_ = w.store.UpdateState(context.Background(), job.JobID, "cancelled", "gpu_lease_cancelled", dec.LeaseID, nil)
+					return ctx.Err()
+				case <-time.After(3 * time.Second):
+					if cur, gErr := w.store.Get(context.Background(), job.OrganizationID, job.JobID); gErr == nil && cur.State == "cancelling" {
+						settleGPU(nil, nil, 0)
+						_ = w.store.UpdateState(context.Background(), job.JobID, "cancelled", "cancelled_settled", dec.LeaseID, nil)
+						return nil
+					}
+					nextDec, gErr := routeCtrl.Get(ctx, dec.LeaseID)
+					if gErr == nil {
+						dec = nextDec
+						ctrlMu.Lock()
+						ctrlDecision = dec
+						ctrlMu.Unlock()
+					}
+				}
+			}
+			if !dec.Granted() {
+				settleGPU(nil, nil, 0)
+				_ = w.store.UpdateState(ctx, job.JobID, "failed", "gpu_lease_timeout", dec.LeaseID, nil)
+				return errDependency
+			}
+		}
+		lease = GPUSchedulerLease{
+			LeaseID:      dec.LeaseID,
+			FencingToken: dec.FencingToken,
+			Version:      dec.Version,
+			State:        dec.State,
+		}
 		_ = w.store.UpdateState(ctx, job.JobID, "acquiring", "waking_"+routeTag, lease.LeaseID, nil)
-		if err := engineScaler.Scale(ctx, 1); err != nil {
-			scaleDown()
-			_ = w.scheduler.Release(ctx, lease, nil, nil, 0)
+		ctrlWarmed = true // A lost response can follow a successful scale-up.
+		if wErr := routeCtrl.Warm(ctx, lease.LeaseID); wErr != nil {
+			log.Printf("world-mcp worker job=%s stage=%s_warm_failed err=%v", job.JobID, routeTag, wErr)
+			settleGPU(nil, nil, 0)
 			_ = w.store.UpdateState(ctx, job.JobID, "failed", routeTag+"_scale_failed", lease.LeaseID, nil)
-			return err
+			return wErr
 		}
+
+		var healthInfo map[string]any
 		ready := false
-		deadline := time.Now().Add(3 * time.Minute)
+		deadline := time.Now().Add(5 * time.Minute)
+		lastHB := time.Now()
 		for time.Now().Before(deadline) {
-			if _, hErr := engineClient.Health(ctx); hErr == nil {
+			if h, hErr := engineClient.Health(ctx); hErr == nil {
+				healthInfo = h
 				ready = true
 				break
 			}
+			if time.Since(lastHB) >= 60*time.Second {
+				ctrlMu.Lock()
+				curDec := ctrlDecision
+				ctrlMu.Unlock()
+				if hbDec, hbErr := routeCtrl.Heartbeat(ctx, curDec.LeaseID, StageHeartbeatRequest{
+					IdempotencyKey:  "world-mcp-hb-wake-" + uuid.Must(uuid.NewV7()).String(),
+					FencingToken:    curDec.FencingToken,
+					ExpectedVersion: curDec.Version,
+					TTLSeconds:      600,
+					RunNonce:        ctrlRunNonce,
+				}); hbErr == nil && hbDec.Granted() && hbDec.LeaseID == curDec.LeaseID && hbDec.Version > 0 {
+					ctrlMu.Lock()
+					ctrlDecision = hbDec
+					ctrlMu.Unlock()
+				} else {
+					settleGPU(nil, nil, 0)
+					_ = w.store.UpdateState(context.Background(), job.JobID, "failed", "heartbeat_failed", lease.LeaseID, nil)
+					return errDependency
+				}
+				lastHB = time.Now()
+			}
 			select {
 			case <-ctx.Done():
-				scaleDown()
-				_ = w.scheduler.Release(context.Background(), lease, nil, nil, 0)
+				settleGPU(nil, nil, 0)
 				_ = w.store.UpdateState(context.Background(), job.JobID, "cancelled", routeTag+"_wake_cancelled", lease.LeaseID, nil)
 				return ctx.Err()
 			case <-time.After(3 * time.Second):
 				if cur, gErr := w.store.Get(context.Background(), job.OrganizationID, job.JobID); gErr == nil && cur.State == "cancelling" {
-					scaleDown()
-					_ = w.scheduler.Release(context.Background(), lease, nil, nil, 0)
+					settleGPU(nil, nil, 0)
 					_ = w.store.UpdateState(context.Background(), job.JobID, "cancelled", "cancelled_settled", lease.LeaseID, nil)
 					return nil
 				}
 			}
 		}
 		if !ready {
-			scaleDown()
-			_ = w.scheduler.Release(ctx, lease, nil, nil, 0)
+			settleGPU(nil, nil, 0)
 			_ = w.store.UpdateState(ctx, job.JobID, "failed", routeTag+"_wake_timeout", lease.LeaseID, nil)
 			return errDependency
+		}
+		if rtIdent, ok := healthInfo["runtime_identity"].(map[string]any); ok {
+			pUID, _ := rtIdent["pod_uid"].(string)
+			cID, _ := rtIdent["container_id"].(string)
+			bID, _ := rtIdent["boot_id"].(string)
+			if pUID != "" && cID != "" && bID != "" && len(dec.GPUUUIDs) > 0 {
+				ctrlMu.Lock()
+				curDec := ctrlDecision
+				ctrlMu.Unlock()
+				bindDec, bErr := routeCtrl.BindTarget(ctx, curDec.LeaseID, StageBindRequest{
+					IdempotencyKey:  "world-mcp-bind-" + job.JobID + "-" + fmt.Sprintf("%d", attemptNum),
+					FencingToken:    curDec.FencingToken,
+					ExpectedVersion: curDec.Version,
+					TTLSeconds:      600,
+					NodeUID:         curDec.NodeUID,
+					PodUID:          pUID,
+					ContainerID:     cID,
+					BootID:          bID,
+					ActualGPUUUIDs:  curDec.GPUUUIDs,
+					RunNonce:        ctrlRunNonce,
+				})
+				if bErr == nil && bindDec.Granted() && bindDec.LeaseID == curDec.LeaseID && bindDec.Version > 0 {
+					ctrlMu.Lock()
+					ctrlDecision = bindDec
+					ctrlBoundPodUID, ctrlBoundContainerID, ctrlBoundBootID = pUID, cID, bID
+					ctrlMu.Unlock()
+					lease.Version = bindDec.Version
+				} else if bErr != nil {
+					log.Printf("world-mcp worker job=%s stage=bind_target_warning lease=%s err=%v", job.JobID, curDec.LeaseID, bErr)
+				}
+			}
+		}
+		if ctrlBoundPodUID == "" {
+			settleGPU(nil, nil, 0)
+			_ = w.store.UpdateState(context.Background(), job.JobID, "failed", "bind_target_failed", lease.LeaseID, nil)
+			return errDependency
+		}
+		// Keep lease alive during long Route B / Route D training runs (up to 45m).
+		var hbCtx context.Context
+		hbCtx, hbCancel = context.WithCancel(ctx)
+		defer hbCancel()
+		hbDone = make(chan struct{})
+		go func() {
+			defer close(hbDone)
+			ticker := time.NewTicker(60 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-hbCtx.Done():
+					return
+				case <-ticker.C:
+					ctrlMu.Lock()
+					curDec := ctrlDecision
+					pUID, cID, bID := ctrlBoundPodUID, ctrlBoundContainerID, ctrlBoundBootID
+					ctrlMu.Unlock()
+					hbDec, hbErr := routeCtrl.Heartbeat(hbCtx, curDec.LeaseID, StageHeartbeatRequest{
+						IdempotencyKey:  "world-mcp-hb-" + uuid.Must(uuid.NewV7()).String(),
+						FencingToken:    curDec.FencingToken,
+						ExpectedVersion: curDec.Version,
+						TTLSeconds:      600,
+						PodUID:          pUID,
+						ContainerID:     cID,
+						BootID:          bID,
+						RunNonce:        ctrlRunNonce,
+					})
+					if hbErr == nil && hbDec.Granted() && hbDec.LeaseID == curDec.LeaseID && hbDec.Version > 0 {
+						ctrlMu.Lock()
+						ctrlDecision = hbDec
+						ctrlMu.Unlock()
+					} else {
+						stopRun()
+						return
+					}
+				}
+			}
+		}()
+	} else {
+		lease, err = w.scheduler.Acquire(ctx, job.JobID, budgetMiB, job.Route, fmt.Sprintf("attempt-%d", attemptNum))
+		if err != nil {
+			log.Printf("world-mcp worker job=%s stage=gpu_lease_failed err=%v", job.JobID, err)
+			_ = w.store.UpdateState(ctx, job.JobID, "failed", "gpu_lease_failed", "", nil)
+			return err
+		}
+		if engineScaler != nil {
+			_ = w.store.UpdateState(ctx, job.JobID, "acquiring", "waking_"+routeTag, lease.LeaseID, nil)
+			if err := engineScaler.Scale(ctx, 1); err != nil {
+				settleGPU(nil, nil, 0)
+				_ = w.store.UpdateState(ctx, job.JobID, "failed", routeTag+"_scale_failed", lease.LeaseID, nil)
+				return err
+			}
+			ready := false
+			deadline := time.Now().Add(3 * time.Minute)
+			for time.Now().Before(deadline) {
+				if _, hErr := engineClient.Health(ctx); hErr == nil {
+					ready = true
+					break
+				}
+				select {
+				case <-ctx.Done():
+					settleGPU(nil, nil, 0)
+					_ = w.store.UpdateState(context.Background(), job.JobID, "cancelled", routeTag+"_wake_cancelled", lease.LeaseID, nil)
+					return ctx.Err()
+				case <-time.After(3 * time.Second):
+					if cur, gErr := w.store.Get(context.Background(), job.OrganizationID, job.JobID); gErr == nil && cur.State == "cancelling" {
+						settleGPU(nil, nil, 0)
+						_ = w.store.UpdateState(context.Background(), job.JobID, "cancelled", "cancelled_settled", lease.LeaseID, nil)
+						return nil
+					}
+				}
+			}
+			if !ready {
+				settleGPU(nil, nil, 0)
+				_ = w.store.UpdateState(ctx, job.JobID, "failed", routeTag+"_wake_timeout", lease.LeaseID, nil)
+				return errDependency
+			}
 		}
 	}
 	_ = w.store.UpdateState(ctx, job.JobID, "running", routeTag+"_infer", lease.LeaseID, nil)
 
 	var resp WorldMirrorResponse
 	if job.Route == "route_a" {
-		resp, err = engineClient.Reconstruct(ctx, lease, job.ProjectID, job.IdempotencyKey, images)
+		resp, err = engineClient.Reconstruct(runCtx, lease, job.ProjectID, job.IdempotencyKey, images)
 	} else {
 		mc, ok := engineClient.(MultiRouteEngineClient)
 		if !ok {
-			scaleDown()
-			_ = w.scheduler.Release(ctx, lease, nil, nil, 0)
-			_ = w.store.UpdateState(ctx, job.JobID, "failed", routeTag+"_client_unsupported", lease.LeaseID, nil)
+			settleGPU(nil, nil, 0)
+			_ = w.store.UpdateState(runCtx, job.JobID, "failed", routeTag+"_client_unsupported", lease.LeaseID, nil)
 			return errDependency
 		}
-		var sourceManifest map[string]any
-		inputFiles := make(map[string]string, len(images))
-		for k, b64v := range images {
-			if strings.HasSuffix(strings.ToLower(k), "manifest.json") {
-				if raw, decErr := base64.StdEncoding.DecodeString(b64v); decErr == nil {
-					_ = json.Unmarshal(raw, &sourceManifest)
-				}
-				continue
+		if useSharedDir {
+			if sc, okShared := engineClient.(SharedInputsEngineClient); okShared {
+				resp, err = sc.ReconstructManifestShared(runCtx, job.Route, lease, job.ProjectID, job.IdempotencyKey, sharedSourceManifest, sharedRelDir, nil)
+			} else {
+				resp, err = mc.ReconstructManifest(runCtx, job.Route, lease, job.ProjectID, job.IdempotencyKey, sharedSourceManifest, nil)
 			}
-			inputFiles[k] = b64v
+		} else {
+			var sourceManifest map[string]any
+			inputFiles := make(map[string]string, len(images))
+			for k, b64v := range images {
+				if strings.HasSuffix(strings.ToLower(k), "manifest.json") {
+					if raw, decErr := base64.StdEncoding.DecodeString(b64v); decErr == nil {
+						_ = json.Unmarshal(raw, &sourceManifest)
+					}
+					continue
+				}
+				inputFiles[k] = b64v
+			}
+			resp, err = mc.ReconstructManifest(runCtx, job.Route, lease, job.ProjectID, job.IdempotencyKey, sourceManifest, inputFiles)
 		}
-		resp, err = mc.ReconstructManifest(ctx, job.Route, lease, job.ProjectID, job.IdempotencyKey, sourceManifest, inputFiles)
+	}
+	if runCtx.Err() != nil && err == nil {
+		err = runCtx.Err()
 	}
 	if err != nil {
 		log.Printf("world-mcp worker job=%s stage=%s_failed err=%v", job.JobID, routeTag, err)
-		scaleDown()
-		_ = w.scheduler.Release(ctx, lease, nil, nil, 0)
+		settleGPU(nil, nil, 0)
 		if cur, gErr := w.store.Get(context.Background(), job.OrganizationID, job.JobID); gErr == nil && cur.State == "cancelling" {
 			_ = w.store.UpdateState(context.Background(), job.JobID, "cancelled", "cancelled_settled", lease.LeaseID, nil)
 			return nil
 		}
-		_ = w.store.UpdateState(ctx, job.JobID, "failed", routeTag+"_failed", lease.LeaseID, nil)
+		failStage := routeTag + "_failed"
+		if errors.Is(err, errInvalid) {
+			failStage = routeTag + "_rejected_422"
+		}
+		_ = w.store.UpdateState(ctx, job.JobID, "failed", failStage, lease.LeaseID, nil)
 		return err
 	}
 	if cur, gErr := w.store.Get(context.Background(), job.OrganizationID, job.JobID); gErr == nil && cur.State == "cancelling" {
-		scaleDown()
-		_ = w.scheduler.Release(context.Background(), lease, resp.ReclaimProof, resp.RuntimeIdentity, resp.GPUEpoch)
+		settleGPU(resp.ReclaimProof, resp.RuntimeIdentity, resp.GPUEpoch)
 		_ = w.store.UpdateState(context.Background(), job.JobID, "cancelled", "cancelled_settled", lease.LeaseID, nil)
 		return nil
 	}
@@ -750,24 +1144,21 @@ func (w *Worker) ExecuteJob(ctx context.Context, job JobRecord) error {
 	if len(resp.Result.Files) > 0 {
 		mc, ok := engineClient.(MultiRouteEngineClient)
 		if !ok {
-			scaleDown()
-			_ = w.scheduler.Release(ctx, lease, resp.ReclaimProof, resp.RuntimeIdentity, resp.GPUEpoch)
+			settleGPU(resp.ReclaimProof, resp.RuntimeIdentity, resp.GPUEpoch)
 			_ = w.store.UpdateState(ctx, job.JobID, "failed", "download_client_unsupported", lease.LeaseID, nil)
 			return errDependency
 		}
 		for _, df := range resp.Result.Files {
 			b, dErr := mc.DownloadFile(ctx, resp.TaskID, job.ProjectID, df.Path)
 			if dErr != nil || len(b) == 0 {
-				scaleDown()
-				_ = w.scheduler.Release(ctx, lease, resp.ReclaimProof, resp.RuntimeIdentity, resp.GPUEpoch)
+				settleGPU(resp.ReclaimProof, resp.RuntimeIdentity, resp.GPUEpoch)
 				_ = w.store.UpdateState(ctx, job.JobID, "failed", "deliverable_download_failed", lease.LeaseID, nil)
 				return errDependency
 			}
 			sum := sha256.Sum256(b)
 			actSHA := hex.EncodeToString(sum[:])
 			if df.SHA256 != "" && df.SHA256 != actSHA {
-				scaleDown()
-				_ = w.scheduler.Release(ctx, lease, resp.ReclaimProof, resp.RuntimeIdentity, resp.GPUEpoch)
+				settleGPU(resp.ReclaimProof, resp.RuntimeIdentity, resp.GPUEpoch)
 				_ = w.store.UpdateState(ctx, job.JobID, "failed", "deliverable_sha_mismatch", lease.LeaseID, nil)
 				return errInvalid
 			}
@@ -780,16 +1171,14 @@ func (w *Worker) ExecuteJob(ctx context.Context, job JobRecord) error {
 	} else {
 		spzBytes, dErr := engineClient.DownloadSPZ(ctx, resp.TaskID, job.ProjectID)
 		if dErr != nil || len(spzBytes) == 0 {
-			scaleDown()
-			_ = w.scheduler.Release(ctx, lease, resp.ReclaimProof, resp.RuntimeIdentity, resp.GPUEpoch)
+			settleGPU(resp.ReclaimProof, resp.RuntimeIdentity, resp.GPUEpoch)
 			_ = w.store.UpdateState(ctx, job.JobID, "failed", "spz_download_failed", lease.LeaseID, nil)
 			return errDependency
 		}
 		sum := sha256.Sum256(spzBytes)
 		actSHA := hex.EncodeToString(sum[:])
 		if resp.Result.SpzSHA256 != "" && resp.Result.SpzSHA256 != actSHA {
-			scaleDown()
-			_ = w.scheduler.Release(ctx, lease, resp.ReclaimProof, resp.RuntimeIdentity, resp.GPUEpoch)
+			settleGPU(resp.ReclaimProof, resp.RuntimeIdentity, resp.GPUEpoch)
 			_ = w.store.UpdateState(ctx, job.JobID, "failed", "spz_sha_mismatch", lease.LeaseID, nil)
 			return errInvalid
 		}
@@ -797,8 +1186,11 @@ func (w *Worker) ExecuteJob(ctx context.Context, job JobRecord) error {
 	}
 
 	// Scale down pod BEFORE releasing GPU lease to avoid race condition
-	scaleDown()
-	_ = w.scheduler.Release(ctx, lease, resp.ReclaimProof, resp.RuntimeIdentity, resp.GPUEpoch)
+	settleGPU(resp.ReclaimProof, resp.RuntimeIdentity, resp.GPUEpoch)
+	if cleanupFailed || runCtx.Err() != nil {
+		_ = w.store.UpdateState(context.Background(), job.JobID, "failed", "lease_settlement_failed", lease.LeaseID, nil)
+		return errDependency
+	}
 
 	_ = w.store.UpdateState(ctx, job.JobID, "validating", "uploading_artifact", lease.LeaseID, nil)
 
@@ -808,6 +1200,7 @@ func (w *Worker) ExecuteJob(ctx context.Context, job JobRecord) error {
 	uploadedFiles := make([]map[string]any, 0, len(downloaded))
 	var primaryReceipt ArtifactUploadReceipt
 	var primaryPath string
+	hasPrimarySPZ := false
 	baseWriteID := job.WriteID
 	if !validUUID(baseWriteID) {
 		baseWriteID = uuid.Must(uuid.NewV7()).String()
@@ -830,9 +1223,12 @@ func (w *Worker) ExecuteJob(ctx context.Context, job JobRecord) error {
 			return uErr
 		}
 		destPath := fmt.Sprintf("world/reconstruct/%s/%s", job.JobID, strings.TrimPrefix(path.Clean("/"+item.RelPath), "/"))
-		if idx == 0 {
+		if idx == 0 || (!hasPrimarySPZ && strings.HasSuffix(lower, ".spz")) {
 			primaryReceipt = rec
 			primaryPath = destPath
+			if strings.HasSuffix(lower, ".spz") {
+				hasPrimarySPZ = true
+			}
 		}
 		uploadedFiles = append(uploadedFiles, map[string]any{
 			"path": destPath,
@@ -853,13 +1249,19 @@ func (w *Worker) ExecuteJob(ctx context.Context, job JobRecord) error {
 			minPSNR = parsed
 		}
 	}
+	camRegOK := job.Route == "route_b" && resp.Result.MeanHeldOutPSNR >= minPSNR
+	if job.Route == "route_d" && resp.Result.CaptureAudit != nil {
+		if sfmOK, ok := resp.Result.CaptureAudit["sfm_same_submodel"].(bool); ok {
+			camRegOK = sfmOK
+		}
+	}
 	auditMap := map[string]bool{
 		"spz_decodable":       spzDecodable,
 		"glb_geometry":        glbGeom,
 		"glb_materials":       glbMat,
 		"uv0":                 hasUV0,
 		"uv1":                 hasUV1,
-		"camera_registration": (job.Route == "route_b" && resp.Result.MeanHeldOutPSNR >= minPSNR),
+		"camera_registration": camRegOK,
 	}
 	resultPayload := map[string]any{
 		"schema_version":        "1.2",
@@ -871,18 +1273,21 @@ func (w *Worker) ExecuteJob(ctx context.Context, job JobRecord) error {
 		"mean_held_out_psnr":    resp.Result.MeanHeldOutPSNR,
 		"max_empty_pixel_ratio": resp.Result.MaxEmptyPixelRatio,
 		"exported_gaussians":    resp.Result.ExportedGaussians,
-		"spz_bytes":          primaryReceipt.SizeBytes,
-		"spz_path":           primaryPath,
-		"spz_sha256":         primaryReceipt.SHA256,
-		"output_preview":     resp.Result.OutputPreview,
-		"store_id":           primaryReceipt.StoreID,
-		"asset_id":           primaryReceipt.ArtifactID,
-		"asset_version_id":   primaryReceipt.VersionID,
-		"upload_id":          primaryReceipt.UploadID,
-		"write_id":           baseWriteID,
-		"completed_at":       time.Now().UTC().Format(time.RFC3339),
-		"files":              uploadedFiles,
-		"audit":              auditMap,
+		"spz_bytes":             primaryReceipt.SizeBytes,
+		"spz_path":              primaryPath,
+		"spz_sha256":            primaryReceipt.SHA256,
+		"output_preview":        resp.Result.OutputPreview,
+		"store_id":              primaryReceipt.StoreID,
+		"asset_id":              primaryReceipt.ArtifactID,
+		"asset_version_id":      primaryReceipt.VersionID,
+		"upload_id":             primaryReceipt.UploadID,
+		"write_id":              baseWriteID,
+		"completed_at":          time.Now().UTC().Format(time.RFC3339),
+		"files":                 uploadedFiles,
+		"audit":                 auditMap,
+	}
+	if resp.Result.CaptureAudit != nil {
+		resultPayload["capture_audit"] = resp.Result.CaptureAudit
 	}
 	rawResult, _ := json.Marshal(resultPayload)
 	log.Printf("world-mcp worker job=%s stage=completed files=%d spz_decodable=%v uv1=%v", job.JobID, len(uploadedFiles), spzDecodable, hasUV1)

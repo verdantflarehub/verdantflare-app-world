@@ -174,7 +174,7 @@ func (db *fakePGDB) Query(_ context.Context, sql string, args ...any) (pgx.Rows,
 }
 
 func TestPostgresLedgerReinstallRecoveryEtcdAndStudioBundleParity(t *testing.T) {
-	for _, spec := range []OperatorSpec{WorldMirrorSpec(), World3DGSSpec(), WorldDLSS5Spec()} {
+	for _, spec := range []OperatorSpec{WorldMirrorSpec(), World3DGSSpec(), WorldDLSS5Spec(), WorldCaptureSpec()} {
 		t.Run(spec.AppID, func(t *testing.T) {
 			schema, err := SchemaForApp(spec.AppID)
 			if err != nil {

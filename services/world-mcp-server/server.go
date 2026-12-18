@@ -11,7 +11,6 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"os"
 	"path"
 	"strings"
 	"sync/atomic"
@@ -64,15 +63,6 @@ type ServerConfig struct {
 	// StageOpenWait bounds how long world.stage.open waits for streaming.
 	StageOpenWait time.Duration
 }
-
-type operatorForwardError struct {
-	Status        int
-	Code          string
-	Message       string
-	CanonicalTool string
-}
-
-func (e *operatorForwardError) Error() string { return e.Code }
 
 func NewServer(cfg ServerConfig) (*Server, error) {
 	if len(cfg.ServiceToken) < 32 || strings.ContainsAny(cfg.ServiceToken, " \r\n\t") {
@@ -155,21 +145,7 @@ func writeError(w http.ResponseWriter, auth Authority, status int, code, msg str
 }
 
 func mapServiceErr(w http.ResponseWriter, auth Authority, err error) {
-	var opErr *operatorForwardError
-	if errors.As(err, &opErr) {
-		if auth.RequestID != "" {
-			w.Header().Set("X-Request-Id", auth.RequestID)
-		}
-		writeJSON(w, opErr.Status, map[string]any{
-			"error": map[string]any{
-				"code":    opErr.Code,
-				"message": opErr.Message,
-			},
-			"deprecated_alias": true,
-			"canonical_tool":   opErr.CanonicalTool,
-		})
-		return
-	}
+
 	switch {
 	case errors.Is(err, errForbidden):
 		writeError(w, auth, http.StatusForbidden, "FORBIDDEN", "Access denied")
@@ -204,7 +180,7 @@ func (s *Server) handleReconstruct(ctx context.Context, auth Authority, req reco
 		return nil, errInvalid
 	}
 	switch req.Route {
-	case "route_a", "route_b", "route_c":
+	case "route_a", "route_b", "route_c", "route_d":
 	default:
 		return nil, errInvalid
 	}
@@ -234,9 +210,6 @@ func (s *Server) handleReconstruct(ctx context.Context, auth Authority, req reco
 			return nil, errNotFound
 		}
 	}
-	if opURL, canonicalTool, opAppID := s.resolveOperatorRoute(req.Route); opURL != "" {
-		return s.forwardReconstructToOperator(ctx, auth, opURL, canonicalTool, opAppID, req)
-	}
 	raw, _ := json.Marshal(req)
 	sum := sha256.Sum256(raw)
 	rec, err := s.store.CreateOrGet(ctx, JobRecord{
@@ -255,8 +228,11 @@ func (s *Server) handleReconstruct(ctx context.Context, auth Authority, req reco
 	if s.autoDispatch && s.worker != nil && rec.State == "queued" {
 		go func(j JobRecord) {
 			timeout := 10 * time.Minute
-			if j.Route == "route_b" {
+			switch j.Route {
+			case "route_b":
 				timeout = 35 * time.Minute
+			case "route_d":
+				timeout = 45 * time.Minute
 			}
 			runCtx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
@@ -270,110 +246,6 @@ func (s *Server) handleReconstruct(ctx context.Context, auth Authority, req reco
 		"attempt":    rec.Attempt,
 		"updated_at": rec.UpdatedAt,
 	}, nil
-}
-
-func (s *Server) resolveOperatorRoute(route string) (mcpURL, canonicalTool, appID string) {
-	var envKey string
-	switch route {
-	case "route_a":
-		canonicalTool, appID, envKey = "worldmirror.reconstruct", "world-mirror", "WORLDMIRROR_OPERATOR_MCP_URL"
-	case "route_b":
-		canonicalTool, appID, envKey = "world3dgs.reconstruct", "world-3dgs", "WORLD3DGS_OPERATOR_MCP_URL"
-	case "route_c":
-		canonicalTool, appID, envKey = "worlddlss5.enhance", "world-dlss5", "WORLDDLSS5_OPERATOR_MCP_URL"
-	default:
-		return "", "", ""
-	}
-	if s.operatorMCPURLs != nil {
-		if u := strings.TrimSpace(s.operatorMCPURLs[route]); u != "" {
-			return u, canonicalTool, appID
-		}
-	}
-	if u := strings.TrimSpace(os.Getenv(envKey)); u != "" {
-		return u, canonicalTool, appID
-	}
-	return "", "", ""
-}
-
-func (s *Server) forwardReconstructToOperator(ctx context.Context, auth Authority, opURL, canonicalTool, opAppID string, req reconstructInput) (any, error) {
-	rpcBody, _ := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      auth.RequestID,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name": canonicalTool,
-			"arguments": map[string]any{
-				"project_id":        req.ProjectID,
-				"prior_revision_id": req.PriorRevisionID,
-				"route":             req.Route,
-				"input_file_ids":    req.InputFileIDs,
-				"idempotency_key":   req.IdempotencyKey,
-			},
-		},
-	})
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, opURL, bytes.NewReader(rpcBody))
-	if err != nil {
-		return nil, errDependency
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("X-User-Id", auth.UserID)
-	httpReq.Header.Set("X-Organization-Id", auth.OrganizationID)
-	httpReq.Header.Set("X-Project-Id", req.ProjectID)
-	httpReq.Header.Set("X-Request-Id", auth.RequestID)
-
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		return nil, errDependency
-	}
-	defer resp.Body.Close()
-	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-
-	var rpcResp struct {
-		Result map[string]any `json:"result"`
-		Error  *struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	_ = json.Unmarshal(respBytes, &rpcResp)
-	if resp.StatusCode >= 400 || rpcResp.Error != nil {
-		msg := "operator error"
-		if rpcResp.Error != nil && rpcResp.Error.Message != "" {
-			msg = rpcResp.Error.Message
-		}
-		code := "DEPENDENCY_UNAVAILABLE"
-		status := resp.StatusCode
-		if status < 400 {
-			status = http.StatusConflict
-		}
-		if strings.Contains(msg, "APP_STOPPED") {
-			code = "APP_STOPPED"
-			status = http.StatusConflict
-		} else if strings.Contains(msg, "IDEMPOTENCY_CONFLICT") {
-			code = "CONFLICT"
-			status = http.StatusConflict
-		}
-		return nil, &operatorForwardError{
-			Status:        status,
-			Code:          code,
-			Message:       msg,
-			CanonicalTool: canonicalTool,
-		}
-	}
-	out := make(map[string]any, len(rpcResp.Result)+4)
-	for k, v := range rpcResp.Result {
-		out[k] = v
-	}
-	if _, ok := out["job_id"]; !ok {
-		if tid, hasTID := out["task_id"]; hasTID {
-			out["job_id"] = tid
-		}
-	}
-	out["deprecated_alias"] = true
-	out["canonical_tool"] = canonicalTool
-	out["operator_app_id"] = opAppID
-	return out, nil
 }
 
 type jobListInput struct {
@@ -448,7 +320,7 @@ func (s *Server) handleJobList(ctx context.Context, auth Authority, req jobListI
 		if len(rec.ResultJSON) > 0 {
 			var meta map[string]any
 			if json.Unmarshal(rec.ResultJSON, &meta) == nil {
-				for _, k := range []string{"title", "engine_version", "created_at", "completed_at", "total_seconds", "peak_vram_mib", "exported_gaussians", "spz_bytes", "spz_path", "spz_sha256", "input_preview", "output_preview", "asset_id", "asset_version_id", "files"} {
+				for _, k := range []string{"title", "engine_version", "created_at", "completed_at", "total_seconds", "peak_vram_mib", "exported_gaussians", "spz_bytes", "spz_path", "spz_sha256", "input_preview", "output_preview", "asset_id", "asset_version_id", "files", "mean_held_out_psnr", "capture_audit"} {
 					if v, ok := meta[k]; ok && v != nil {
 						item[k] = v
 					}
@@ -483,7 +355,7 @@ type candidatePayload struct {
 	Schema  string          `json:"schema_version"`
 	Purpose string          `json:"purpose"`
 	Files   []candidateFile `json:"files"`
-	Audit  struct {
+	Audit   struct {
 		SPZ       bool `json:"spz_decodable"`
 		Geometry  bool `json:"glb_geometry"`
 		Materials bool `json:"glb_materials"`
@@ -588,6 +460,15 @@ func (s *Server) handleJobAction(ctx context.Context, auth Authority, action, jo
 			for _, f := range cand.Files {
 				r := strings.ToLower(strings.TrimSpace(f.Role))
 				if r == "geometry" || r == "world_splat" || r == "splat" {
+					return nil, errInvalid
+				}
+			}
+		case "route_d":
+			if !cand.Audit.SPZ {
+				return nil, errInvalid
+			}
+			for _, f := range cand.Files {
+				if strings.EqualFold(strings.TrimSpace(f.Role), "mesh_draft") {
 					return nil, errInvalid
 				}
 			}

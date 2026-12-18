@@ -110,6 +110,7 @@ const routeMeta: Record<string, { model: string; channel: string; code: string; 
   route_a: { model: 'HY-WorldMirror-2.0', channel: '本地', code: '3DGS', ext: '.spz' },
   route_b: { model: 'Multi-View Projection', channel: '本地', code: 'PROJ', ext: '.glb' },
   route_c: { model: 'Custom Reconstruct', channel: '本地', code: 'PKG', ext: 'v1.2' },
+  route_d: { model: 'World Capture (实拍实验)', channel: '本地', code: 'CAPTURE', ext: '.spz' },
 }
 
 const statusChips = [
@@ -180,6 +181,20 @@ const modelCatalog: ModelCatalogItem[] = [
     specDetail: '支持单帧停帧增强、六机位环视增强与 L2 封存 Take 稠密相机轨迹逐帧确定性回放增强。',
   },
   {
+    id: 'world_capture',
+    category: '3D 场景重建',
+    name: 'World Capture',
+    operatorAppId: 'world-capture',
+    desc: '实拍照片与视频 GLOMAP 位姿 + 官方 gsplat 30,000 步 3DGS + Screened Poisson 网格底稿与可选去光照算子（路线 D · 实验）。',
+    badge: 'Real-Capture 3DGS',
+    vram: '10,240 MiB VRAM',
+    output: 'scene.spz + mesh_draft',
+    adapterStatus: '实验适配已就绪',
+    ready: true,
+    chips: ['Route D', '.spz', '实验'],
+    specDetail: '经 station-runtime GPU 租约按需调度，仅接受 real_capture 来源清单，产出同子模型考题指标、写实高斯层与未修模网格底稿。',
+  },
+  {
     id: 'world_stage_ue5',
     category: '实时活片场',
     name: 'World Live Stage UE5',
@@ -210,7 +225,7 @@ const modelCatalog: ModelCatalogItem[] = [
 ]
 
 const mcpTools = [
-  { name: 'world.reconstruct', method: 'POST /api/v1/world/reconstruct', desc: '提交 3D 场景重建作业（route_a / route_b / route_c），按幂等键防重复扣费并绑定项目修订输入。' },
+  { name: 'world.reconstruct', method: 'POST /api/v1/world/reconstruct', desc: '提交 3D 场景重建作业（route_a / route_b / route_c / route_d），按幂等键防重复扣费并绑定项目修订输入。' },
   { name: 'world.job_status', method: 'POST /api/v1/world/job/status', desc: '查询重建作业状态、阶段进度、重试次数与已发布修订号。' },
   { name: 'world.job_cancel', method: 'POST /api/v1/world/job/cancel', desc: '安全取消排队中或运行中的 3D 重建作业并触发 GPU 显存租约回收。' },
   { name: 'world.job_result', method: 'POST /api/v1/world/job/result', desc: '获取已通过 set-package v1.2 审计的重建结果与产物文件清单。' },
@@ -495,6 +510,7 @@ watch([selectedProject, selectedStatus, selectedRoute, searchQuery], () => {
             <option value="route_a">Route A · HY-WorldMirror-2.0</option>
             <option value="route_b">Route B · Multi-View Projection</option>
             <option value="route_c">Route C · Custom</option>
+            <option value="route_d">Route D 实拍重建（实验）</option>
           </select>
         </label>
         <label class="vmp-field vmp-field-select">

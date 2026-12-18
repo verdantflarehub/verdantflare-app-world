@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS world_mcp.reconstruct_jobs (
     organization_id text NOT NULL,
     authority_user_id text NOT NULL,
     project_id text NOT NULL,
-    route text NOT NULL CHECK (route IN ('route_a','route_b','route_c')),
+    route text NOT NULL CHECK (route IN ('route_a','route_b','route_c','route_d')),
     input_file_ids text[] NOT NULL CHECK (cardinality(input_file_ids) > 0),
     prior_revision_id text NOT NULL,
     idempotency_key text NOT NULL,
@@ -45,6 +45,38 @@ CREATE TABLE IF NOT EXISTS world_mcp.reconstruct_jobs (
     CHECK ((state = 'succeeded') = (result_json IS NOT NULL)),
     CHECK (published_revision_id IS NULL OR state = 'succeeded')
 );
+DO $$
+DECLARE
+    con_name text;
+BEGIN
+    FOR con_name IN
+        SELECT c.conname
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+        WHERE n.nspname = 'world_mcp'
+          AND t.relname = 'reconstruct_jobs'
+          AND c.contype = 'c'
+          AND pg_get_constraintdef(c.oid) ILIKE '%route%'
+          AND pg_get_constraintdef(c.oid) NOT ILIKE '%route_d%'
+    LOOP
+        EXECUTE format('ALTER TABLE world_mcp.reconstruct_jobs DROP CONSTRAINT %I', con_name);
+    END LOOP;
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+        WHERE n.nspname = 'world_mcp'
+          AND t.relname = 'reconstruct_jobs'
+          AND c.contype = 'c'
+          AND pg_get_constraintdef(c.oid) ILIKE '%route_d%'
+    ) THEN
+        ALTER TABLE world_mcp.reconstruct_jobs
+            ADD CONSTRAINT world_mcp_reconstruct_jobs_route_check
+            CHECK (route IN ('route_a','route_b','route_c','route_d'));
+    END IF;
+END $$;
 `
 
 type JobRecord struct {

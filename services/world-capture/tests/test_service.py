@@ -1,0 +1,253 @@
+"""Unit tests for world-capture Route D service (source isolation 422, lease 403, shared PVC staging, jump filter, SPZ v2, dual metrics)."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import sys
+import tarfile
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from fastapi.testclient import TestClient
+
+SERVICE_DIR = Path(__file__).resolve().parents[1]
+if str(SERVICE_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVICE_DIR))
+
+from main import CaptureManifest, create_app  # noqa: E402
+from pipeline import _longest_jump_free_segment  # noqa: E402
+from spz_v2 import decode_and_verify_spz_v2, encode_gaussians_to_spz_v2  # noqa: E402
+
+
+def _make_frames_and_manifest(
+    *,
+    num_frames: int = 10,
+    held_out_indices: set[int] | None = None,
+    source_override: dict[int, str] | None = None,
+    purpose_override: dict[int, str] | None = None,
+    path_override: dict[int, str] | None = None,
+) -> tuple[dict[str, Any], dict[str, bytes]]:
+    held = held_out_indices if held_out_indices is not None else {0, 2, 4, 6, 8}
+    frames = []
+    blobs: dict[str, bytes] = {}
+    for i in range(num_frames):
+        raw = f"fake-jpeg-bytes-{i:04d}".encode("utf-8")
+        rel = (path_override or {}).get(i, f"frames/img_{i:04d}.jpg")
+        blobs[rel] = raw
+        entry: dict[str, Any] = {
+            "frame_id": f"img_{i:04d}",
+            "source": (source_override or {}).get(i, "real_capture"),
+            "route": "route_d",
+            "purpose": (purpose_override or {}).get(i, "reconstruction"),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "path": rel,
+            "timestamp_sec": float(i) * 0.5,
+            "held_out": i in held,
+        }
+        frames.append(entry)
+    manifest = {
+        "route": "route_d",
+        "units": "meters",
+        "scene_name": "unit_test_room",
+        "train_steps": 30000,
+        "frames": frames,
+    }
+    return manifest, blobs
+
+
+def _make_tar_bytes(blobs: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for rel, data in blobs.items():
+            info = tarfile.TarInfo(name=rel)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def _fake_runner(manifest: CaptureManifest, inputs_dir: Path, out_dir: Path) -> dict[str, Any]:
+    spz_path = out_dir / "scene.spz"
+    n = 16
+    spz_meta = encode_gaussians_to_spz_v2(
+        xyz=np.zeros((n, 3), dtype=np.float32),
+        opacities_01=np.full(n, 0.8, dtype=np.float32),
+        rgb_01=np.full((n, 3), 0.5, dtype=np.float32),
+        log_scales=np.full((n, 3), -3.0, dtype=np.float32),
+        quats_wxyz=np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (n, 1)),
+        spz_path=spz_path,
+    )
+    decode_and_verify_spz_v2(spz_path)
+    glb_path = out_dir / "scene_raw.glb"
+    glb_path.write_bytes(b"glTF\x02\x00\x00\x00\x14\x00\x00\x00\x00\x00\x00\x00JSON")
+    audit = {
+        "route": "route_d",
+        "sfm_same_submodel": True,
+        "train_metrics": {"count": 5, "mean_psnr_db": 24.5, "median_psnr_db": 24.6, "mean_ssim": 0.90, "mean_lpips": 0.21},
+        "held_out_metrics": {"count": 5, "mean_psnr_raw_db": 19.8, "mean_psnr_exp_db": 20.3, "median_psnr_db": 20.1, "mean_ssim": 0.81, "mean_lpips": 0.31, "max_empty_pixel_ratio": 0.0},
+    }
+    audit_path = out_dir / "capture_audit.json"
+    audit_path.write_text(json.dumps(audit), encoding="utf-8")
+    return {
+        "engine_version": "glomap-gsplat-v1.5.3-capture-5090",
+        "purpose": "real_capture_experimental",
+        "elapsed_sec": 1.2,
+        "peak_vram_mib": 5038.0,
+        "mean_held_out_psnr": 19.8,
+        "max_empty_pixel_ratio": 0.0,
+        "exported_gaussians": n,
+        "spz_bytes": spz_meta["spz_bytes"],
+        "spz_sha256": spz_meta["sha256"],
+        "capture_audit": audit,
+        "files": [
+            {"path": "scene.spz", "role": "world_splat", "mime": "model/spz", "size": spz_meta["spz_bytes"], "sha256": spz_meta["sha256"]},
+            {"path": "scene_raw.glb", "role": "mesh_draft", "mime": "model/gltf-binary", "size": glb_path.stat().st_size, "sha256": hashlib.sha256(glb_path.read_bytes()).hexdigest()},
+            {"path": "capture_audit.json", "role": "supporting", "mime": "application/json", "size": audit_path.stat().st_size, "sha256": hashlib.sha256(audit_path.read_bytes()).hexdigest()},
+        ],
+    }
+
+
+def test_health_and_lease_required(tmp_path: Path) -> None:
+    app = create_app(workspace_root=tmp_path, runner=_fake_runner, require_lease=True)
+    cli = TestClient(app)
+    h = cli.get("/health")
+    assert h.status_code == 200
+    assert h.json()["engine_route"] == "route_d"
+    assert h.json()["peak_budget_mib"] == 10240
+
+    manifest, blobs = _make_frames_and_manifest()
+    r = cli.post("/v1/reconstruct", json={
+        "project_id": "proj-1",
+        "idempotency_key": "idem-no-lease",
+        "route": "route_d",
+        "source_manifest": manifest,
+        "input_files_b64": {"bundle.tar": base64.b64encode(_make_tar_bytes(blobs)).decode("ascii")},
+    })
+    assert r.status_code == 403
+    assert r.json()["detail"]["code"] == "LEASE_REQUIRED"
+
+    r2 = cli.post(
+        "/v1/reconstruct",
+        headers={"X-Vf-Gpu-Lease-Id": "lease-1", "X-Vf-Gpu-Fencing-Token": "0"},
+        json={
+            "project_id": "proj-1",
+            "idempotency_key": "idem-bad-ft",
+            "route": "route_d",
+            "source_manifest": manifest,
+        },
+    )
+    assert r2.status_code == 403
+    assert r2.json()["detail"]["code"] == "FENCING_TOKEN_INVALID"
+
+
+def test_source_isolation_rejects_non_real_capture_and_route_c_with_422(tmp_path: Path) -> None:
+    app = create_app(workspace_root=tmp_path, runner=_fake_runner, require_lease=False)
+    cli = TestClient(app)
+
+    # 1. Cycles source rejected
+    m_cycles, b_cycles = _make_frames_and_manifest(source_override={1: "cycles_native_path_traced"})
+    r = cli.post("/v1/reconstruct", json={"project_id": "p", "idempotency_key": "k1", "route": "route_d", "source_manifest": m_cycles})
+    assert r.status_code == 422
+    assert r.json()["detail"]["code"] == "INVALID_SOURCE_MANIFEST"
+
+    # 2. Route C / display_only purpose rejected
+    m_disp, _ = _make_frames_and_manifest(purpose_override={2: "display_only"})
+    r2 = cli.post("/v1/reconstruct", json={"project_id": "p", "idempotency_key": "k2", "route": "route_d", "source_manifest": m_disp})
+    assert r2.status_code == 422
+    assert r2.json()["detail"]["code"] == "INVALID_SOURCE_MANIFEST"
+
+    # 3. wdlss5_ path contamination rejected
+    m_dlss, _ = _make_frames_and_manifest(path_override={3: "frames/wdlss5_frame_03.png"})
+    r3 = cli.post("/v1/reconstruct", json={"project_id": "p", "idempotency_key": "k3", "route": "route_d", "source_manifest": m_dlss})
+    assert r3.status_code == 422
+    assert r3.json()["detail"]["code"] == "INVALID_SOURCE_MANIFEST"
+
+    # 4. Fewer than 5 held_out frames rejected
+    m_few_held, _ = _make_frames_and_manifest(held_out_indices={0, 1, 2, 3})
+    r4 = cli.post("/v1/reconstruct", json={"project_id": "p", "idempotency_key": "k4", "route": "route_d", "source_manifest": m_few_held})
+    assert r4.status_code == 422
+    assert r4.json()["detail"]["code"] == "INVALID_SOURCE_MANIFEST"
+
+    # 5. SHA-256 mismatch rejected with 422 INVALID_SOURCE_MANIFEST
+    m_sha, b_sha = _make_frames_and_manifest()
+    b_sha["frames/img_0000.jpg"] = b"tampered-bytes"
+    r5 = cli.post("/v1/reconstruct", json={
+        "project_id": "p",
+        "idempotency_key": "k5",
+        "route": "route_d",
+        "source_manifest": m_sha,
+        "input_files_b64": {"bundle.tar": base64.b64encode(_make_tar_bytes(b_sha)).decode("ascii")},
+    })
+    assert r5.status_code == 422
+    assert r5.json()["detail"]["code"] == "INVALID_SOURCE_MANIFEST"
+
+
+def test_shared_pvc_staging_and_experimental_dual_metrics_delivery(tmp_path: Path) -> None:
+    app = create_app(workspace_root=tmp_path, runner=_fake_runner, require_lease=True, min_psnr=0.0)
+    cli = TestClient(app)
+
+    manifest, blobs = _make_frames_and_manifest()
+    # Stage tar shard in shared PVC directory (world-capture-inputs/<job_id>)
+    job_shared = tmp_path / "world-capture-inputs" / "job-abc-123"
+    job_shared.mkdir(parents=True, exist_ok=True)
+    (job_shared / "frames_000.tar").write_bytes(_make_tar_bytes(blobs))
+
+    # Block shared_inputs_dir traversal
+    r_bad = cli.post(
+        "/v1/reconstruct",
+        headers={"X-Vf-Gpu-Lease-Id": "lease-1", "X-Vf-Gpu-Fencing-Token": "7"},
+        json={
+            "project_id": "proj-1",
+            "idempotency_key": "idem-bad-dir",
+            "route": "route_d",
+            "source_manifest": manifest,
+            "shared_inputs_dir": "world-capture-inputs/../escape",
+        },
+    )
+    assert r_bad.status_code == 422
+
+    # Valid shared PVC execution (even though PSNR=19.8 < 26, experimental min_psnr=0.0 records without blocking)
+    r_ok = cli.post(
+        "/v1/reconstruct",
+        headers={"X-Vf-Gpu-Lease-Id": "lease-1", "X-Vf-Gpu-Fencing-Token": "7"},
+        json={
+            "project_id": "proj-1",
+            "idempotency_key": "idem-ok-1",
+            "route": "route_d",
+            "source_manifest": manifest,
+            "shared_inputs_dir": "world-capture-inputs/job-abc-123",
+        },
+    )
+    assert r_ok.status_code == 200, r_ok.text
+    doc = r_ok.json()
+    assert doc["route"] == "route_d"
+    assert doc["status"] == "completed"
+    audit = doc["result"]["capture_audit"]
+    assert audit["sfm_same_submodel"] is True
+    assert audit["train_metrics"]["mean_psnr_db"] == 24.5
+    assert audit["held_out_metrics"]["mean_psnr_raw_db"] == 19.8
+    roles = {f["path"]: f["role"] for f in doc["result"]["files"]}
+    assert roles["scene_raw.glb"] == "mesh_draft"
+    assert roles["scene.spz"] == "world_splat"
+
+    # Download SPZ and verify bytes
+    tid = doc["task_id"]
+    dl = cli.get(f"/v1/tasks/{tid}/files/scene.spz", headers={"X-Project-Id": "proj-1"})
+    assert dl.status_code == 200
+    assert len(dl.content) == doc["result"]["spz_bytes"]
+
+
+def test_jump_free_segment_splits_glomap_translation_spikes() -> None:
+    # 4 frames normal -> huge jump -> 12 frames normal
+    pts = []
+    for i in range(4):
+        pts.append((f"f_{i:02d}", i, np.array([i * 0.1, 0.0, 0.0])))
+    for i in range(4, 16):
+        pts.append((f"f_{i:02d}", i, np.array([50.0 + (i - 4) * 0.1, 0.0, 0.0])))
+    seg, stats = _longest_jump_free_segment(pts)
+    assert stats["jumps_detected"] == 1
+    assert len(seg) == 12
+    assert seg[0][0] == "f_04"
+    assert seg[-1][0] == "f_15"

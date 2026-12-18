@@ -22,7 +22,8 @@
           "enum": [
             "route_a",
             "route_b",
-            "route_c"
+            "route_c",
+            "route_d"
           ]
         },
         "input_file_ids": {

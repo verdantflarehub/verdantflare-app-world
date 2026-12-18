@@ -52,18 +52,30 @@ type LeaseProxy struct {
 	Client    *http.Client
 }
 
-// NewLeaseProxyFromEnv configures the proxy from GPU_SCHEDULER_URL and
-// GPU_SCHEDULER_TOKEN_PATH / GPU_SCHEDULER_TOKEN. Returns nil when unset.
+// NewLeaseProxyFromEnv configures the proxy from GPU_SCHEDULER_URL (falling back
+// to STATION_RUNTIME_URL) and GPU_SCHEDULER_TOKEN_PATH / GPU_SCHEDULER_TOKEN
+// (falling back to the projected OPERATOR_ENGINE_TOKEN_PATH). Returns nil when unset.
 func NewLeaseProxyFromEnv(appID string, getenv func(string) string) *LeaseProxy {
 	base := strings.TrimRight(strings.TrimSpace(getenv("GPU_SCHEDULER_URL")), "/")
 	if base == "" {
+		base = strings.TrimRight(strings.TrimSpace(getenv("STATION_RUNTIME_URL")), "/")
+	}
+	if base == "" {
 		return nil
+	}
+	tokPath := strings.TrimSpace(getenv("GPU_SCHEDULER_TOKEN_PATH"))
+	tok := strings.TrimSpace(getenv("GPU_SCHEDULER_TOKEN"))
+	if tokPath == "" && tok == "" {
+		tokPath = strings.TrimSpace(getenv("OPERATOR_ENGINE_TOKEN_PATH"))
+		if tokPath == "" {
+			tokPath = "/var/run/secrets/verdantflare/operator-engine/token"
+		}
 	}
 	return &LeaseProxy{
 		SchedulerURL: base,
 		HolderAppID:  appID,
-		TokenPath:    strings.TrimSpace(getenv("GPU_SCHEDULER_TOKEN_PATH")),
-		Token:        strings.TrimSpace(getenv("GPU_SCHEDULER_TOKEN")),
+		TokenPath:    tokPath,
+		Token:        tok,
 		Client:       &http.Client{Timeout: 30 * time.Second},
 	}
 }
