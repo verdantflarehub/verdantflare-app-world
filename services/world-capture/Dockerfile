@@ -1,4 +1,4 @@
-FROM registry.cn-qingdao.aliyuncs.com/wod/verdantflare-app:world-capture-v0.1.3
+FROM registry.cn-qingdao.aliyuncs.com/wod/verdantflare-app:world-capture-v0.1.4
 
 WORKDIR /app
 ENV TORCH_HOME=/opt/torch_home

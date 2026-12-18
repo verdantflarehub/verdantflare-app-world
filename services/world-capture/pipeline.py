@@ -1013,13 +1013,17 @@ def _run_delighting(
         patches.append({"id": stem, "pil": im, "arr": arr})
 
     # Shared Marigold normals for fair relighting & baked shading geometry prior
+    import cv2
     normals_dir = models_dir / "marigold-normals-v1-1"
     normals_map: dict[str, np.ndarray] = {}
     if normals_dir.is_dir():
         n_pipe = MarigoldNormalsPipeline.from_pretrained(str(normals_dir), torch_dtype=torch.float16, local_files_only=True).to(device)
         for p in patches:
             n_out = n_pipe(p["pil"], num_inference_steps=4, ensemble_size=1)
-            normals_map[p["id"]] = np.asarray(n_out.prediction[0], dtype=np.float32)
+            nrm = np.asarray(n_out.prediction[0], dtype=np.float32)
+            if nrm.shape[:2] != p["arr"].shape[:2]:
+                nrm = cv2.resize(nrm, (p["arr"].shape[1], p["arr"].shape[0]), interpolation=cv2.INTER_LINEAR)
+            normals_map[p["id"]] = nrm
         del n_pipe
         gc.collect()
         torch.cuda.empty_cache()
@@ -1048,6 +1052,10 @@ def _run_delighting(
         return rel_p
 
     method_results: dict[str, Any] = {}
+    # Baseline un-delighted relight strips on shared geometry normals
+    for p in patches:
+        _save_strip(p["id"], "orig_baseline", p["arr"], p["arr"], normals_map[p["id"]])
+
     for method in methods:
         mt0 = time.perf_counter()
         per_sample: list[dict[str, Any]] = []
@@ -1061,7 +1069,7 @@ def _run_delighting(
             for p in patches:
                 out = pipe(p["pil"], num_inference_steps=4, ensemble_size=1)
                 vis = pipe.image_processor.visualize_intrinsics(out.prediction, pipe.target_properties)[0]
-                alb = np.asarray(vis["albedo"].convert("RGB"), dtype=np.float32) / 255.0
+                alb = np.asarray(vis["albedo"].convert("RGB").resize(p["pil"].size, Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
                 m = _delight_metrics(p["arr"], alb)
                 m["sample_id"] = p["id"]
                 m["strip_path"] = _save_strip(p["id"], method, p["arr"], alb, normals_map[p["id"]])
@@ -1075,21 +1083,43 @@ def _run_delighting(
                 method_results[method] = {"status": "skipped_missing_weights", "expected_dir": str(sdir)}
                 continue
             import diffusers.models.controlnets.controlnet as _cn_mod
-            sys.modules.setdefault("diffusers.models.controlnet", _cn_mod)
-            from diffusers import DiffusionPipeline
-            pipe = DiffusionPipeline.from_pretrained(str(sdir), trust_remote_code=True, torch_dtype=torch.float16, local_files_only=True).to(device)
-            for p in patches:
-                out = pipe(p["pil"], processing_resolution=768)
-                pred_img = out.prediction if hasattr(out, "prediction") else out.images[0]
-                if isinstance(pred_img, Image.Image):
-                    alb = np.asarray(pred_img.convert("RGB").resize(p["pil"].size, Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
-                else:
-                    alb = np.clip(np.asarray(pred_img, dtype=np.float32), 0.0, 1.0)
-                m = _delight_metrics(p["arr"], alb)
-                m["sample_id"] = p["id"]
-                m["strip_path"] = _save_strip(p["id"], method, p["arr"], alb, normals_map[p["id"]])
-                per_sample.append(m)
-            del pipe
+            sys.modules["diffusers.models.controlnet"] = _cn_mod
+            vendor_dir = sdir / "vendor_stabledelight"
+            if vendor_dir.is_dir():
+                if str(vendor_dir) not in sys.path:
+                    sys.path.insert(0, str(vendor_dir))
+                from stabledelight.system.pipeline_yoso_delight import YosoDelightPipeline  # type: ignore
+                from hubconf import Predictor as SDPredictor  # type: ignore
+                sd_pipe = YosoDelightPipeline.from_pretrained(str(sdir), torch_dtype=torch.float16, local_files_only=True, trust_remote_code=True).to(device)
+                predictor = SDPredictor(sd_pipe)
+                for p in patches:
+                    pred_img = predictor(p["pil"], processing_resolution=768)
+                    if isinstance(pred_img, Image.Image):
+                        alb = np.asarray(pred_img.convert("RGB").resize(p["pil"].size, Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+                    else:
+                        alb = np.clip(np.asarray(pred_img, dtype=np.float32), 0.0, 1.0)
+                        if alb.max() > 1.5:
+                            alb /= 255.0
+                    m = _delight_metrics(p["arr"], alb)
+                    m["sample_id"] = p["id"]
+                    m["strip_path"] = _save_strip(p["id"], method, p["arr"], alb, normals_map[p["id"]])
+                    per_sample.append(m)
+                del predictor, sd_pipe
+            else:
+                from diffusers import DiffusionPipeline
+                pipe = DiffusionPipeline.from_pretrained(str(sdir), trust_remote_code=True, torch_dtype=torch.float16, local_files_only=True).to(device)
+                for p in patches:
+                    out = pipe(p["pil"], processing_resolution=768)
+                    pred_img = out.prediction if hasattr(out, "prediction") else out.images[0]
+                    if isinstance(pred_img, Image.Image):
+                        alb = np.asarray(pred_img.convert("RGB").resize(p["pil"].size, Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+                    else:
+                        alb = np.clip(np.asarray(pred_img, dtype=np.float32), 0.0, 1.0)
+                    m = _delight_metrics(p["arr"], alb)
+                    m["sample_id"] = p["id"]
+                    m["strip_path"] = _save_strip(p["id"], method, p["arr"], alb, normals_map[p["id"]])
+                    per_sample.append(m)
+                del pipe
             gc.collect()
             torch.cuda.empty_cache()
         elif method == "baked_shading":
