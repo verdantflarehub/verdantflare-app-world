@@ -196,6 +196,26 @@ class SceneManager:
 
     colmap_py.write_text(txt, encoding="utf-8")
 
+    trainer_py = ex_dir / "simple_trainer.py"
+    if trainer_py.is_file():
+        st_txt = trainer_py.read_text(encoding="utf-8")
+        if "def render_traj(self, step: int):" in st_txt and "WORLD_CAPTURE_SKIP_RENDER_TRAJ" not in st_txt:
+            st_txt = st_txt.replace(
+                "def render_traj(self, step: int):",
+                "def render_traj(self, step: int):\n        # WORLD_CAPTURE_SKIP_RENDER_TRAJ: trajectory MP4 unused by pipeline.py\n        return",
+            )
+            trainer_py.write_text(st_txt, encoding="utf-8")
+        elif "def render_traj(" in st_txt and "WORLD_CAPTURE_SKIP_RENDER_TRAJ" not in st_txt:
+            import re
+            st_txt = re.sub(
+                r"(^[ \t]*def render_traj\([^\n]*\):)",
+                r"\1\n        # WORLD_CAPTURE_SKIP_RENDER_TRAJ: trajectory MP4 unused by pipeline.py\n        return",
+                st_txt,
+                count=1,
+                flags=re.MULTILINE,
+            )
+            trainer_py.write_text(st_txt, encoding="utf-8")
+
 
 if __name__ == "__main__":
     patch_examples(Path(sys.argv[1]))
