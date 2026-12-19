@@ -1204,16 +1204,288 @@ def _prepare_gs_alignment_ctx(state: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _render_gs_ref_depths_to_disk(
+    state: dict[str, Any],
+    ref_names: list[str],
+    max_image_size: int,
+    out_dir: Path,
+) -> tuple[dict[str, Path], float]:
+    """Render 3DGS expected depth + accumulated alpha for TSDF keyframes and store on disk before freeing GPU."""
+    import torch
+    from gsplat.rendering import rasterization
+
+    t0 = time.perf_counter()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    parser = state["parser"]
+    means = state["means"]
+    quats = state["quats"]
+    scales_exp = torch.exp(state["scales"])
+    opacities_sig = torch.sigmoid(state["opacities"])
+    colors_sh = state["colors_sh"]
+    sh_degree = state["sh_degree"]
+
+    name_to_idx = {os.path.basename(nm): i for i, nm in enumerate(parser.image_names)}
+    saved: dict[str, Path] = {}
+
+    with torch.no_grad():
+        for nm in ref_names:
+            idx = name_to_idx.get(nm)
+            if idx is None:
+                continue
+            c2w = parser.camtoworlds[idx]
+            w2c = np.linalg.inv(c2w).astype(np.float32)
+            cam_id = parser.camera_ids[idx]
+            K = parser.Ks_dict[cam_id].astype(np.float32).copy()
+            orig_w, orig_h = parser.imsize_dict[cam_id]
+            scale = min(1.0, float(max_image_size) / float(max(orig_w, orig_h)))
+            rw = max(64, int(round(orig_w * scale)))
+            rh = max(64, int(round(orig_h * scale)))
+            K[0, :] *= rw / float(orig_w)
+            K[1, :] *= rh / float(orig_h)
+
+            viewmat = torch.from_numpy(w2c).unsqueeze(0).cuda()
+            K_t = torch.from_numpy(K).unsqueeze(0).cuda()
+            renders, alphas, _ = rasterization(
+                means=means,
+                quats=quats,
+                scales=scales_exp,
+                opacities=opacities_sig,
+                colors=colors_sh,
+                sh_degree=sh_degree,
+                viewmats=viewmat,
+                Ks=K_t,
+                width=rw,
+                height=rh,
+                render_mode="RGB+ED",
+                packed=False,
+            )
+            depth_np = renders[0, :, :, 3].detach().cpu().numpy().astype(np.float32)
+            alpha_np = alphas[0, :, :, 0].detach().cpu().numpy().astype(np.float16)
+            dst = out_dir / f"{nm}.npz"
+            np.savez(dst, depth=depth_np, alpha=alpha_np)
+            saved[nm] = dst
+
+    return saved, round(time.perf_counter() - t0, 2)
+
+
+def _fill_mvs_holes_with_gs_depth(
+    d_mvs_norm: np.ndarray,
+    mvs_valid: np.ndarray,
+    d_gs: np.ndarray,
+    alpha_gs: np.ndarray,
+    static_mask: np.ndarray,
+    K: np.ndarray,
+    c2w: np.ndarray,
+    depth_min: float,
+    depth_max: float,
+    fill_aabb_min: np.ndarray,
+    fill_aabb_max: np.ndarray,
+    *,
+    min_alpha: float = 0.95,
+    min_overlap_pixels: int = 500,
+    max_scale_dev: float = 0.15,
+    max_overlap_rel_diff: float = 0.18,
+    max_rel_grad: float = 0.08,
+    neighbor_views: list[dict[str, Any]] | None = None,
+    min_multiview_hits: int = 1,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    """Fill ONLY invalid-MVS pixels using strictly gated 3DGS expected depth.
+
+    Guards:
+    1. View-level scale/offset consistency against valid MVS overlap (rejects whole view on mismatch).
+    2. Never overwrites valid MVS pixels.
+    3. Pixel-level: static_mask, alpha >= min_alpha (0.95), bounded [fill_dmin, fill_dmax],
+       smooth depth gradient (<= max_rel_grad), 3D core AABB bound, and cross-view 3DGS consistency.
+    """
+    dh, dw = d_mvs_norm.shape
+    total_px = float(max(dh * dw, 1))
+    d_out = np.where(mvs_valid, d_mvs_norm, 0.0).astype(np.float32)
+    empty_fill = np.zeros((dh, dw), dtype=bool)
+    mvs_count = int(np.sum(mvs_valid))
+
+    reject_counts: dict[str, int] = {
+        "person_mask": 0,
+        "low_alpha": 0,
+        "depth_bounds": 0,
+        "depth_discontinuity": 0,
+        "outside_core_aabb": 0,
+        "multiview_inconsistent": 0,
+    }
+
+    ov = (
+        mvs_valid
+        & np.isfinite(d_gs)
+        & np.isfinite(alpha_gs)
+        & (alpha_gs >= min_alpha)
+        & (d_gs >= depth_min)
+        & (d_gs <= depth_max)
+    )
+    ov_count = int(np.sum(ov))
+    if ov_count < min_overlap_pixels:
+        return d_out, empty_fill, {
+            "accepted": False,
+            "rejected_reason": "insufficient_mvs_overlap",
+            "overlap_pixels": ov_count,
+            "scale_ratio": None,
+            "offset_med": None,
+            "overlap_rel_diff": None,
+            "mvs_valid_ratio": round(mvs_count / total_px, 4),
+            "gs_filled_ratio": 0.0,
+            "combined_valid_ratio": round(mvs_count / total_px, 4),
+            "reject_counts": reject_counts,
+        }
+
+    mvs_ov = d_mvs_norm[ov].astype(np.float64)
+    gs_ov = d_gs[ov].astype(np.float64)
+    scale_ratio = float(np.median(mvs_ov / np.maximum(gs_ov, 1e-6)))
+    offset_med = float(np.median(mvs_ov - gs_ov))
+    rel_diff = float(np.median(np.abs(gs_ov - mvs_ov) / np.maximum(mvs_ov, 1e-6)))
+
+    if not ((1.0 - max_scale_dev) <= scale_ratio <= (1.0 + max_scale_dev) and rel_diff <= max_overlap_rel_diff):
+        return d_out, empty_fill, {
+            "accepted": False,
+            "rejected_reason": "scale_offset_inconsistent",
+            "overlap_pixels": ov_count,
+            "scale_ratio": round(scale_ratio, 4),
+            "offset_med": round(offset_med, 4),
+            "overlap_rel_diff": round(rel_diff, 4),
+            "mvs_valid_ratio": round(mvs_count / total_px, 4),
+            "gs_filled_ratio": 0.0,
+            "combined_valid_ratio": round(mvs_count / total_px, 4),
+            "reject_counts": reject_counts,
+        }
+
+    hole = ~mvs_valid
+    # Gate 1: static (non-person)
+    cand = hole & static_mask
+    reject_counts["person_mask"] = int(np.sum(hole & ~static_mask))
+
+    # Gate 2: high accumulated opacity (alpha >= 0.95)
+    alpha_ok = np.isfinite(d_gs) & np.isfinite(alpha_gs) & (alpha_gs >= min_alpha)
+    reject_counts["low_alpha"] = int(np.sum(cand & ~alpha_ok))
+    cand &= alpha_ok
+
+    # Gate 3: bounded depth range (excludes near-camera lens planes & distant sky/floaters)
+    mvs_p02_v = float(np.percentile(d_mvs_norm[mvs_valid], 2))
+    mvs_p95_v = float(np.percentile(d_mvs_norm[mvs_valid], 95))
+    fill_dmin = max(float(depth_min), mvs_p02_v * 0.75, 0.12)
+    fill_dmax = min(float(depth_max), mvs_p95_v * 1.12)
+    depth_ok = (d_gs >= fill_dmin) & (d_gs <= fill_dmax)
+    reject_counts["depth_bounds"] = int(np.sum(cand & ~depth_ok))
+    cand &= depth_ok
+
+    # Gate 4: smooth depth gradient (rejects floating Gaussian silhouettes & roofline jumps)
+    gx = np.abs(np.diff(d_gs, axis=1, prepend=d_gs[:, :1]))
+    gy = np.abs(np.diff(d_gs, axis=0, prepend=d_gs[:1, :]))
+    rel_grad = np.maximum(gx, gy) / np.maximum(d_gs, 1e-4)
+    grad_ok = rel_grad <= max_rel_grad
+    reject_counts["depth_discontinuity"] = int(np.sum(cand & ~grad_ok))
+    cand &= grad_ok
+
+    # Gate 5: 3D core AABB containment (anchored on real SfM/MVS surfaces, never sky dome)
+    fill_mask = np.zeros((dh, dw), dtype=bool)
+    cand_ys, cand_xs = np.nonzero(cand)
+    if cand_ys.size > 0:
+        zv = d_gs[cand_ys, cand_xs].astype(np.float64)
+        xv = (cand_xs.astype(np.float64) - K[0, 2]) * zv / K[0, 0]
+        yv = (cand_ys.astype(np.float64) - K[1, 2]) * zv / K[1, 1]
+        pts_w = (np.stack([xv, yv, zv], axis=-1) @ c2w[:3, :3].T) + c2w[:3, 3][None, :]
+        in_aabb = np.all((pts_w >= fill_aabb_min[None, :]) & (pts_w <= fill_aabb_max[None, :]), axis=-1)
+        reject_counts["outside_core_aabb"] = int(np.sum(~in_aabb))
+
+        kept_ys = cand_ys[in_aabb]
+        kept_xs = cand_xs[in_aabb]
+        kept_pts = pts_w[in_aabb]
+
+        # Gate 6: cross-view 3DGS depth consistency against neighboring keyframes
+        if neighbor_views and len(neighbor_views) > 0 and kept_pts.shape[0] > 0:
+            mv_hits = np.zeros(kept_pts.shape[0], dtype=np.int32)
+            for nb in neighbor_views:
+                w2c_nb = nb["w2c"]
+                K_nb = nb["K"]
+                d_nb = nb["d_gs"]
+                a_nb = nb["alpha_gs"]
+                nh, nw = d_nb.shape
+                p_nb = (kept_pts @ w2c_nb[:3, :3].T) + w2c_nb[:3, 3][None, :]
+                z_nb = p_nb[:, 2]
+                in_front = z_nb > 0.05
+                if not np.any(in_front):
+                    continue
+                u_nb = np.rint(K_nb[0, 0] * p_nb[:, 0] / np.maximum(z_nb, 1e-6) + K_nb[0, 2]).astype(np.int32)
+                v_nb = np.rint(K_nb[1, 1] * p_nb[:, 1] / np.maximum(z_nb, 1e-6) + K_nb[1, 2]).astype(np.int32)
+                in_img = in_front & (u_nb >= 0) & (u_nb < nw) & (v_nb >= 0) & (v_nb < nh)
+                if not np.any(in_img):
+                    continue
+                idx_in = np.nonzero(in_img)[0]
+                d_s = d_nb[v_nb[idx_in], u_nb[idx_in]]
+                a_s = a_nb[v_nb[idx_in], u_nb[idx_in]]
+                rel_e = np.abs(z_nb[idx_in] - d_s) / np.maximum(z_nb[idx_in], 1e-4)
+                ok_nb = (a_s >= 0.90) & np.isfinite(d_s) & (d_s > 0.05) & (rel_e <= 0.08)
+                mv_hits[idx_in[ok_nb]] += 1
+            mv_ok = mv_hits >= min_multiview_hits
+            reject_counts["multiview_inconsistent"] = int(np.sum(~mv_ok))
+            kept_ys = kept_ys[mv_ok]
+            kept_xs = kept_xs[mv_ok]
+
+        if kept_ys.size > 0:
+            fill_mask[kept_ys, kept_xs] = True
+            d_out[kept_ys, kept_xs] = d_gs[kept_ys, kept_xs].astype(np.float32)
+
+    fill_count = int(np.sum(fill_mask))
+    return d_out, fill_mask, {
+        "accepted": True,
+        "rejected_reason": None,
+        "overlap_pixels": ov_count,
+        "scale_ratio": round(scale_ratio, 4),
+        "offset_med": round(offset_med, 4),
+        "overlap_rel_diff": round(rel_diff, 4),
+        "mvs_valid_ratio": round(mvs_count / total_px, 4),
+        "gs_filled_ratio": round(fill_count / total_px, 4),
+        "combined_valid_ratio": round((mvs_count + fill_count) / total_px, 4),
+        "reject_counts": reject_counts,
+    }
+
+
+def _clean_tsdf_mesh(vbg: Any, weight_threshold: float = 2.0, fallback_min_tris: int = 25000) -> tuple[Any, int]:
+    """Extract, clean, remove small floating clusters, and decimate <=250k triangles from VoxelBlockGrid."""
+    mesh = vbg.extract_triangle_mesh(weight_threshold=weight_threshold).to_legacy()
+    if len(mesh.triangles) < fallback_min_tris:
+        mesh = vbg.extract_triangle_mesh(weight_threshold=1.0).to_legacy()
+    mesh.remove_degenerate_triangles()
+    mesh.remove_duplicated_triangles()
+    mesh.remove_duplicated_vertices()
+    mesh.remove_non_manifold_edges()
+    raw_tris = int(len(mesh.triangles))
+
+    if len(mesh.triangles) > 0:
+        tri_clusters, cluster_n_tris, _ = mesh.cluster_connected_triangles()
+        tri_clusters_np = np.asarray(tri_clusters)
+        cluster_n_np = np.asarray(cluster_n_tris)
+        if len(cluster_n_np) > 1:
+            min_tris = max(100, int(0.005 * int(cluster_n_np.max())))
+            remove_mask = cluster_n_np[tri_clusters_np] < min_tris
+            if not np.all(remove_mask):
+                mesh.remove_triangles_by_mask(remove_mask)
+                mesh.remove_unreferenced_vertices()
+
+    if len(mesh.triangles) > 250000:
+        mesh = mesh.simplify_quadric_decimation(250000)
+    mesh.compute_vertex_normals()
+    return mesh, raw_tris
+
+
 def _render_shaded_mesh_and_alignment(
     mesh: Any,
     glb_path: Path,
     alignment_views: list[dict[str, Any]],
     gs_means_core: np.ndarray,
     out_dir: Path,
+    compare_mesh: Any | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Render side-by-side GT | Shaded Clay Mesh on 3 interior views and measure 3DGS alignment."""
+    """Render side-by-side GT | Shaded Clay Mesh (or 3-panel GT | Pure MVS | MVS+3DGS Fill) and measure 3DGS alignment."""
     import cv2
     import open3d as o3d
+    from PIL import ImageDraw
 
     verts = np.asarray(mesh.vertices, dtype=np.float32)
     faces = np.asarray(mesh.triangles, dtype=np.int32)
@@ -1222,12 +1494,28 @@ def _render_shaded_mesh_and_alignment(
     shaded_dir = out_dir / "mesh_shaded_comparisons"
     shaded_dir.mkdir(parents=True, exist_ok=True)
     scene_rc = o3d.t.geometry.RaycastingScene()
-    tmesh = o3d.t.geometry.TriangleMesh.from_legacy(mesh)
-    scene_rc.add_triangles(tmesh)
+    if len(faces) > 0:
+        scene_rc.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(mesh))
+
+    has_cmp = compare_mesh is not None
+    scene_rc_cmp = None
+    faces_cmp = np.zeros((0, 3), dtype=np.int32)
+    vnormals_cmp = np.zeros((0, 3), dtype=np.float32)
+    verts_cmp = np.zeros((0, 3), dtype=np.float32)
+    if has_cmp:
+        verts_cmp = np.asarray(compare_mesh.vertices, dtype=np.float32)
+        faces_cmp = np.asarray(compare_mesh.triangles, dtype=np.int32)
+        vnormals_cmp = np.asarray(compare_mesh.vertex_normals, dtype=np.float32)
+        scene_rc_cmp = o3d.t.geometry.RaycastingScene()
+        if len(faces_cmp) > 0:
+            scene_rc_cmp.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(compare_mesh))
 
     covs: list[float] = []
     depth_rel_diffs: list[float] = []
     depth_abs_diffs: list[float] = []
+    cmp_covs: list[float] = []
+    cmp_depth_rel_diffs: list[float] = []
+    cmp_depth_abs_diffs: list[float] = []
     shaded_views_audit: list[dict[str, Any]] = []
     out_files: list[dict[str, Any]] = [{
         "path": "scene_raw.glb",
@@ -1243,6 +1531,46 @@ def _render_shaded_mesh_and_alignment(
     fill_l = np.array([0.48, -0.22, -0.85], dtype=np.float32)
     fill_l /= np.linalg.norm(fill_l)
 
+    def _raycast_clay(rc_scene: Any, f_arr: np.ndarray, vn_arr: np.ndarray, rays_t: Any, c2w_m: np.ndarray, ray_n: np.ndarray, rw_i: int, rh_i: int, d_gs_r: np.ndarray, a_gs_r: np.ndarray) -> tuple[np.ndarray, float, float, float]:
+        clay_img = np.full((rh_i, rw_i, 3), np.array([24, 28, 36], dtype=np.uint8), dtype=np.uint8)
+        if len(f_arr) == 0:
+            return clay_img, 0.0, 1.0, 1.0
+        ans = rc_scene.cast_rays(rays_t)
+        t_hit = ans["t_hit"].numpy()
+        prim_ids = ans["primitive_ids"].numpy()
+        prim_uvs = ans["primitive_uvs"].numpy()
+        hit_mask = np.isfinite(t_hit) & (prim_ids < len(f_arr))
+        hit_cov = float(hit_mask.mean())
+        z_mesh = t_hit / ray_n
+        if np.any(hit_mask):
+            pids = prim_ids[hit_mask]
+            uvs = prim_uvs[hit_mask]
+            u = uvs[:, 0:1]
+            v = uvs[:, 1:2]
+            w0 = 1.0 - u - v
+            f_hit = f_arr[pids]
+            n_w = w0 * vn_arr[f_hit[:, 0]] + u * vn_arr[f_hit[:, 1]] + v * vn_arr[f_hit[:, 2]]
+            n_w /= np.maximum(np.linalg.norm(n_w, axis=-1, keepdims=True), 1e-6)
+            n_c = n_w @ c2w_m[:3, :3]
+            back = n_c[:, 2] > 0.0
+            n_c[back] *= -1.0
+            nd_key = np.clip(np.sum(n_c * key_l[None, :], axis=-1), 0.0, 1.0)
+            nd_fill = np.clip(np.sum(n_c * fill_l[None, :], axis=-1), 0.0, 1.0)
+            hemi = 0.5 + 0.5 * np.clip(-n_c[:, 1], -1.0, 1.0)
+            lum = np.clip(0.16 + 0.14 * hemi + 0.56 * nd_key + 0.22 * nd_fill, 0.0, 1.0)
+            rgb_hit = np.stack([lum * 0.94, lum * 0.96, lum * 1.0], axis=-1)
+            clay_img[hit_mask] = np.clip(rgb_hit * 255.0, 0, 255).astype(np.uint8)
+        valid_d = hit_mask & (a_gs_r > 0.85) & (d_gs_r > 0.05) & np.isfinite(d_gs_r) & np.isfinite(z_mesh)
+        if np.any(valid_d):
+            abs_err = np.abs(z_mesh[valid_d] - d_gs_r[valid_d])
+            d_rel = float(np.median(abs_err / d_gs_r[valid_d]))
+            d_abs = float(np.median(abs_err))
+        else:
+            d_rel = 1.0
+            d_abs = 1.0
+        return clay_img, hit_cov, d_rel, d_abs
+
+    panel_max_w = 640.0 if has_cmp else 960.0
     for vinfo in alignment_views:
         img_name = vinfo["frame_id"]
         gt_pil = Image.open(vinfo["image_path"]).convert("RGB")
@@ -1251,7 +1579,7 @@ def _render_shaded_mesh_and_alignment(
         c2w = vinfo["c2w"]
         K = vinfo["K"]
         h, w = depth_gs.shape
-        scale = min(1.0, 960.0 / max(w, h))
+        scale = min(1.0, panel_max_w / max(w, h))
         rw, rh = max(64, int(round(w * scale))), max(64, int(round(h * scale)))
         Ks = K.copy()
         Ks[0, :] *= rw / float(w)
@@ -1263,57 +1591,48 @@ def _render_shaded_mesh_and_alignment(
             width_px=rw,
             height_px=rh,
         )
-        ans = scene_rc.cast_rays(rays)
-        t_hit = ans["t_hit"].numpy()
-        prim_ids = ans["primitive_ids"].numpy()
-        prim_uvs = ans["primitive_uvs"].numpy()
-        hit_mask = np.isfinite(t_hit) & (prim_ids < len(faces))
-        hit_cov = float(hit_mask.mean())
-        covs.append(hit_cov)
-
-        # Convert ray parameter t_hit (Euclidean distance) to camera Z-depth to match 3DGS Z-depth
         yy, xx = np.mgrid[0:rh, 0:rw]
         ray_x = (xx.astype(np.float32) - Ks[0, 2]) / Ks[0, 0]
         ray_y = (yy.astype(np.float32) - Ks[1, 2]) / Ks[1, 1]
         ray_norm = np.sqrt(ray_x * ray_x + ray_y * ray_y + 1.0)
-        z_mesh = t_hit / ray_norm
-
-        clay = np.full((rh, rw, 3), np.array([24, 28, 36], dtype=np.uint8), dtype=np.uint8)
-        if np.any(hit_mask):
-            pids = prim_ids[hit_mask]
-            uvs = prim_uvs[hit_mask]
-            u = uvs[:, 0:1]
-            v = uvs[:, 1:2]
-            w0 = 1.0 - u - v
-            f_hit = faces[pids]
-            n_w = w0 * vnormals[f_hit[:, 0]] + u * vnormals[f_hit[:, 1]] + v * vnormals[f_hit[:, 2]]
-            n_w /= np.maximum(np.linalg.norm(n_w, axis=-1, keepdims=True), 1e-6)
-            n_c = n_w @ c2w[:3, :3]
-            back = n_c[:, 2] > 0.0
-            n_c[back] *= -1.0
-            nd_key = np.clip(np.sum(n_c * key_l[None, :], axis=-1), 0.0, 1.0)
-            nd_fill = np.clip(np.sum(n_c * fill_l[None, :], axis=-1), 0.0, 1.0)
-            hemi = 0.5 + 0.5 * np.clip(-n_c[:, 1], -1.0, 1.0)
-            lum = np.clip(0.16 + 0.14 * hemi + 0.56 * nd_key + 0.22 * nd_fill, 0.0, 1.0)
-            rgb_hit = np.stack([lum * 0.94, lum * 0.96, lum * 1.0], axis=-1)
-            clay[hit_mask] = np.clip(rgb_hit * 255.0, 0, 255).astype(np.uint8)
-
         d_gs_s = cv2.resize(depth_gs, (rw, rh), interpolation=cv2.INTER_LINEAR)
         a_gs_s = cv2.resize(alpha_gs, (rw, rh), interpolation=cv2.INTER_LINEAR)
-        valid_d = hit_mask & (a_gs_s > 0.85) & (d_gs_s > 0.05) & np.isfinite(d_gs_s) & np.isfinite(z_mesh)
-        if np.any(valid_d):
-            abs_err = np.abs(z_mesh[valid_d] - d_gs_s[valid_d])
-            d_rel = float(np.median(abs_err / d_gs_s[valid_d]))
-            d_abs = float(np.median(abs_err))
-        else:
-            d_rel = 1.0
-            d_abs = 1.0
+
+        clay, hit_cov, d_rel, d_abs = _raycast_clay(scene_rc, faces, vnormals, rays, c2w, ray_norm, rw, rh, d_gs_s, a_gs_s)
+        covs.append(hit_cov)
         depth_rel_diffs.append(d_rel)
         depth_abs_diffs.append(d_abs)
 
         gt_s = np.asarray(gt_pil.resize((rw, rh), Image.Resampling.LANCZOS), dtype=np.uint8)
-        side = np.concatenate([gt_s, clay], axis=1)
-        rel_cmp = f"mesh_shaded_comparisons/mesh_cmp_{Path(img_name).stem}.png"
+        view_entry: dict[str, Any] = {
+            "frame_id": img_name,
+            "comparison_path": f"mesh_shaded_comparisons/mesh_cmp_{Path(img_name).stem}.png",
+            "hit_coverage_ratio": round(hit_cov, 4),
+            "median_depth_rel_diff": round(d_rel, 4),
+            "median_depth_abs_diff": round(d_abs, 4),
+        }
+
+        if has_cmp and scene_rc_cmp is not None:
+            clay_cmp, cmp_cov, cmp_rel, cmp_abs = _raycast_clay(
+                scene_rc_cmp, faces_cmp, vnormals_cmp, rays, c2w, ray_norm, rw, rh, d_gs_s, a_gs_s
+            )
+            cmp_covs.append(cmp_cov)
+            cmp_depth_rel_diffs.append(cmp_rel)
+            cmp_depth_abs_diffs.append(cmp_abs)
+            view_entry["mvs_only_hit_coverage_ratio"] = round(cmp_cov, 4)
+            view_entry["mvs_only_median_depth_rel_diff"] = round(cmp_rel, 4)
+            body = np.concatenate([gt_s, clay_cmp, clay], axis=1)
+            bar_h = 26
+            header = Image.new("RGB", (body.shape[1], bar_h), (18, 22, 30))
+            draw = ImageDraw.Draw(header)
+            draw.text((8, 6), f"GT ({Path(img_name).stem})", fill=(235, 240, 248))
+            draw.text((rw + 8, 6), f"Pure MVS Clay (cov {cmp_cov*100:.1f}%)", fill=(210, 222, 238))
+            draw.text((2 * rw + 8, 6), f"MVS+3DGS Fill Clay (cov {hit_cov*100:.1f}%, d_rel {d_rel*100:.1f}%)", fill=(150, 238, 190))
+            side = np.concatenate([np.asarray(header, dtype=np.uint8), body], axis=0)
+        else:
+            side = np.concatenate([gt_s, clay], axis=1)
+
+        rel_cmp = view_entry["comparison_path"]
         dst_cmp = out_dir / rel_cmp
         Image.fromarray(side).save(dst_cmp, optimize=True)
         out_files.append({
@@ -1323,16 +1642,10 @@ def _render_shaded_mesh_and_alignment(
             "size": dst_cmp.stat().st_size,
             "sha256": _sha256_file(dst_cmp),
         })
-        shaded_views_audit.append({
-            "frame_id": img_name,
-            "comparison_path": rel_cmp,
-            "hit_coverage_ratio": round(hit_cov, 4),
-            "median_depth_rel_diff": round(d_rel, 4),
-            "median_depth_abs_diff": round(d_abs, 4),
-        })
+        shaded_views_audit.append(view_entry)
 
     bbox_alignment = _compute_bbox_alignment(verts, gs_means_core)
-    eval_summary = {
+    eval_summary: dict[str, Any] = {
         "triangles": int(len(faces)),
         "vertices": int(len(verts)),
         "glb_bytes": int(glb_path.stat().st_size),
@@ -1342,6 +1655,15 @@ def _render_shaded_mesh_and_alignment(
         "bbox_alignment": bbox_alignment,
         "shaded_views": shaded_views_audit,
     }
+    if has_cmp:
+        eval_summary["mvs_only_baseline"] = {
+            "triangles": int(len(faces_cmp)),
+            "vertices": int(len(verts_cmp)),
+            "coverage_ratio": round(float(np.mean(cmp_covs)) if cmp_covs else 0.0, 4),
+            "median_depth_rel_diff": round(float(np.median(cmp_depth_rel_diffs)) if cmp_depth_rel_diffs else 1.0, 4),
+            "median_depth_abs_diff": round(float(np.median(cmp_depth_abs_diffs)) if cmp_depth_abs_diffs else 1.0, 4),
+            "bbox_alignment": _compute_bbox_alignment(verts_cmp, gs_means_core),
+        }
     return eval_summary, out_files
 
 
@@ -1353,8 +1675,14 @@ def _extract_colmap_mvs_tsdf_mesh(
     enable_person_mask: bool,
     max_image_size: int,
     out_dir: Path,
+    *,
+    enable_gs_hole_fill: bool = False,
+    gs_ref_depths_map: dict[str, Path] | None = None,
+    gs_depth_render_elapsed: float = 0.0,
+    gs_fill_min_alpha: float = 0.95,
+    precomputed_cfg_meta: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """D5 (default): CUDA COLMAP 4.2.1 PatchMatch MVS + StereoFusion + Bounded Open3D TSDF -> scene_raw.glb."""
+    """D5 (default): CUDA COLMAP 4.2.1 PatchMatch MVS + optional strictly-gated 3DGS depth hole-fill + Bounded VoxelBlockGrid TSDF -> scene_raw.glb."""
     import cv2
     import open3d as o3d
     import trimesh
@@ -1365,14 +1693,10 @@ def _extract_colmap_mvs_tsdf_mesh(
         raise RuntimeError(f"COLMAP_MVS_BIN_MISSING: {colmap_mvs_bin}")
 
     with _VRAMTracker(interval=0.25) as d5_vram:
-        cfg_meta = _write_train_only_patchmatch_cfg(undist_dir, undist_rec, train_names, top_k=12, max_ref_views=72)
+        cfg_meta = precomputed_cfg_meta or _write_train_only_patchmatch_cfg(undist_dir, undist_rec, train_names, top_k=12, max_ref_views=72)
         ref_names = cfg_meta["ref_names"]
 
         # 1. CUDA PatchMatch Stereo (parallax-selected keyframes + COLMAP native per-image SfM depth bounds)
-        # Note: omitting global --depth_min/--depth_max lets COLMAP compute tight per-image depth ranges
-        # from each view's visible SfM 3D points (vital for mixed indoor + far outdoor scenes).
-        # Slightly softer pre-TSDF filter + wider window_radius=7 preserves low-texture drywall/floors
-        # while multi-view VoxelBlockGrid TSDF enforces cross-view geometric agreement.
         t_pm = time.perf_counter()
         pm_cmd = [
             str(colmap_mvs_bin),
@@ -1428,9 +1752,7 @@ def _extract_colmap_mvs_tsdf_mesh(
                         pass
         sf_elapsed = round(time.perf_counter() - t_sf, 2)
 
-        # 3. Bounded Open3D Tensor VoxelBlockGrid TSDF Fusion in exact gsplat normalized frame
-        # (Uses o3d.t.geometry.VoxelBlockGrid with explicit depth_scale=1.0 to avoid legacy
-        # ScalableTSDFVolume's hardcoded CreateFromDepthImage depth_scale=1000.0 bug on float32 meters.)
+        # 3. Bounded Open3D Tensor VoxelBlockGrid TSDF Fusion (Pure MVS + optional strictly-gated 3DGS hole-fill)
         t_tsdf = time.perf_counter()
         import open3d.core as o3c
 
@@ -1440,7 +1762,7 @@ def _extract_colmap_mvs_tsdf_mesh(
         image_lookup = gs_ctx["image_lookup"]
         depth_dir = undist_dir / "stereo" / "depth_maps"
 
-        # Compute robust core bounding box (p05..p95) from opaque 3DGS / SfM without far-outlier inflation
+        # Compute robust core AABB (p05..p95) for TSDF clipping and tight SfM/MVS AABB for 3DGS hole-fill
         if len(gs_means_core) >= 100:
             core_min = np.percentile(gs_means_core, 5, axis=0).astype(np.float64)
             core_max = np.percentile(gs_means_core, 95, axis=0).astype(np.float64)
@@ -1455,6 +1777,29 @@ def _extract_colmap_mvs_tsdf_mesh(
         pad = 0.45 * sfm_core_diag
         clip_min = core_min - pad
         clip_max = core_max + pad
+
+        # Tight surface-anchored AABB for 3DGS hole-filling (uses real SfM/fused points, never sky Gaussians)
+        anchor_pts = sfm_pts_norm
+        if fused_ply.is_file() and fused_points >= 1000:
+            try:
+                pcd_anchor = o3d.io.read_point_cloud(str(fused_ply))
+                pts_ac = np.asarray(pcd_anchor.points, dtype=np.float64)
+                if len(pts_ac) >= 1000:
+                    stride_a = max(1, len(pts_ac) // 50000)
+                    T_norm_a = gs_ctx["transform"]
+                    pts_an = (pts_ac[::stride_a] @ T_norm_a[:3, :3].T) + T_norm_a[:3, 3][None, :]
+                    anchor_pts = np.concatenate([sfm_pts_norm, pts_an], axis=0) if len(sfm_pts_norm) > 0 else pts_an
+            except Exception:
+                pass
+        if len(anchor_pts) >= 20:
+            anc_min = np.percentile(anchor_pts, 2, axis=0).astype(np.float64)
+            anc_max = np.percentile(anchor_pts, 98, axis=0).astype(np.float64)
+            anc_diag = max(float(np.linalg.norm(anc_max - anc_min)), 0.5)
+            fill_aabb_min = anc_min - 0.15 * anc_diag
+            fill_aabb_max = anc_max + 0.15 * anc_diag
+        else:
+            fill_aabb_min = core_min - 0.15 * sfm_core_diag
+            fill_aabb_max = core_max + 0.15 * sfm_core_diag
 
         # Pass 1: gather global depth quantiles across keyframe geometric depth maps
         valid_entries: list[tuple[str, Path, dict[str, Any]]] = []
@@ -1496,7 +1841,7 @@ def _extract_colmap_mvs_tsdf_mesh(
         sdf_trunc = voxel_length * trunc_mult
 
         tsdf_dev = o3c.Device("CPU:0")
-        vbg = o3d.t.geometry.VoxelBlockGrid(
+        vbg_mvs = o3d.t.geometry.VoxelBlockGrid(
             attr_names=("tsdf", "weight", "color"),
             attr_dtypes=(o3c.float32, o3c.float32, o3c.float32),
             attr_channels=((1,), (1,), (3,)),
@@ -1505,24 +1850,76 @@ def _extract_colmap_mvs_tsdf_mesh(
             block_count=100000,
             device=tsdf_dev,
         )
+        vbg_filled = (
+            o3d.t.geometry.VoxelBlockGrid(
+                attr_names=("tsdf", "weight", "color"),
+                attr_dtypes=(o3c.float32, o3c.float32, o3c.float32),
+                attr_channels=((1,), (1,), (3,)),
+                voxel_size=voxel_length,
+                block_resolution=16,
+                block_count=100000,
+                device=tsdf_dev,
+            )
+            if enable_gs_hole_fill and gs_ref_depths_map
+            else None
+        )
 
-        # Pass 2: integrate bounded, person-masked, AABB-clipped depth maps
+        # Preload 3DGS ref depth/alpha maps resized to each keyframe's MVS (dw, dh) for fast cross-view checks
+        gs_view_cache: list[dict[str, Any] | None] = [None] * len(valid_entries)
+        if vbg_filled is not None and gs_ref_depths_map:
+            for idx_e, (n, dpath, meta) in enumerate(valid_entries):
+                npz_p = gs_ref_depths_map.get(n)
+                if npz_p is None or not npz_p.is_file():
+                    continue
+                d_raw_hdr = _read_colmap_mvs_array(dpath)
+                dh, dw = d_raw_hdr.shape
+                with np.load(npz_p) as zf:
+                    d_gs_r = zf["depth"].astype(np.float32)
+                    a_gs_r = zf["alpha"].astype(np.float32)
+                if d_gs_r.shape != (dh, dw):
+                    d_gs_r = cv2.resize(d_gs_r, (dw, dh), interpolation=cv2.INTER_LINEAR)
+                    a_gs_r = cv2.resize(a_gs_r, (dw, dh), interpolation=cv2.INTER_LINEAR)
+                K_c = meta["K"].copy()
+                K_c[0, :] *= dw / float(meta["orig_w"])
+                K_c[1, :] *= dh / float(meta["orig_h"])
+                c2w_c = meta["c2w"]
+                gs_view_cache[idx_e] = {
+                    "d_gs": d_gs_r,
+                    "alpha_gs": a_gs_r,
+                    "K": K_c,
+                    "c2w": c2w_c,
+                    "w2c": np.linalg.inv(c2w_c),
+                }
+
+        # Pass 2: integrate pure MVS (vbg_mvs) and MVS+3DGS hole-fill (vbg_filled)
         integrated_views = 0
-        for n, dpath, meta in valid_entries:
+        hole_fill_per_view: list[dict[str, Any]] = []
+        agg_rejects: dict[str, int] = {
+            "person_mask": 0,
+            "low_alpha": 0,
+            "depth_bounds": 0,
+            "depth_discontinuity": 0,
+            "outside_core_aabb": 0,
+            "multiview_inconsistent": 0,
+        }
+        view_reject_reasons: dict[str, int] = {}
+
+        for idx_e, (n, dpath, meta) in enumerate(valid_entries):
             d_raw = _read_colmap_mvs_array(dpath)
             dh, dw = d_raw.shape
             d_norm = d_raw.astype(np.float32) * np.float32(norm_scale)
 
-            valid = np.isfinite(d_norm) & (d_norm >= depth_min) & (d_norm <= depth_max)
+            static_mask = np.ones((dh, dw), dtype=bool)
             if enable_person_mask:
                 mpath = masks_root / f"{n}.png"
                 if mpath.is_file():
                     m_im = np.asarray(Image.open(mpath).convert("L").resize((dw, dh), Image.Resampling.NEAREST))
-                    valid &= m_im > 127
+                    static_mask = m_im > 127
+
+            valid = static_mask & np.isfinite(d_norm) & (d_norm >= depth_min) & (d_norm <= depth_max)
             if np.sum(valid) < 256:
                 continue
 
-            # Per-view upper quantile guard against residual sky/horizon spikes
             p95_v = float(np.percentile(d_norm[valid], 95))
             valid &= d_norm <= (p95_v * 1.15)
 
@@ -1533,69 +1930,88 @@ def _extract_colmap_mvs_tsdf_mesh(
             K[1, :] *= dh / float(actual_h)
             c2w = meta["c2w"]
 
-            # Frustum + core AABB clipping in world coordinates
+            # Frustum + core AABB clipping in world coordinates for MVS valid pixels
             yy, xx = np.mgrid[0:dh, 0:dw]
             zv = d_norm[valid].astype(np.float64)
             xv = (xx[valid].astype(np.float64) - K[0, 2]) * zv / K[0, 0]
             yv = (yy[valid].astype(np.float64) - K[1, 2]) * zv / K[1, 1]
             pts_w = (np.stack([xv, yv, zv], axis=-1) @ c2w[:3, :3].T) + c2w[:3, 3][None, :]
             in_box = np.all((pts_w >= clip_min[None, :]) & (pts_w <= clip_max[None, :]), axis=-1)
-            d_clean = np.zeros((dh, dw), dtype=np.float32)
+            d_mvs_clean = np.zeros((dh, dw), dtype=np.float32)
+            mvs_valid_final = np.zeros((dh, dw), dtype=bool)
             v_ys, v_xs = np.nonzero(valid)
-            d_clean[v_ys[in_box], v_xs[in_box]] = d_norm[v_ys[in_box], v_xs[in_box]]
+            d_mvs_clean[v_ys[in_box], v_xs[in_box]] = d_norm[v_ys[in_box], v_xs[in_box]]
+            mvs_valid_final[v_ys[in_box], v_xs[in_box]] = True
             if int(np.sum(in_box)) < 256:
                 continue
 
             rgb_im = np.asarray(rgb_pil.resize((dw, dh), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
-            depth_t = o3d.t.geometry.Image(o3c.Tensor(np.ascontiguousarray(d_clean[:, :, None]), dtype=o3c.float32, device=tsdf_dev))
             color_t = o3d.t.geometry.Image(o3c.Tensor(np.ascontiguousarray(rgb_im), dtype=o3c.float32, device=tsdf_dev))
             K_t = o3c.Tensor(np.ascontiguousarray(K, dtype=np.float64), dtype=o3c.float64, device=tsdf_dev)
             w2c_t = o3c.Tensor(np.ascontiguousarray(np.linalg.inv(c2w), dtype=np.float64), dtype=o3c.float64, device=tsdf_dev)
-
             depth_max_v = float(min(depth_max, p95_v * 1.2))
-            frustum_blocks = vbg.compute_unique_block_coordinates(
-                depth_t, K_t, w2c_t, 1.0, depth_max_v, trunc_mult
-            )
-            if len(frustum_blocks) == 0:
-                continue
-            vbg.integrate(
-                frustum_blocks, depth_t, color_t, K_t, K_t, w2c_t, 1.0, depth_max_v, trunc_mult
-            )
+
+            depth_mvs_t = o3d.t.geometry.Image(o3c.Tensor(np.ascontiguousarray(d_mvs_clean[:, :, None]), dtype=o3c.float32, device=tsdf_dev))
+            fb_mvs = vbg_mvs.compute_unique_block_coordinates(depth_mvs_t, K_t, w2c_t, 1.0, depth_max_v, trunc_mult)
+            if len(fb_mvs) > 0:
+                vbg_mvs.integrate(fb_mvs, depth_mvs_t, color_t, K_t, K_t, w2c_t, 1.0, depth_max_v, trunc_mult)
+
+            if vbg_filled is not None:
+                gs_cur = gs_view_cache[idx_e]
+                if gs_cur is not None:
+                    nbs = [
+                        gs_view_cache[j]
+                        for j in range(max(0, idx_e - 3), min(len(valid_entries), idx_e + 4))
+                        if j != idx_e and gs_view_cache[j] is not None
+                    ]
+                    d_filled, _, hf_info = _fill_mvs_holes_with_gs_depth(
+                        d_mvs_norm=d_mvs_clean,
+                        mvs_valid=mvs_valid_final,
+                        d_gs=gs_cur["d_gs"],
+                        alpha_gs=gs_cur["alpha_gs"],
+                        static_mask=static_mask,
+                        K=K,
+                        c2w=c2w,
+                        depth_min=depth_min,
+                        depth_max=depth_max,
+                        fill_aabb_min=fill_aabb_min,
+                        fill_aabb_max=fill_aabb_max,
+                        min_alpha=gs_fill_min_alpha,
+                        neighbor_views=nbs,
+                    )
+                    hf_info["frame_id"] = n
+                    hole_fill_per_view.append(hf_info)
+                    if hf_info["rejected_reason"]:
+                        rr = hf_info["rejected_reason"]
+                        view_reject_reasons[rr] = view_reject_reasons.get(rr, 0) + 1
+                    for rk, rv in hf_info["reject_counts"].items():
+                        agg_rejects[rk] = agg_rejects.get(rk, 0) + int(rv)
+                else:
+                    d_filled = d_mvs_clean
+                depth_fill_t = o3d.t.geometry.Image(o3c.Tensor(np.ascontiguousarray(d_filled[:, :, None]), dtype=o3c.float32, device=tsdf_dev))
+                fb_fill = vbg_filled.compute_unique_block_coordinates(depth_fill_t, K_t, w2c_t, 1.0, depth_max_v, trunc_mult)
+                if len(fb_fill) > 0:
+                    vbg_filled.integrate(fb_fill, depth_fill_t, color_t, K_t, K_t, w2c_t, 1.0, depth_max_v, trunc_mult)
+
             integrated_views += 1
 
+        gs_view_cache.clear()
         if integrated_views == 0:
             raise RuntimeError("TSDF_NO_INTEGRATED_VIEWS")
 
-        mesh_t = vbg.extract_triangle_mesh(weight_threshold=2.0)
-        mesh = mesh_t.to_legacy()
-        if len(mesh.triangles) < 25000:
-            mesh = vbg.extract_triangle_mesh(weight_threshold=1.0).to_legacy()
-        mesh.remove_degenerate_triangles()
-        mesh.remove_duplicated_triangles()
-        mesh.remove_duplicated_vertices()
-        mesh.remove_non_manifold_edges()
-        raw_tris_before_clean = int(len(mesh.triangles))
-
-        # Remove small floating disconnected clusters
-        if len(mesh.triangles) > 0:
-            tri_clusters, cluster_n_tris, _ = mesh.cluster_connected_triangles()
-            tri_clusters_np = np.asarray(tri_clusters)
-            cluster_n_np = np.asarray(cluster_n_tris)
-            if len(cluster_n_np) > 1:
-                min_tris = max(100, int(0.005 * int(cluster_n_np.max())))
-                remove_mask = cluster_n_np[tri_clusters_np] < min_tris
-                if not np.all(remove_mask):
-                    mesh.remove_triangles_by_mask(remove_mask)
-                    mesh.remove_unreferenced_vertices()
-
-        if len(mesh.triangles) > 250000:
-            mesh = mesh.simplify_quadric_decimation(250000)
-        mesh.compute_vertex_normals()
+        mesh_mvs, raw_tris_mvs = _clean_tsdf_mesh(vbg_mvs, weight_threshold=2.0, fallback_min_tris=25000)
+        if vbg_filled is not None:
+            mesh_final, raw_tris_before_clean = _clean_tsdf_mesh(vbg_filled, weight_threshold=2.0, fallback_min_tris=25000)
+            compare_mesh = mesh_mvs
+        else:
+            mesh_final = mesh_mvs
+            raw_tris_before_clean = raw_tris_mvs
+            compare_mesh = None
         tsdf_elapsed = round(time.perf_counter() - t_tsdf, 2)
 
-        verts = np.asarray(mesh.vertices, dtype=np.float32)
-        faces = np.asarray(mesh.triangles, dtype=np.int32)
-        vcols = np.asarray(mesh.vertex_colors, dtype=np.float32) if mesh.has_vertex_colors() else None
+        verts = np.asarray(mesh_final.vertices, dtype=np.float32)
+        faces = np.asarray(mesh_final.triangles, dtype=np.int32)
+        vcols = np.asarray(mesh_final.vertex_colors, dtype=np.float32) if mesh_final.has_vertex_colors() else None
         tm = trimesh.Trimesh(
             vertices=verts,
             faces=faces,
@@ -1605,11 +2021,12 @@ def _extract_colmap_mvs_tsdf_mesh(
         tm.export(str(glb_path))
 
         eval_summary, out_files = _render_shaded_mesh_and_alignment(
-            mesh=mesh,
+            mesh=mesh_final,
             glb_path=glb_path,
             alignment_views=gs_ctx["alignment_views"],
             gs_means_core=gs_ctx["gs_means_core"],
             out_dir=out_dir,
+            compare_mesh=compare_mesh,
         )
 
         # 4. Project COLMAP fused.ply back onto first interior view to verify MVS-to-GT & 3DGS alignment
@@ -1678,12 +2095,33 @@ def _extract_colmap_mvs_tsdf_mesh(
                 pass
 
     d5_peak_vram = round(float(d5_vram.peak_mib), 2)
-    d5_elapsed = round(time.perf_counter() - t0, 2)
+    d5_elapsed = round(time.perf_counter() - t0 + gs_depth_render_elapsed, 2)
+    hole_fill_audit: dict[str, Any] = {"enabled": bool(vbg_filled is not None)}
+    if vbg_filled is not None:
+        accepted_views = [v for v in hole_fill_per_view if v["accepted"]]
+        hole_fill_audit.update({
+            "min_alpha": float(gs_fill_min_alpha),
+            "gs_depth_render_elapsed_sec": gs_depth_render_elapsed,
+            "views_evaluated": len(hole_fill_per_view),
+            "views_accepted": len(accepted_views),
+            "views_rejected": len(hole_fill_per_view) - len(accepted_views),
+            "view_reject_reasons": view_reject_reasons,
+            "mean_mvs_valid_ratio": round(float(np.mean([v["mvs_valid_ratio"] for v in hole_fill_per_view])) if hole_fill_per_view else 0.0, 4),
+            "mean_gs_filled_ratio": round(float(np.mean([v["gs_filled_ratio"] for v in hole_fill_per_view])) if hole_fill_per_view else 0.0, 4),
+            "mean_combined_valid_ratio": round(float(np.mean([v["combined_valid_ratio"] for v in hole_fill_per_view])) if hole_fill_per_view else 0.0, 4),
+            "median_scale_ratio": round(float(np.median([v["scale_ratio"] for v in accepted_views if v["scale_ratio"] is not None])), 4) if accepted_views else None,
+            "median_overlap_rel_diff": round(float(np.median([v["overlap_rel_diff"] for v in accepted_views if v["overlap_rel_diff"] is not None])), 4) if accepted_views else None,
+            "pixel_reject_totals": agg_rejects,
+            "coverage_before_fill": (eval_summary.get("mvs_only_baseline") or {}).get("coverage_ratio", 0.0),
+            "coverage_after_fill": eval_summary.get("coverage_ratio", 0.0),
+            "per_view": hole_fill_per_view,
+        })
     mesh_audit = {
-        "method": "colmap_patchmatch_mvs_bounded_tsdf",
-        "license": "BSD-3-Clause (COLMAP 4.2.1 MVS) + Apache-2.0 (OpenImageIO 2.5) + MIT (Open3D + trimesh)",
+        "method": "colmap_mvs_gs_fill_bounded_tsdf" if vbg_filled is not None else "colmap_patchmatch_mvs_bounded_tsdf",
+        "license": "BSD-3-Clause (COLMAP 4.2.1 MVS) + Apache-2.0 (OpenImageIO 2.5 + gsplat 1.5.3) + MIT (Open3D + trimesh)",
         "role": "mesh_draft",
         **eval_summary,
+        "hole_fill": hole_fill_audit,
         "mvs_stats": {
             "train_views_total": cfg_meta["total_train_views"],
             "train_views_configured": cfg_meta["ref_views_configured"],
@@ -1703,6 +2141,7 @@ def _extract_colmap_mvs_tsdf_mesh(
             "voxel_length_norm": round(voxel_length, 5),
             "sdf_trunc_norm": round(sdf_trunc, 5),
             "raw_triangles_before_clean": raw_tris_before_clean,
+            "raw_triangles_mvs_only": raw_tris_mvs,
             "patchmatch_elapsed_sec": pm_elapsed,
             "stereo_fusion_elapsed_sec": sf_elapsed,
             "tsdf_cleanup_elapsed_sec": tsdf_elapsed,
@@ -2157,6 +2596,20 @@ def run_capture_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str
                 gc.collect()
                 torch.cuda.empty_cache()
             else:
+                enable_gs_fill = manifest.mesh_method == "colmap_mvs_gs_fill_tsdf"
+                pre_cfg_meta = None
+                gs_ref_depths_map = None
+                gs_render_sec = 0.0
+                if enable_gs_fill:
+                    pre_cfg_meta = _write_train_only_patchmatch_cfg(
+                        undist_dir, undist_rec, train_names, top_k=12, max_ref_views=72
+                    )
+                    gs_ref_depths_map, gs_render_sec = _render_gs_ref_depths_to_disk(
+                        gs_state,
+                        pre_cfg_meta["ref_names"],
+                        max_image_size=manifest.mvs_max_image_size,
+                        out_dir=work_dir / "gs_ref_depths",
+                    )
                 # Release 3DGS GPU tensors BEFORE Stage D5 so D5 VRAM peak is isolated and accurate
                 gs_state.clear()
                 gc.collect()
@@ -2169,6 +2622,11 @@ def run_capture_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str
                     enable_person_mask=manifest.enable_person_mask,
                     max_image_size=manifest.mvs_max_image_size,
                     out_dir=out_dir,
+                    enable_gs_hole_fill=enable_gs_fill,
+                    gs_ref_depths_map=gs_ref_depths_map,
+                    gs_depth_render_elapsed=gs_render_sec,
+                    gs_fill_min_alpha=manifest.mvs_gs_fill_min_alpha,
+                    precomputed_cfg_meta=pre_cfg_meta,
                 )
 
             # Stage D6 (optional): offline commercial-allowed delighting

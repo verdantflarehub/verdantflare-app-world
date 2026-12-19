@@ -22,6 +22,7 @@ from pipeline import (  # noqa: E402
     _aggregate_held_out_group,
     _classify_held_out_coverage,
     _compute_bbox_alignment,
+    _fill_mvs_holes_with_gs_depth,
     _longest_jump_free_segment,
     _read_colmap_mvs_array,
     _select_interior_views,
@@ -347,14 +348,15 @@ def test_classify_held_out_coverage_and_interior_view_selection() -> None:
 
 
 def test_mesh_method_default_and_mvs_helpers(tmp_path: Path) -> None:
-    # 1. Default mesh_method is colmap_mvs_tsdf; poisson_3dgs optional; unknown rejected
+    # 1. Default mesh_method is colmap_mvs_gs_fill_tsdf; colmap_mvs_tsdf & poisson_3dgs optional; unknown rejected
     m_raw, _ = _make_frames_and_manifest()
     parsed = CaptureManifest.model_validate(m_raw)
-    assert parsed.mesh_method == "colmap_mvs_tsdf"
+    assert parsed.mesh_method == "colmap_mvs_gs_fill_tsdf"
     assert parsed.mvs_max_image_size == 960
+    assert parsed.mvs_gs_fill_min_alpha == 0.95
 
-    m_leg = dict(m_raw, mesh_method="poisson_3dgs")
-    assert CaptureManifest.model_validate(m_leg).mesh_method == "poisson_3dgs"
+    assert CaptureManifest.model_validate(dict(m_raw, mesh_method="colmap_mvs_tsdf")).mesh_method == "colmap_mvs_tsdf"
+    assert CaptureManifest.model_validate(dict(m_raw, mesh_method="poisson_3dgs")).mesh_method == "poisson_3dgs"
 
     app = create_app(workspace_root=tmp_path, runner=_fake_runner, require_lease=False)
     cli = TestClient(app)
@@ -434,3 +436,72 @@ def test_mesh_method_default_and_mvs_helpers(tmp_path: Path) -> None:
     assert jump_meta["ref_views_configured"] == 72
     first_half_selected = sum(1 for nm in jump_meta["ref_names"] if int(nm[2:5]) < 120)
     assert first_half_selected >= 40, f"indoor segment starved: {first_half_selected}"
+
+
+def test_mvs_3dgs_hole_fill_guards_and_multiview_consistency() -> None:
+    dh, dw = 60, 80
+    K = np.array([[80.0, 0.0, 40.0], [0.0, 80.0, 30.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    c2w = np.eye(4, dtype=np.float64)
+    aabb_min = np.array([-5.0, -5.0, 0.2], dtype=np.float64)
+    aabb_max = np.array([5.0, 5.0, 5.0], dtype=np.float64)
+    static_mask = np.ones((dh, dw), dtype=bool)
+
+    # Left half: valid MVS wall at z=2.0 (40*60=2400 pixels > 500 overlap threshold)
+    d_mvs = np.zeros((dh, dw), dtype=np.float32)
+    mvs_valid = np.zeros((dh, dw), dtype=bool)
+    d_mvs[:, :40] = 2.0
+    mvs_valid[:, :40] = True
+
+    # 3DGS agrees on left half (z=2.02, 1% diff) and fills right half with test regions:
+    d_gs = np.full((dh, dw), 2.02, dtype=np.float32)
+    alpha_gs = np.full((dh, dw), 0.99, dtype=np.float32)
+    # Row 0..10 right half: low alpha (0.80 < 0.95) -> MUST reject
+    alpha_gs[:10, 40:] = 0.80
+    # Row 10..20 right half: near-camera lens plane (z=0.05) -> MUST reject
+    d_gs[10:20, 40:] = 0.05
+    # Row 20..30 right half: far sky (z=25.0) -> MUST reject
+    d_gs[20:30, 40:] = 25.0
+    # Row 30..45 right half: consistent wall (z=2.02, alpha=0.99) -> MUST fill
+    # Row 45..60 right half: single-view floater (z=1.75 in current view, but neighbor sees z=3.5) -> MUST reject via MV check
+
+    d_gs[45:60, 40:] = 1.75
+    d_nb = np.full((dh, dw), 2.02, dtype=np.float32)
+    d_nb[45:60, 40:] = 3.50  # disagrees with current view's 1.75 floater!
+    nb = {
+        "d_gs": d_nb,
+        "alpha_gs": np.full((dh, dw), 0.98, dtype=np.float32),
+        "K": K,
+        "w2c": np.eye(4, dtype=np.float64),
+    }
+
+    d_out, fill_mask, info = _fill_mvs_holes_with_gs_depth(
+        d_mvs, mvs_valid, d_gs, alpha_gs, static_mask, K, c2w,
+        depth_min=0.1, depth_max=6.0, fill_aabb_min=aabb_min, fill_aabb_max=aabb_max,
+        min_alpha=0.95, neighbor_views=[nb],
+    )
+    assert info["accepted"] is True
+    assert info["rejected_reason"] is None
+    # Valid MVS left half NEVER overwritten
+    assert np.allclose(d_out[:, :40], 2.0)
+    assert not np.any(fill_mask[:, :40])
+    # Low-alpha, near-plane, far-sky, and multiview-inconsistent floater ALL rejected
+    assert not np.any(fill_mask[:10, 40:])
+    assert not np.any(fill_mask[10:20, 40:])
+    assert not np.any(fill_mask[20:30, 40:])
+    assert not np.any(fill_mask[45:60, 40:])
+    assert info["reject_counts"]["low_alpha"] > 0
+    assert info["reject_counts"]["depth_bounds"] > 0
+    assert info["reject_counts"]["multiview_inconsistent"] > 0
+    # Consistent wall interior (rows 32..43, cols 42..79) IS filled cleanly!
+    assert fill_mask[35:42, 45:75].mean() > 0.95
+    assert np.allclose(d_out[35:42, 45:75], 2.02)
+
+    # Scale-mismatched view (3DGS depth 2x MVS) MUST reject entire view
+    d_out_bad, fill_bad, info_bad = _fill_mvs_holes_with_gs_depth(
+        d_mvs, mvs_valid, d_gs * 2.0, alpha_gs, static_mask, K, c2w,
+        depth_min=0.1, depth_max=6.0, fill_aabb_min=aabb_min, fill_aabb_max=aabb_max,
+    )
+    assert info_bad["accepted"] is False
+    assert info_bad["rejected_reason"] == "scale_offset_inconsistent"
+    assert not np.any(fill_bad)
+    assert np.allclose(d_out_bad[:, :40], 2.0)

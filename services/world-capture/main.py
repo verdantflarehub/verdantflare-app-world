@@ -73,6 +73,7 @@ DelightMethod = Literal[
 ]
 
 MeshMethod = Literal[
+    "colmap_mvs_gs_fill_tsdf",
     "colmap_mvs_tsdf",
     "poisson_3dgs",
 ]
@@ -85,8 +86,9 @@ class CaptureManifest(BaseModel):
     scene_name: str = Field(default="real_capture", min_length=1, max_length=128)
     train_steps: int = Field(default=30000, ge=1500, le=30000)
     sfm_overlap: int = Field(default=25, ge=5, le=60)
-    mesh_method: MeshMethod = "colmap_mvs_tsdf"
+    mesh_method: MeshMethod = "colmap_mvs_gs_fill_tsdf"
     mvs_max_image_size: int = Field(default=960, ge=320, le=2048)
+    mvs_gs_fill_min_alpha: float = Field(default=0.95, ge=0.5, le=0.999)
     exclude_boundary_held_out: bool = Field(default=True)
     held_out_boundary_margin: int = Field(default=5, ge=0, le=50)
     enable_person_mask: bool = False
