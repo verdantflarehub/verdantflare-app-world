@@ -962,29 +962,32 @@ def _write_train_only_patchmatch_cfg(
                         sparse_z_samples.append(z)
         img_pts[n] = pids
 
-    # Spatial keyframe subsampling along camera trajectory (keeps endpoints & evenly spaced path distance)
+    # Spatial+temporal keyframe subsampling along camera trajectory.
+    # Clips extreme step outliers (e.g. doorway jumps) and uses nearest-unused
+    # greedy selection so we ALWAYS preserve min(len(ordered_train), max_ref_views)
+    # keyframes spanning 100% of the trajectory without starving indoor segments.
     if len(ordered_train) <= max_ref_views:
         ref_names = list(ordered_train)
     else:
         c_arr = np.stack([centers[n] for n in ordered_train], axis=0)
         seg_d = np.linalg.norm(np.diff(c_arr, axis=0), axis=1)
-        cum_d = np.concatenate([[0.0], np.cumsum(seg_d)])
+        pos_seg = seg_d[seg_d > 1e-6]
+        cap = max(float(np.percentile(pos_seg, 85)) * 2.5, 1e-4) if pos_seg.size > 0 else 1.0
+        seg_d_cap = np.minimum(seg_d, cap)
+        cum_d = np.concatenate([[0.0], np.cumsum(seg_d_cap)])
         total_d = float(cum_d[-1])
+        idx_u = np.linspace(0.0, 1.0, len(ordered_train))
         if total_d > 1e-5:
-            targets = np.linspace(0.0, total_d, max_ref_views)
-            chosen_idx: list[int] = []
-            used: set[int] = set()
-            for td in targets:
-                idx = int(np.argmin(np.abs(cum_d - td)))
-                while idx in used and idx + 1 < len(ordered_train):
-                    idx += 1
-                if idx not in used:
-                    used.add(idx)
-                    chosen_idx.append(idx)
-            ref_names = [ordered_train[i] for i in sorted(chosen_idx)]
+            u = 0.5 * (cum_d / total_d) + 0.5 * idx_u
         else:
-            step = np.linspace(0, len(ordered_train) - 1, max_ref_views)
-            ref_names = [ordered_train[int(round(i))] for i in step]
+            u = idx_u
+        targets = np.linspace(0.0, 1.0, max_ref_views)
+        available = list(range(len(ordered_train)))
+        chosen_idx: list[int] = []
+        for td in targets:
+            best_pos = min(range(len(available)), key=lambda k: abs(u[available[k]] - td))
+            chosen_idx.append(available.pop(best_pos))
+        ref_names = [ordered_train[i] for i in sorted(chosen_idx)]
 
     # Pre-index ref_names for fast source filtering (prefer other keyframes so geom consistency pairs exist!)
     ref_set = set(ref_names)
@@ -1365,30 +1368,30 @@ def _extract_colmap_mvs_tsdf_mesh(
         cfg_meta = _write_train_only_patchmatch_cfg(undist_dir, undist_rec, train_names, top_k=12, max_ref_views=72)
         ref_names = cfg_meta["ref_names"]
 
-        # 1. CUDA PatchMatch Stereo (parallax-selected keyframes + realistic SfM depth bounds)
+        # 1. CUDA PatchMatch Stereo (parallax-selected keyframes + COLMAP native per-image SfM depth bounds)
+        # Note: omitting global --depth_min/--depth_max lets COLMAP compute tight per-image depth ranges
+        # from each view's visible SfM 3D points (vital for mixed indoor + far outdoor scenes).
+        # Slightly softer pre-TSDF filter + wider window_radius=7 preserves low-texture drywall/floors
+        # while multi-view VoxelBlockGrid TSDF enforces cross-view geometric agreement.
         t_pm = time.perf_counter()
         pm_cmd = [
             str(colmap_mvs_bin),
             "patch_match_stereo",
             "--workspace_path", str(undist_dir),
             "--max_image_size", str(max_image_size),
-            "--window_radius", "5",
+            "--window_radius", "7",
             "--window_step", "2",
             "--num_samples", "15",
             "--num_iterations", "5",
             "--geom_consistency", "1",
             "--filter", "1",
-            "--filter_min_ncc", "0.1",
-            "--filter_min_triangulation_angle", "1.5",
-            "--filter_min_num_consistent", "2",
-            "--filter_geom_consistency_max_cost", "1.5",
+            "--filter_min_ncc", "0.05",
+            "--filter_min_triangulation_angle", "1.0",
+            "--filter_min_num_consistent", "1",
+            "--filter_geom_consistency_max_cost", "2.0",
             "--cache_size", "8.0",
             "--gpu_index", "0",
         ]
-        if cfg_meta["sparse_z_p01"] > 0.0 and cfg_meta["sparse_z_p99"] > cfg_meta["sparse_z_p01"]:
-            pm_dmin = max(0.05, cfg_meta["sparse_z_p01"] * 0.45)
-            pm_dmax = cfg_meta["sparse_z_p99"] * 1.45
-            pm_cmd.extend(["--depth_min", f"{pm_dmin:.4f}", "--depth_max", f"{pm_dmax:.4f}"])
         pm_proc = subprocess.run(pm_cmd, capture_output=True, text=True)
         if pm_proc.returncode != 0:
             tail = (pm_proc.stderr or pm_proc.stdout or "")[-1000:].strip()
@@ -1488,8 +1491,8 @@ def _extract_colmap_mvs_tsdf_mesh(
         if depth_max <= depth_min + 0.1:
             depth_max = depth_min + max(1.0, sfm_core_diag)
 
-        voxel_length = float(np.clip(sfm_core_diag / 360.0, 0.008, 0.035))
-        trunc_mult = 4.0
+        voxel_length = float(np.clip(sfm_core_diag / 300.0, 0.008, 0.055))
+        trunc_mult = 5.0
         sdf_trunc = voxel_length * trunc_mult
 
         tsdf_dev = o3c.Device("CPU:0")
@@ -1499,7 +1502,7 @@ def _extract_colmap_mvs_tsdf_mesh(
             attr_channels=((1,), (1,), (3,)),
             voxel_size=voxel_length,
             block_resolution=16,
-            block_count=50000,
+            block_count=100000,
             device=tsdf_dev,
         )
 
@@ -1549,13 +1552,14 @@ def _extract_colmap_mvs_tsdf_mesh(
             K_t = o3c.Tensor(np.ascontiguousarray(K, dtype=np.float64), dtype=o3c.float64, device=tsdf_dev)
             w2c_t = o3c.Tensor(np.ascontiguousarray(np.linalg.inv(c2w), dtype=np.float64), dtype=o3c.float64, device=tsdf_dev)
 
+            depth_max_v = float(min(depth_max, p95_v * 1.2))
             frustum_blocks = vbg.compute_unique_block_coordinates(
-                depth_t, K_t, w2c_t, 1.0, float(depth_max), trunc_mult
+                depth_t, K_t, w2c_t, 1.0, depth_max_v, trunc_mult
             )
             if len(frustum_blocks) == 0:
                 continue
             vbg.integrate(
-                frustum_blocks, depth_t, color_t, K_t, K_t, w2c_t, 1.0, float(depth_max), trunc_mult
+                frustum_blocks, depth_t, color_t, K_t, K_t, w2c_t, 1.0, depth_max_v, trunc_mult
             )
             integrated_views += 1
 
@@ -1564,7 +1568,7 @@ def _extract_colmap_mvs_tsdf_mesh(
 
         mesh_t = vbg.extract_triangle_mesh(weight_threshold=2.0)
         mesh = mesh_t.to_legacy()
-        if len(mesh.triangles) < 1000:
+        if len(mesh.triangles) < 25000:
             mesh = vbg.extract_triangle_mesh(weight_threshold=1.0).to_legacy()
         mesh.remove_degenerate_triangles()
         mesh.remove_duplicated_triangles()

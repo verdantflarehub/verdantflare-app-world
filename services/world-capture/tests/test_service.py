@@ -415,3 +415,22 @@ def test_mesh_method_default_and_mvs_helpers(tmp_path: Path) -> None:
     fus_txt = (undist / "stereo" / "fusion.cfg").read_text(encoding="utf-8")
     assert "f_02.jpg" not in pm_txt and "f_07.jpg" not in pm_txt
     assert "f_02.jpg" not in fus_txt and "f_07.jpg" not in fus_txt
+
+    # 5. Keyframe subsampling preserves full max_ref_views even under a 100x camera step jump
+    class _JumpImg(_Img):
+        def __init__(self, name: str, pids: list[int], pos: list[float]) -> None:
+            super().__init__(name, pids)
+            self._pos = np.asarray(pos, dtype=np.float64)
+
+        def projection_center(self) -> np.ndarray:
+            return self._pos
+
+    jump_names = [f"j_{i:03d}.jpg" for i in range(160)]
+    jump_imgs = {}
+    for i, nm in enumerate(jump_names):
+        x = i * 0.02 if i < 120 else 50.0 + (i - 120) * 0.02
+        jump_imgs[i] = _JumpImg(nm, list(range(i * 2, i * 2 + 20)), [x, 0.0, 0.0])
+    jump_meta = _write_train_only_patchmatch_cfg(tmp_path / "undist_jump", _Rec(jump_imgs), jump_names, top_k=6, max_ref_views=72)
+    assert jump_meta["ref_views_configured"] == 72
+    first_half_selected = sum(1 for nm in jump_meta["ref_names"] if int(nm[2:5]) < 120)
+    assert first_half_selected >= 40, f"indoor segment starved: {first_half_selected}"
