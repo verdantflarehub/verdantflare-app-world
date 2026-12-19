@@ -1425,25 +1425,33 @@ def _extract_colmap_mvs_tsdf_mesh(
                         pass
         sf_elapsed = round(time.perf_counter() - t_sf, 2)
 
-        # 3. Bounded Open3D ScalableTSDFVolume Fusion in exact gsplat normalized frame
+        # 3. Bounded Open3D Tensor VoxelBlockGrid TSDF Fusion in exact gsplat normalized frame
+        # (Uses o3d.t.geometry.VoxelBlockGrid with explicit depth_scale=1.0 to avoid legacy
+        # ScalableTSDFVolume's hardcoded CreateFromDepthImage depth_scale=1000.0 bug on float32 meters.)
         t_tsdf = time.perf_counter()
+        import open3d.core as o3c
+
         norm_scale = float(gs_ctx["norm_scale"])
         sfm_pts_norm = gs_ctx["sfm_pts_norm"]
+        gs_means_core = gs_ctx["gs_means_core"]
         image_lookup = gs_ctx["image_lookup"]
         depth_dir = undist_dir / "stereo" / "depth_maps"
 
-        # Compute robust SfM core bounding box (p01..p99) in normalized coordinates
-        if len(sfm_pts_norm) >= 20:
-            sfm_min = np.percentile(sfm_pts_norm, 1, axis=0)
-            sfm_max = np.percentile(sfm_pts_norm, 99, axis=0)
+        # Compute robust core bounding box (p05..p95) from opaque 3DGS / SfM without far-outlier inflation
+        if len(gs_means_core) >= 100:
+            core_min = np.percentile(gs_means_core, 5, axis=0).astype(np.float64)
+            core_max = np.percentile(gs_means_core, 95, axis=0).astype(np.float64)
+        elif len(sfm_pts_norm) >= 20:
+            core_min = np.percentile(sfm_pts_norm, 5, axis=0).astype(np.float64)
+            core_max = np.percentile(sfm_pts_norm, 95, axis=0).astype(np.float64)
         else:
             cam_centers = np.stack([v["c2w"][:3, 3] for v in image_lookup.values()], axis=0)
-            sfm_min = np.min(cam_centers, axis=0) - 1.0
-            sfm_max = np.max(cam_centers, axis=0) + 1.0
-        sfm_core_diag = max(float(np.linalg.norm(sfm_max - sfm_min)), 0.5)
-        pad = 0.35 * sfm_core_diag
-        clip_min = sfm_min - pad
-        clip_max = sfm_max + pad
+            core_min = np.min(cam_centers, axis=0) - 1.0
+            core_max = np.max(cam_centers, axis=0) + 1.0
+        sfm_core_diag = max(float(np.linalg.norm(core_max - core_min)), 0.5)
+        pad = 0.45 * sfm_core_diag
+        clip_min = core_min - pad
+        clip_max = core_max + pad
 
         # Pass 1: gather global depth quantiles across keyframe geometric depth maps
         valid_entries: list[tuple[str, Path, dict[str, Any]]] = []
@@ -1476,17 +1484,23 @@ def _extract_colmap_mvs_tsdf_mesh(
         p50 = float(np.percentile(all_d, 50))
         p95 = float(np.percentile(all_d, 95))
         depth_min = max(0.05, p01 * 0.5)
-        depth_max = min(p95 * 1.20, sfm_core_diag * 1.45)
+        depth_max = min(p95 * 1.25, sfm_core_diag * 1.45)
         if depth_max <= depth_min + 0.1:
             depth_max = depth_min + max(1.0, sfm_core_diag)
 
-        voxel_length = float(np.clip(sfm_core_diag / 360.0, 0.008, 0.06))
-        sdf_trunc = voxel_length * 4.5
+        voxel_length = float(np.clip(sfm_core_diag / 360.0, 0.008, 0.035))
+        trunc_mult = 4.0
+        sdf_trunc = voxel_length * trunc_mult
 
-        volume = o3d.pipelines.integration.ScalableTSDFVolume(
-            voxel_length=voxel_length,
-            sdf_trunc=sdf_trunc,
-            color_type=o3d.pipelines.integration.TSDFVolumeColorType.RGB8,
+        tsdf_dev = o3c.Device("CPU:0")
+        vbg = o3d.t.geometry.VoxelBlockGrid(
+            attr_names=("tsdf", "weight", "color"),
+            attr_dtypes=(o3c.float32, o3c.float32, o3c.float32),
+            attr_channels=((1,), (1,), (3,)),
+            voxel_size=voxel_length,
+            block_resolution=16,
+            block_count=50000,
+            device=tsdf_dev,
         )
 
         # Pass 2: integrate bounded, person-masked, AABB-clipped depth maps
@@ -1516,7 +1530,7 @@ def _extract_colmap_mvs_tsdf_mesh(
             K[1, :] *= dh / float(actual_h)
             c2w = meta["c2w"]
 
-            # Frustum + SfM core AABB clipping in world coordinates
+            # Frustum + core AABB clipping in world coordinates
             yy, xx = np.mgrid[0:dh, 0:dw]
             zv = d_norm[valid].astype(np.float64)
             xv = (xx[valid].astype(np.float64) - K[0, 2]) * zv / K[0, 0]
@@ -1530,24 +1544,28 @@ def _extract_colmap_mvs_tsdf_mesh(
                 continue
 
             rgb_im = np.asarray(rgb_pil.resize((dw, dh), Image.Resampling.BILINEAR), dtype=np.uint8)
-            color_o3d = o3d.geometry.Image(np.ascontiguousarray(rgb_im))
-            depth_o3d = o3d.geometry.Image(np.ascontiguousarray(d_clean))
-            rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
-                color_o3d,
-                depth_o3d,
-                depth_scale=1.0,
-                depth_trunc=float(depth_max),
-                convert_rgb_to_intensity=False,
+            depth_t = o3d.t.geometry.Image(o3c.Tensor(np.ascontiguousarray(d_clean[:, :, None]), dtype=o3c.float32, device=tsdf_dev))
+            color_t = o3d.t.geometry.Image(o3c.Tensor(np.ascontiguousarray(rgb_im), dtype=o3c.uint8, device=tsdf_dev))
+            K_t = o3c.Tensor(np.ascontiguousarray(K, dtype=np.float64), dtype=o3c.float64, device=tsdf_dev)
+            w2c_t = o3c.Tensor(np.ascontiguousarray(np.linalg.inv(c2w), dtype=np.float64), dtype=o3c.float64, device=tsdf_dev)
+
+            frustum_blocks = vbg.compute_unique_block_coordinates(
+                depth_t, K_t, w2c_t, 1.0, float(depth_max), trunc_mult
             )
-            intrinsic = o3d.camera.PinholeCameraIntrinsic(dw, dh, float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2]))
-            extrinsic = np.linalg.inv(c2w).astype(np.float64)
-            volume.integrate(rgbd, intrinsic, extrinsic)
+            if len(frustum_blocks) == 0:
+                continue
+            vbg.integrate(
+                frustum_blocks, depth_t, color_t, K_t, K_t, w2c_t, 1.0, float(depth_max), trunc_mult
+            )
             integrated_views += 1
 
         if integrated_views == 0:
             raise RuntimeError("TSDF_NO_INTEGRATED_VIEWS")
 
-        mesh = volume.extract_triangle_mesh()
+        mesh_t = vbg.extract_triangle_mesh(weight_threshold=2.0)
+        mesh = mesh_t.to_legacy()
+        if len(mesh.triangles) < 1000:
+            mesh = vbg.extract_triangle_mesh(weight_threshold=1.0).to_legacy()
         mesh.remove_degenerate_triangles()
         mesh.remove_duplicated_triangles()
         mesh.remove_duplicated_vertices()
