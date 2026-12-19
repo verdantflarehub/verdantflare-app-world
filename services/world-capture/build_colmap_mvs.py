@@ -38,6 +38,17 @@ def patch_colmap_mvs_only(colmap_root: Path, cli_src: Path) -> None:
     ):
         fd = fd.replace(line_target, f"# [permissive-mvs] removed: {line_target}")
     fd = fd.replace(
+        "find_package(OpenImageIO ${COLMAP_FIND_TYPE})",
+        "find_package(OpenImageIO ${COLMAP_FIND_TYPE})\n"
+        "find_package(Boost REQUIRED COMPONENTS filesystem thread)\n"
+        "if(TARGET OpenImageIO::OpenImageIO_Util)\n"
+        "    set_property(TARGET OpenImageIO::OpenImageIO_Util APPEND PROPERTY INTERFACE_LINK_LIBRARIES Boost::filesystem Boost::thread)\n"
+        "endif()\n"
+        "if(TARGET OpenImageIO::OpenImageIO)\n"
+        "    set_property(TARGET OpenImageIO::OpenImageIO APPEND PROPERTY INTERFACE_LINK_LIBRARIES Boost::filesystem Boost::thread)\n"
+        "endif()",
+    )
+    fd = fd.replace(
         "if(OPENGL_ENABLED OR CUDA_ENABLED)\n"
         "    list(APPEND COLMAP_COMPILE_DEFINITIONS COLMAP_GPU_ENABLED)\n"
         '    message(STATUS "Enabling GPU support (OpenGL: ${OPENGL_ENABLED}, CUDA: ${CUDA_ENABLED})")\n'
