@@ -71,13 +71,14 @@ RUN curl -fsSL https://github.com/ceres-solver/ceres-solver/archive/refs/tags/2.
     cmake --install ceres-build && \
     rm -rf ceres-solver-2.2.0 ceres-build
 
-# 3. OpenImageIO 2.5.19.1 (Apache-2.0, minimal static, only JPEG/PNG/TIFF/EXR/BMP/PNM)
+# 3. OpenImageIO 2.5.19.1 (Apache-2.0, minimal shared lib linking our static JBIG-free libtiff.a)
 RUN curl -fsSL https://github.com/AcademySoftwareFoundation/OpenImageIO/archive/refs/tags/v2.5.19.1.tar.gz | tar -xz && \
     cmake -S OpenImageIO-2.5.19.1 -B oiio-build -GNinja \
       -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_INSTALL_PREFIX=/opt/permissive-deps \
       -DCMAKE_PREFIX_PATH=/opt/permissive-deps \
-      -DBUILD_SHARED_LIBS=OFF \
+      -DBUILD_SHARED_LIBS=ON \
+      -DCMAKE_INSTALL_RPATH=/opt/colmap-mvs/lib \
       -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
       -DOIIO_BUILD_TOOLS=OFF -DOIIO_BUILD_TESTS=OFF -DINSTALL_DOCS=OFF \
       -DUSE_PYTHON=OFF -DUSE_QT=OFF -DUSE_OPENGL=OFF -DUSE_OPENCV=OFF \
@@ -119,19 +120,22 @@ RUN curl -fsSL https://github.com/colmap/colmap/archive/refs/tags/4.2.1.tar.gz |
     cmake --build colmap-build --target colmap_mvs_cli && \
     mkdir -p /opt/colmap-mvs/bin /opt/colmap-mvs/lib && \
     cp colmap-build/src/colmap/colmap-mvs /opt/colmap-mvs/bin/colmap-mvs && \
+    cp -a /opt/permissive-deps/lib/libOpenImageIO*.so* /opt/colmap-mvs/lib/ && \
     cp -a /usr/local/cuda/lib64/libcudart.so* /usr/local/cuda/lib64/libcurand.so* /opt/colmap-mvs/lib/ && \
     chmod 0755 /opt/colmap-mvs/bin/colmap-mvs && \
     { \
       echo "=== COLMAP 4.2.1 MVS-ONLY LICENSE AUDIT ==="; \
       echo "Binary: /opt/colmap-mvs/bin/colmap-mvs"; \
       echo "Core: COLMAP 4.2.1 MVS (BSD-3-Clause) + PoissonRecon (MIT) + VLFeat (BSD-2-Clause)"; \
-      echo "Static deps: Ceres 2.2.0 (BSD-3-Clause, no SuiteSparse), OpenImageIO 2.5.19.1 (Apache-2.0, minimal), libtiff 4.7.0 (BSD-like, no JBIG)"; \
+      echo "Deps: Ceres 2.2.0 (BSD-3-Clause, no SuiteSparse), OpenImageIO 2.5.19.1 (Apache-2.0, minimal), libtiff 4.7.0 (BSD-like, no JBIG)"; \
       echo "Excluded: SiftGPU (UNC non-commercial), LSD (AGPL-3.0), CGAL (GPL-3.0), SuiteSparse/CHOLMOD (GPL-2+), libjbig0 (GPL-2+), Qt/FFmpeg/LibRaw"; \
-      echo "=== ldd output ==="; \
+      echo "=== ldd colmap-mvs ==="; \
       ldd /opt/colmap-mvs/bin/colmap-mvs; \
+      echo "=== ldd libOpenImageIO ==="; \
+      ldd /opt/colmap-mvs/lib/libOpenImageIO.so; \
     } > /opt/colmap-mvs/LICENSE_AUDIT.txt && \
     cat /opt/colmap-mvs/LICENSE_AUDIT.txt && \
-    if ldd /opt/colmap-mvs/bin/colmap-mvs | grep -Ei "cholmod|suitesparse|cgal|siftgpu|lsd|jbig|qt5|qt6|ffmpeg|libav|libraw|fftw|libgmp|libmpfr"; then \
+    if ldd /opt/colmap-mvs/bin/colmap-mvs /opt/colmap-mvs/lib/libOpenImageIO.so | grep -Ei "cholmod|suitesparse|cgal|siftgpu|lsd|jbig|qt5|qt6|ffmpeg|libav|libraw|fftw|libgmp|libmpfr"; then \
       echo "LICENSE_AUDIT_FAILED: forbidden copyleft/non-commercial shared lib linked!"; exit 1; \
     fi && \
     if nm -C /opt/colmap-mvs/bin/colmap-mvs 2>/dev/null | grep -Ei "SiftGPU|lsd_scale|CGAL::"; then \
