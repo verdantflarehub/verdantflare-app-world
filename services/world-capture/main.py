@@ -1,4 +1,4 @@
-"""Internal HTTP model runtime for Route D (5090 Real-Capture: GLOMAP + official gsplat 3DGS + Poisson mesh draft + optional delighting)."""
+"""Internal HTTP model runtime for Route D (5090 Real-Capture: GLOMAP + official gsplat 3DGS + CUDA COLMAP PatchMatch MVS bounded TSDF mesh draft + optional delighting)."""
 from __future__ import annotations
 
 import base64
@@ -72,6 +72,11 @@ DelightMethod = Literal[
     "baked_shading",
 ]
 
+MeshMethod = Literal[
+    "colmap_mvs_tsdf",
+    "poisson_3dgs",
+]
+
 
 class CaptureManifest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -80,6 +85,8 @@ class CaptureManifest(BaseModel):
     scene_name: str = Field(default="real_capture", min_length=1, max_length=128)
     train_steps: int = Field(default=30000, ge=1500, le=30000)
     sfm_overlap: int = Field(default=25, ge=5, le=60)
+    mesh_method: MeshMethod = "colmap_mvs_tsdf"
+    mvs_max_image_size: int = Field(default=1200, ge=320, le=2048)
     exclude_boundary_held_out: bool = Field(default=True)
     held_out_boundary_margin: int = Field(default=5, ge=0, le=50)
     enable_person_mask: bool = False
@@ -125,9 +132,9 @@ DELIVERABLES = {
     "scene_raw.glb": {
         "role": "mesh_draft",
         "publishable_directly": False,
-        "note": "Raw Screened Poisson mesh draft from 3DGS expected depth; requires Blender cleanup before set-package publish",
+        "note": "CUDA COLMAP PatchMatch MVS + bounded TSDF mesh draft (default; legacy 3DGS Poisson optional); requires Blender cleanup before set-package publish",
     },
-    "capture_audit.json": "SfM submodel verification, train + interpolated/extrapolated held-out metrics, shaded mesh comparisons, optional delighting metrics",
+    "capture_audit.json": "SfM submodel verification, train + interpolated/extrapolated held-out metrics, shaded mesh comparisons & 3DGS alignment, optional delighting metrics",
 }
 
 
@@ -137,6 +144,8 @@ def build_capture_manifest(
     scene_name: str = "real_capture",
     train_steps: int = 30000,
     sfm_overlap: int = 25,
+    mesh_method: MeshMethod = "colmap_mvs_tsdf",
+    mvs_max_image_size: int = 1200,
     held_out_every: int = 16,
     held_out_offset: int = 8,
     exclude_boundary_held_out: bool = True,
@@ -174,6 +183,8 @@ def build_capture_manifest(
         "scene_name": scene_name,
         "train_steps": train_steps,
         "sfm_overlap": sfm_overlap,
+        "mesh_method": mesh_method,
+        "mvs_max_image_size": mvs_max_image_size,
         "exclude_boundary_held_out": exclude_boundary_held_out,
         "held_out_boundary_margin": held_out_boundary_margin,
         "enable_person_mask": enable_person_mask,

@@ -21,8 +21,11 @@ from main import CaptureManifest, build_capture_manifest, create_app  # noqa: E4
 from pipeline import (  # noqa: E402
     _aggregate_held_out_group,
     _classify_held_out_coverage,
+    _compute_bbox_alignment,
     _longest_jump_free_segment,
+    _read_colmap_mvs_array,
     _select_interior_views,
+    _write_train_only_patchmatch_cfg,
 )
 from spz_v2 import decode_and_verify_spz_v2, encode_gaussians_to_spz_v2  # noqa: E402
 
@@ -341,3 +344,74 @@ def test_classify_held_out_coverage_and_interior_view_selection() -> None:
 
     picks = _select_interior_views([10, 20, 30, 40, 50, 60], list(range(70)), count=3)
     assert len(picks) == 3 and 10 not in picks and 60 not in picks
+
+
+def test_mesh_method_default_and_mvs_helpers(tmp_path: Path) -> None:
+    # 1. Default mesh_method is colmap_mvs_tsdf; poisson_3dgs optional; unknown rejected
+    m_raw, _ = _make_frames_and_manifest()
+    parsed = CaptureManifest.model_validate(m_raw)
+    assert parsed.mesh_method == "colmap_mvs_tsdf"
+    assert parsed.mvs_max_image_size == 1200
+
+    m_leg = dict(m_raw, mesh_method="poisson_3dgs")
+    assert CaptureManifest.model_validate(m_leg).mesh_method == "poisson_3dgs"
+
+    app = create_app(workspace_root=tmp_path, runner=_fake_runner, require_lease=False)
+    cli = TestClient(app)
+    r_bad = cli.post("/v1/reconstruct", json={
+        "project_id": "p",
+        "idempotency_key": "k-bad-mesh",
+        "route": "route_d",
+        "source_manifest": dict(m_raw, mesh_method="unknown_method"),
+    })
+    assert r_bad.status_code == 422
+
+    # 2. _read_colmap_mvs_array parses <w>&<h>&<c>& + float32 payload
+    arr_gt = np.arange(12, dtype="<f4").reshape(3, 4)
+    bin_path = tmp_path / "img.jpg.geometric.bin"
+    bin_path.write_bytes(b"4&3&1&" + arr_gt.tobytes())
+    arr_read = _read_colmap_mvs_array(bin_path)
+    assert arr_read.shape == (3, 4)
+    assert np.allclose(arr_read, arr_gt)
+
+    # 3. _compute_bbox_alignment exact IoU=1.0 on identical clouds, <1.0 on shifted cloud
+    rng = np.random.default_rng(42)
+    cloud = rng.uniform(-1.0, 1.0, size=(2000, 3)).astype(np.float32)
+    same = _compute_bbox_alignment(cloud, cloud)
+    assert same["bbox_iou_3d"] == 1.0
+    assert same["centroid_shift_norm"] == 0.0
+    assert same["extent_ratio"] == 1.0
+
+    shifted = cloud + np.array([0.5, 0.0, 0.0], dtype=np.float32)
+    diff = _compute_bbox_alignment(shifted, cloud)
+    assert 0.4 < diff["bbox_iou_3d"] < 0.7
+    assert abs(diff["centroid_shift_norm"] - 0.5) < 0.05
+
+    # 4. _write_train_only_patchmatch_cfg excludes held-out frames from ref AND src lines
+    class _Pt2D:
+        def __init__(self, pid: int) -> None:
+            self.point3D_id = pid
+
+        def has_point3D(self) -> bool:
+            return self.point3D_id >= 0
+
+    class _Img:
+        def __init__(self, name: str, pids: list[int]) -> None:
+            self.name = name
+            self.has_pose = True
+            self.points2D = [_Pt2D(p) for p in pids]
+
+    class _Rec:
+        def __init__(self, imgs: dict[int, _Img]) -> None:
+            self.images = imgs
+
+    all_names = [f"f_{i:02d}.jpg" for i in range(10)]
+    rec = _Rec({i: _Img(nm, list(range(i * 3, i * 3 + 20))) for i, nm in enumerate(all_names)})
+    train_names = [nm for i, nm in enumerate(all_names) if i not in (2, 7)]
+    undist = tmp_path / "undist"
+    n_cfg = _write_train_only_patchmatch_cfg(undist, rec, train_names, top_k=4)
+    assert n_cfg == 8
+    pm_txt = (undist / "stereo" / "patch-match.cfg").read_text(encoding="utf-8")
+    fus_txt = (undist / "stereo" / "fusion.cfg").read_text(encoding="utf-8")
+    assert "f_02.jpg" not in pm_txt and "f_07.jpg" not in pm_txt
+    assert "f_02.jpg" not in fus_txt and "f_07.jpg" not in fus_txt
