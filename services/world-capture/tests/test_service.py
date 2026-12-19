@@ -17,8 +17,13 @@ SERVICE_DIR = Path(__file__).resolve().parents[1]
 if str(SERVICE_DIR) not in sys.path:
     sys.path.insert(0, str(SERVICE_DIR))
 
-from main import CaptureManifest, create_app  # noqa: E402
-from pipeline import _longest_jump_free_segment  # noqa: E402
+from main import CaptureManifest, build_capture_manifest, create_app  # noqa: E402
+from pipeline import (  # noqa: E402
+    _aggregate_held_out_group,
+    _classify_held_out_coverage,
+    _longest_jump_free_segment,
+    _select_interior_views,
+)
 from spz_v2 import decode_and_verify_spz_v2, encode_gaussians_to_spz_v2  # noqa: E402
 
 
@@ -263,3 +268,76 @@ def test_jump_free_segment_splits_glomap_translation_spikes() -> None:
     assert len(seg) == 12
     assert seg[0][0] == "f_04"
     assert seg[-1][0] == "f_15"
+
+
+def test_build_capture_manifest_excludes_boundary_by_default_and_configurable() -> None:
+    specs = [
+        {
+            "frame_id": f"img_{i:04d}",
+            "sha256": hashlib.sha256(f"f{i}".encode()).hexdigest(),
+            "path": f"frames/img_{i:04d}.jpg",
+            "timestamp_sec": i * 0.5,
+        }
+        for i in range(60)
+    ]
+    m_def = build_capture_manifest(specs, held_out_every=8, held_out_offset=0, held_out_boundary_margin=5)
+    assert m_def["exclude_boundary_held_out"] is True
+    held_def = [i for i, f in enumerate(m_def["frames"]) if f["held_out"]]
+    assert all(5 <= i < 55 for i in held_def), f"boundary frames leaked into default held_out: {held_def}"
+    assert len(held_def) >= 5
+    CaptureManifest.model_validate(m_def)
+
+    m_inc = build_capture_manifest(specs, held_out_every=8, held_out_offset=0, exclude_boundary_held_out=False)
+    assert m_inc["exclude_boundary_held_out"] is False
+    held_inc = [i for i, f in enumerate(m_inc["frames"]) if f["held_out"]]
+    assert 0 in held_inc and 56 in held_inc
+
+
+def test_classify_held_out_coverage_and_interior_view_selection() -> None:
+    class _Pt2D:
+        def __init__(self, pid: int) -> None:
+            self.point3D_id = pid
+
+        def has_point3D(self) -> bool:
+            return self.point3D_id >= 0
+
+    class _Img:
+        def __init__(self, name: str, pids: list[int]) -> None:
+            self.name = name
+            self.has_pose = True
+            self.points2D = [_Pt2D(p) for p in pids]
+
+    class _Rec:
+        def __init__(self, imgs: dict[int, _Img]) -> None:
+            self.images = imgs
+
+    names = [f"f_{i:03d}.jpg" for i in range(30)]
+    imgs = {}
+    for i, nm in enumerate(names):
+        # Sliding window of 50 shared 3D points across neighboring frames; break covisibility at i=15
+        if i == 15:
+            pids = list(range(9000, 9040))  # no shared points with neighbors -> unilateral_covisibility
+        else:
+            pids = list(range(i * 5, i * 5 + 60))
+        imgs[i] = _Img(nm, pids)
+
+    held_set = {"f_001.jpg", "f_008.jpg", "f_015.jpg", "f_020.jpg", "f_028.jpg"}
+    cov = _classify_held_out_coverage(_Rec(imgs), names, held_set, boundary_margin=5, min_covisible_each_side=3, min_shared_points=30)
+    assert cov["f_001.jpg"]["split"] == "extrapolated"
+    assert cov["f_001.jpg"]["split_reason"] == "trajectory_start_boundary"
+    assert cov["f_028.jpg"]["split"] == "extrapolated"
+    assert cov["f_028.jpg"]["split_reason"] == "trajectory_end_boundary"
+    assert cov["f_015.jpg"]["split"] == "extrapolated"
+    assert cov["f_015.jpg"]["split_reason"] == "unilateral_covisibility"
+    assert cov["f_008.jpg"]["split"] == "interpolated"
+    assert cov["f_020.jpg"]["split"] == "interpolated"
+
+    agg_int = _aggregate_held_out_group([
+        {"frame_id": "f_008.jpg", "psnr_raw_db": 26.0, "psnr_exp_db": 26.5, "ssim": 0.9, "lpips": 0.15, "empty_pixel_ratio": 0.0},
+        {"frame_id": "f_020.jpg", "psnr_raw_db": 28.0, "psnr_exp_db": 28.5, "ssim": 0.92, "lpips": 0.12, "empty_pixel_ratio": 0.0},
+    ])
+    assert agg_int["count"] == 2 and agg_int["mean_psnr_raw_db"] == 27.0
+    assert _aggregate_held_out_group([])["count"] == 0
+
+    picks = _select_interior_views([10, 20, 30, 40, 50, 60], list(range(70)), count=3)
+    assert len(picks) == 3 and 10 not in picks and 60 not in picks

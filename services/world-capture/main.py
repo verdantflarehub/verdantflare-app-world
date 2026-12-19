@@ -80,6 +80,8 @@ class CaptureManifest(BaseModel):
     scene_name: str = Field(default="real_capture", min_length=1, max_length=128)
     train_steps: int = Field(default=30000, ge=1500, le=30000)
     sfm_overlap: int = Field(default=25, ge=5, le=60)
+    exclude_boundary_held_out: bool = Field(default=True)
+    held_out_boundary_margin: int = Field(default=5, ge=0, le=50)
     enable_person_mask: bool = False
     enable_delighting: bool = False
     delight_methods: list[DelightMethod] = Field(
@@ -125,8 +127,61 @@ DELIVERABLES = {
         "publishable_directly": False,
         "note": "Raw Screened Poisson mesh draft from 3DGS expected depth; requires Blender cleanup before set-package publish",
     },
-    "capture_audit.json": "SfM submodel verification, train + held-out metrics, mesh overlay error, optional delighting metrics",
+    "capture_audit.json": "SfM submodel verification, train + interpolated/extrapolated held-out metrics, shaded mesh comparisons, optional delighting metrics",
 }
+
+
+def build_capture_manifest(
+    frames_spec: list[dict[str, Any]],
+    *,
+    scene_name: str = "real_capture",
+    train_steps: int = 30000,
+    sfm_overlap: int = 25,
+    held_out_every: int = 16,
+    held_out_offset: int = 8,
+    exclude_boundary_held_out: bool = True,
+    held_out_boundary_margin: int = 5,
+    enable_person_mask: bool = False,
+    enable_delighting: bool = False,
+    delight_sample_frame_ids: list[str] | None = None,
+    scale_hints: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build a CaptureManifest dict; excludes trajectory start/end boundary frames from held_out by default."""
+    n = len(frames_spec)
+    margin = held_out_boundary_margin if exclude_boundary_held_out else 0
+    frames_out: list[dict[str, Any]] = []
+    for idx, spec in enumerate(frames_spec):
+        if "held_out" in spec:
+            is_held = bool(spec["held_out"])
+            if exclude_boundary_held_out and (idx < margin or idx >= n - margin):
+                is_held = False
+        else:
+            in_interior = (idx >= margin) and (idx < n - margin)
+            is_held = in_interior and (held_out_every > 0 and (idx % held_out_every == held_out_offset % held_out_every))
+        frames_out.append({
+            "frame_id": spec["frame_id"],
+            "source": spec.get("source", "real_capture"),
+            "route": "route_d",
+            "purpose": spec.get("purpose", "reconstruction"),
+            "sha256": spec["sha256"],
+            "path": spec["path"],
+            "timestamp_sec": float(spec.get("timestamp_sec", 0.0)),
+            "held_out": is_held,
+        })
+    return {
+        "route": "route_d",
+        "units": "meters",
+        "scene_name": scene_name,
+        "train_steps": train_steps,
+        "sfm_overlap": sfm_overlap,
+        "exclude_boundary_held_out": exclude_boundary_held_out,
+        "held_out_boundary_margin": held_out_boundary_margin,
+        "enable_person_mask": enable_person_mask,
+        "enable_delighting": enable_delighting,
+        "delight_sample_frame_ids": list(delight_sample_frame_ids or []),
+        "scale_hints": list(scale_hints or []),
+        "frames": frames_out,
+    }
 
 
 def sha256_file(path: Path) -> str:

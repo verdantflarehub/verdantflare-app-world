@@ -207,6 +207,8 @@ def _run_sfm(
     held_out_names: set[str],
     overlap: int,
     masks_dir: Path | None,
+    exclude_boundary_held_out: bool = True,
+    boundary_margin: int = 5,
 ) -> tuple[Path, dict[str, Any], list[str], list[str], Any]:
     """D1: GLOMAP Global (with COLMAP incremental fallback) + largest jump-free single submodel."""
     import pycolmap
@@ -324,8 +326,18 @@ def _run_sfm(
     pycolmap.undistort_images(str(undist_dir), str(pruned_sparse), str(images_dir))
 
     # Write explicit held_out_list.txt so official gsplat simple_trainer splits train/val identically
-    held_in_seg: list[str] = chosen["held_in_seg"]
-    train_in_seg: list[str] = chosen["train_in_seg"]
+    held_in_seg: list[str] = list(chosen["held_in_seg"])
+    train_in_seg: list[str] = list(chosen["train_in_seg"])
+    seg_ordered = [n for n in ordered_names if n in keep_set]
+    demoted_boundary_held: list[str] = []
+    if exclude_boundary_held_out and boundary_margin > 0 and len(seg_ordered) > 2 * boundary_margin:
+        interior_set = set(seg_ordered[boundary_margin : len(seg_ordered) - boundary_margin])
+        interior_held = [n for n in held_in_seg if n in interior_set]
+        if len(interior_held) >= 5:
+            demoted_boundary_held = [n for n in held_in_seg if n not in interior_set]
+            held_in_seg = interior_held
+            held_in_seg_set = set(held_in_seg)
+            train_in_seg = [n for n in seg_ordered if n not in held_in_seg_set]
     (undist_dir / "held_out_list.txt").write_text("\n".join(held_in_seg) + "\n", encoding="utf-8")
 
     if masks_dir is not None and masks_dir.is_dir():
@@ -351,6 +363,7 @@ def _run_sfm(
         "train_frames_in_submodel": len(train_in_seg),
         "held_out_frames_in_submodel": len(held_in_seg),
         "excluded_held_out_frames": excluded_held,
+        "demoted_boundary_held_out_frames": demoted_boundary_held,
         "same_submodel_verified": True,
         "jumps_detected": chosen["seg_stats"]["jumps_detected"],
         "max_step_after_prune": chosen["seg_stats"]["max_step"],
@@ -488,6 +501,109 @@ def _ssim_np(a: np.ndarray, b: np.ndarray) -> float:
     return round(float(ssim(a, b, channel_axis=-1, data_range=1.0)), 4)
 
 
+def _classify_held_out_coverage(
+    undist_rec: Any,
+    ordered_names: list[str],
+    held_set: set[str],
+    boundary_margin: int = 5,
+    min_covisible_each_side: int = 3,
+    min_shared_points: int = 30,
+) -> dict[str, dict[str, Any]]:
+    """Classify each held-out frame into 'interpolated' vs 'extrapolated' using trajectory
+    bracketing and bidirectional SfM 3D-point covisibility with training frames.
+    """
+    pts_by_name: dict[str, set[int]] = {}
+    for im in undist_rec.images.values():
+        if not im.has_pose:
+            continue
+        p3d_ids = {int(p.point3D_id) for p in im.points2D if p.has_point3D()}
+        pts_by_name[im.name] = p3d_ids
+
+    surviving = [n for n in ordered_names if n in pts_by_name]
+    train_set = {n for n in surviving if n not in held_set}
+    pt_train_cnt: dict[int, int] = {}
+    for tn in train_set:
+        for pid in pts_by_name.get(tn, ()):
+            pt_train_cnt[pid] = pt_train_cnt.get(pid, 0) + 1
+
+    out: dict[str, dict[str, Any]] = {}
+    for pos, name in enumerate(surviving):
+        if name not in held_set:
+            continue
+        pts = pts_by_name.get(name, set())
+        train_before = sum(1 for i in range(pos) if surviving[i] in train_set)
+        train_after = sum(1 for i in range(pos + 1, len(surviving)) if surviving[i] in train_set)
+        cov_before = sum(
+            1
+            for i in range(pos)
+            if surviving[i] in train_set and len(pts & pts_by_name.get(surviving[i], set())) >= min_shared_points
+        )
+        cov_after = sum(
+            1
+            for i in range(pos + 1, len(surviving))
+            if surviving[i] in train_set and len(pts & pts_by_name.get(surviving[i], set())) >= min_shared_points
+        )
+        cov2_pts = sum(1 for pid in pts if pt_train_cnt.get(pid, 0) >= 2)
+
+        if train_before < boundary_margin:
+            split, reason = "extrapolated", "trajectory_start_boundary"
+        elif train_after < boundary_margin:
+            split, reason = "extrapolated", "trajectory_end_boundary"
+        elif cov_before < min_covisible_each_side or cov_after < min_covisible_each_side:
+            split, reason = "extrapolated", "unilateral_covisibility"
+        else:
+            split, reason = "interpolated", "bidirectional_train_coverage"
+
+        out[name] = {
+            "split": split,
+            "split_reason": reason,
+            "trajectory_pos": pos,
+            "trajectory_len": len(surviving),
+            "train_before_count": train_before,
+            "train_after_count": train_after,
+            "covisible_train_before": cov_before,
+            "covisible_train_after": cov_after,
+            "covisible_points3d_count": cov2_pts,
+        }
+    return out
+
+
+def _aggregate_held_out_group(views: list[dict[str, Any]]) -> dict[str, Any]:
+    if not views:
+        return {
+            "count": 0,
+            "frame_ids": [],
+            "mean_psnr_raw_db": None,
+            "mean_psnr_exp_db": None,
+            "median_psnr_db": None,
+            "max_psnr_db": None,
+            "mean_ssim": None,
+            "mean_lpips": None,
+            "max_empty_pixel_ratio": None,
+        }
+    raw_list = [v["psnr_raw_db"] for v in views]
+    exp_list = [v["psnr_exp_db"] for v in views]
+    agg: dict[str, Any] = {
+        "count": len(views),
+        "frame_ids": [v["frame_id"] for v in views],
+        "mean_psnr_raw_db": round(float(np.mean(raw_list)), 2),
+        "mean_psnr_exp_db": round(float(np.mean(exp_list)), 2),
+        "median_psnr_db": round(float(np.median(raw_list)), 2),
+        "max_psnr_db": round(float(np.max(raw_list)), 2),
+        "mean_ssim": round(float(np.mean([v["ssim"] for v in views])), 4),
+        "mean_lpips": round(float(np.mean([v["lpips"] for v in views])), 4),
+        "max_empty_pixel_ratio": max(v["empty_pixel_ratio"] for v in views),
+    }
+    static_raws = [v["static_psnr_raw_db"] for v in views if "static_psnr_raw_db" in v]
+    if static_raws:
+        agg["static_mean_psnr_raw_db"] = round(float(np.mean(static_raws)), 2)
+        agg["static_mean_psnr_exp_db"] = round(
+            float(np.mean([v["static_psnr_exp_db"] for v in views if "static_psnr_exp_db" in v])),
+            2,
+        )
+    return agg
+
+
 def _train_official_gsplat_and_eval(
     undist_dir: Path,
     work_dir: Path,
@@ -496,6 +612,7 @@ def _train_official_gsplat_and_eval(
     train_names: list[str],
     held_names: list[str],
     enable_person_mask: bool,
+    held_coverage: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     """D4: Run official gsplat v1.5.3 simple_trainer.py default + dual train/held-out eval + SPZ v2."""
     import torch
@@ -638,8 +755,19 @@ def _train_official_gsplat_and_eval(
         ssim_v = _ssim_np(pred, gt)
         lpips_v = _compute_lpips(pred, gt)
 
+        cov_info = (held_coverage or {}).get(img_name) or {
+            "split": "interpolated",
+            "split_reason": "unclassified",
+        }
         entry: dict[str, Any] = {
             "frame_id": img_name,
+            "split": cov_info["split"],
+            "split_reason": cov_info["split_reason"],
+            "train_before_count": cov_info.get("train_before_count"),
+            "train_after_count": cov_info.get("train_after_count"),
+            "covisible_train_before": cov_info.get("covisible_train_before"),
+            "covisible_train_after": cov_info.get("covisible_train_after"),
+            "covisible_points3d_count": cov_info.get("covisible_points3d_count"),
             "psnr_raw_db": psnr_raw,
             "psnr_exp_db": psnr_exp,
             "ssim": ssim_v,
@@ -706,6 +834,16 @@ def _train_official_gsplat_and_eval(
         held_metrics["static_mean_psnr_raw_db"] = round(float(np.mean(static_raws)), 2)
         held_metrics["static_mean_psnr_exp_db"] = round(float(np.mean([v["static_psnr_exp_db"] for v in held_per_view if "static_psnr_exp_db" in v])), 2)
 
+    interp_views = [v for v in held_per_view if v.get("split") == "interpolated"]
+    extrap_views = [v for v in held_per_view if v.get("split") != "interpolated"]
+    held_metrics["interpolated"] = _aggregate_held_out_group(interp_views)
+    held_metrics["extrapolated"] = _aggregate_held_out_group(extrap_views)
+
+    interp_frame_set = {v["frame_id"] for v in interp_views}
+    interp_held_indices = [
+        idx for idx in held_indices if os.path.basename(parser.image_names[idx]) in interp_frame_set
+    ]
+
     state = {
         "parser": parser,
         "means": means,
@@ -716,6 +854,7 @@ def _train_official_gsplat_and_eval(
         "sh_degree": sh_degree,
         "train_indices_all": train_indices_all,
         "held_indices": held_indices,
+        "interpolated_held_indices": interp_held_indices,
         "render_view": _render_view,
     }
     summary = {
@@ -731,8 +870,28 @@ def _train_official_gsplat_and_eval(
     return summary, cmp_files, state
 
 
+def _select_interior_views(interp_indices: list[int], train_indices: list[int], count: int = 3) -> list[int]:
+    """Select `count` evenly spaced interior views from interpolated held-out frames (never trajectory endpoints)."""
+    pool = list(interp_indices)
+    if len(pool) < count and len(train_indices) >= count + 6:
+        pool = list(train_indices[3:-3])
+    if len(pool) <= count:
+        return pool
+    if len(pool) >= count + 2:
+        # Avoid first/last element of pool when enough interior candidates exist
+        inner = pool[1:-1]
+    else:
+        inner = pool
+    if len(inner) <= count:
+        return inner
+    picks = [inner[int(round(i * (len(inner) - 1) / (count - 1)))] for i in range(count)]
+    return picks
+
+
 def _extract_poisson_mesh_and_overlays(state: dict[str, Any], out_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """D5: M2 3DGS Expected-Depth + Open3D Screened Poisson mesh draft (role=mesh_draft) + held-out overlay error."""
+    """D5: M2 3DGS Expected-Depth + camera-oriented Open3D Screened Poisson mesh draft (role=mesh_draft)
+    + side-by-side GT | Shaded Clay Mesh visual verification on 3 interpolated interior views.
+    """
     import cv2
     import open3d as o3d
     import trimesh
@@ -741,6 +900,7 @@ def _extract_poisson_mesh_and_overlays(state: dict[str, Any], out_dir: Path) -> 
     parser = state["parser"]
     train_indices = state["train_indices_all"]
     held_indices = state["held_indices"]
+    interp_held_indices = state.get("interpolated_held_indices") or held_indices
     render_view = state["render_view"]
 
     # Subsample up to 48 training views for expected-depth point cloud fusion
@@ -755,16 +915,16 @@ def _extract_poisson_mesh_and_overlays(state: dict[str, Any], out_dir: Path) -> 
         K = parser.Ks_dict[cam_id].astype(np.float64)
         fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
         h, w = depth.shape
-        # Stride 4px grid for fast clean fusion
+        # Stride 4px grid for clean fusion
         ys, xs = np.mgrid[0:h:4, 0:w:4]
         d = depth[ys, xs]
         a = alpha[ys, xs]
         c = rgb[ys, xs]
-        valid = (a > 0.7) & (d > 0.05) & np.isfinite(d)
+        valid = (a > 0.85) & (d > 0.1) & np.isfinite(d)
         if not np.any(valid):
             continue
         p90 = float(np.percentile(d[valid], 90))
-        valid &= d <= (p90 * 1.5)
+        valid &= d <= (p90 * 1.35)
         if not np.any(valid):
             continue
         xv = xs[valid].astype(np.float64)
@@ -792,31 +952,39 @@ def _extract_poisson_mesh_and_overlays(state: dict[str, Any], out_dir: Path) -> 
     diag = float(np.linalg.norm(bbox.get_extent()))
     voxel = max(diag / 450.0, 1e-4)
     pcd = pcd.voxel_down_sample(voxel_size=voxel)
+    # Preserve camera-facing view direction normals before PCA estimation to prevent sign flips
+    view_nrms = np.asarray(pcd.normals).copy()
     pcd.estimate_normals(search_param=o3d.geometry.KDTreeSearchParamHybrid(radius=voxel * 3.0, max_nn=30))
+    est_nrms = np.asarray(pcd.normals).copy()
+    flip = np.sum(est_nrms * view_nrms, axis=-1) < 0.0
+    est_nrms[flip] *= -1.0
+    pcd.normals = o3d.utility.Vector3dVector(est_nrms)
 
     mesh, densities = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(pcd, depth=9, linear_fit=False)
     dens = np.asarray(densities)
-    mesh.remove_vertices_by_mask(dens < np.quantile(dens, 0.03))
+    mesh.remove_vertices_by_mask(dens < np.quantile(dens, 0.08))
     if len(mesh.triangles) > 250000:
         mesh = mesh.simplify_quadric_decimation(250000)
     mesh.compute_vertex_normals()
 
     verts = np.asarray(mesh.vertices, dtype=np.float32)
     faces = np.asarray(mesh.triangles, dtype=np.int32)
+    vnormals = np.asarray(mesh.vertex_normals, dtype=np.float32)
     vcols = np.asarray(mesh.vertex_colors, dtype=np.float32) if mesh.has_vertex_colors() else None
     tm = trimesh.Trimesh(vertices=verts, faces=faces, vertex_colors=(vcols * 255).astype(np.uint8) if vcols is not None and len(vcols) == len(verts) else None)
     glb_path = out_dir / "scene_raw.glb"
     tm.export(str(glb_path))
 
-    # Raycast mesh onto up to 5 held-out views to measure edge misalignment & coverage
-    overlay_dir = out_dir / "mesh_overlays"
-    overlay_dir.mkdir(parents=True, exist_ok=True)
+    # Render Shaded Clay Mesh side-by-side with Real-Capture GT on 3 strictly interpolated interior views
+    shaded_dir = out_dir / "mesh_shaded_comparisons"
+    shaded_dir.mkdir(parents=True, exist_ok=True)
     scene_rc = o3d.t.geometry.RaycastingScene()
     tmesh = o3d.t.geometry.TriangleMesh.from_legacy(mesh)
     scene_rc.add_triangles(tmesh)
 
-    edge_errs: list[float] = []
     covs: list[float] = []
+    depth_rel_diffs: list[float] = []
+    shaded_views_audit: list[dict[str, Any]] = []
     out_files: list[dict[str, Any]] = [{
         "path": "scene_raw.glb",
         "role": "mesh_draft",
@@ -825,14 +993,22 @@ def _extract_poisson_mesh_and_overlays(state: dict[str, Any], out_dir: Path) -> 
         "sha256": _sha256_file(glb_path),
     }]
 
-    for k, idx in enumerate(held_indices[:5]):
+    selected_indices = _select_interior_views(interp_held_indices, train_indices, count=3)
+    # Studio clay lights in OpenCV camera frame (+X right, +Y down, +Z forward; camera looks along +Z so surface normals facing camera have -Z)
+    key_l = np.array([-0.32, -0.46, -0.83], dtype=np.float32)
+    key_l /= np.linalg.norm(key_l)
+    fill_l = np.array([0.48, -0.22, -0.85], dtype=np.float32)
+    fill_l /= np.linalg.norm(fill_l)
+
+    for idx in selected_indices:
         img_name = os.path.basename(parser.image_names[idx])
-        rgb, depth_gs, _, _ = render_view(idx)
+        gt_pil = Image.open(parser.image_paths[idx]).convert("RGB")
+        _, depth_gs, _, _ = render_view(idx)
         c2w = parser.camtoworlds[idx].astype(np.float32)
         cam_id = parser.camera_ids[idx]
         K = parser.Ks_dict[cam_id].astype(np.float32)
         h, w = depth_gs.shape
-        scale = min(1.0, 640.0 / max(w, h))
+        scale = min(1.0, 960.0 / max(w, h))
         rw, rh = max(64, int(round(w * scale))), max(64, int(round(h * scale)))
         Ks = K.copy()
         Ks[0, :] *= rw / float(w)
@@ -846,43 +1022,69 @@ def _extract_poisson_mesh_and_overlays(state: dict[str, Any], out_dir: Path) -> 
         )
         ans = scene_rc.cast_rays(rays)
         t_hit = ans["t_hit"].numpy()
-        hit_mask = np.isfinite(t_hit)
-        covs.append(float(hit_mask.mean()))
+        prim_ids = ans["primitive_ids"].numpy()
+        prim_uvs = ans["primitive_uvs"].numpy()
+        hit_mask = np.isfinite(t_hit) & (prim_ids < len(faces))
+        hit_cov = float(hit_mask.mean())
+        covs.append(hit_cov)
+
+        # Compute smooth barycentric normals -> clay diffuse render
+        clay = np.full((rh, rw, 3), np.array([24, 28, 36], dtype=np.uint8), dtype=np.uint8)
+        if np.any(hit_mask):
+            pids = prim_ids[hit_mask]
+            uvs = prim_uvs[hit_mask]
+            u = uvs[:, 0:1]
+            v = uvs[:, 1:2]
+            w0 = 1.0 - u - v
+            f_hit = faces[pids]
+            n_w = w0 * vnormals[f_hit[:, 0]] + u * vnormals[f_hit[:, 1]] + v * vnormals[f_hit[:, 2]]
+            n_w /= np.maximum(np.linalg.norm(n_w, axis=-1, keepdims=True), 1e-6)
+            # Transform world normal to camera frame
+            n_c = n_w @ c2w[:3, :3]
+            # Double-sided clay readability: orient hit normal toward camera (-Z in OpenCV cam frame)
+            back = n_c[:, 2] > 0.0
+            n_c[back] *= -1.0
+            nd_key = np.clip(np.sum(n_c * key_l[None, :], axis=-1), 0.0, 1.0)
+            nd_fill = np.clip(np.sum(n_c * fill_l[None, :], axis=-1), 0.0, 1.0)
+            hemi = 0.5 + 0.5 * np.clip(-n_c[:, 1], -1.0, 1.0)
+            lum = np.clip(0.16 + 0.14 * hemi + 0.56 * nd_key + 0.22 * nd_fill, 0.0, 1.0)
+            # Slight cool-neutral clay tint for crisp architectural relief
+            rgb_hit = np.stack([lum * 0.94, lum * 0.96, lum * 1.0], axis=-1)
+            clay[hit_mask] = np.clip(rgb_hit * 255.0, 0, 255).astype(np.uint8)
 
         d_gs_s = cv2.resize(depth_gs, (rw, rh), interpolation=cv2.INTER_LINEAR)
-        # Edge misalignment between 3DGS expected-depth edges and mesh depth edges
-        d_gs_norm = np.clip((d_gs_s / max(float(np.percentile(d_gs_s, 95)), 1e-4)) * 255.0, 0, 255).astype(np.uint8)
-        t_safe = np.where(hit_mask, t_hit, 0.0)
-        t_norm = np.clip((t_safe / max(float(np.percentile(t_safe[hit_mask], 95)) if hit_mask.any() else 1.0, 1e-4)) * 255.0, 0, 255).astype(np.uint8)
-        e_gs = cv2.Canny(d_gs_norm, 30, 90)
-        e_mesh = cv2.Canny(t_norm, 30, 90)
-        if np.any(e_gs > 0) and np.any(e_mesh > 0):
-            dt = cv2.distanceTransform((e_mesh == 0).astype(np.uint8), cv2.DIST_L2, 3)
-            err_px = float(np.median(dt[e_gs > 0])) * (w / float(rw))
-            edge_errs.append(err_px)
+        valid_d = hit_mask & (d_gs_s > 0.05) & np.isfinite(d_gs_s)
+        d_rel = float(np.median(np.abs(t_hit[valid_d] - d_gs_s[valid_d]) / d_gs_s[valid_d])) if np.any(valid_d) else 1.0
+        depth_rel_diffs.append(d_rel)
 
-        rgb_s = cv2.resize((rgb * 255).astype(np.uint8), (rw, rh))
-        ov = rgb_s.copy()
-        ov[e_mesh > 0] = [0, 255, 180]
-        rel_ov = f"mesh_overlays/overlay_{Path(img_name).stem}.png"
-        dst_ov = out_dir / rel_ov
-        Image.fromarray(ov).save(dst_ov, optimize=True)
+        gt_s = np.asarray(gt_pil.resize((rw, rh), Image.Resampling.LANCZOS), dtype=np.uint8)
+        side = np.concatenate([gt_s, clay], axis=1)
+        rel_cmp = f"mesh_shaded_comparisons/mesh_cmp_{Path(img_name).stem}.png"
+        dst_cmp = out_dir / rel_cmp
+        Image.fromarray(side).save(dst_cmp, optimize=True)
         out_files.append({
-            "path": rel_ov,
-            "role": "mesh_overlay",
+            "path": rel_cmp,
+            "role": "mesh_shaded_comparison",
             "mime": "image/png",
-            "size": dst_ov.stat().st_size,
-            "sha256": _sha256_file(dst_ov),
+            "size": dst_cmp.stat().st_size,
+            "sha256": _sha256_file(dst_cmp),
+        })
+        shaded_views_audit.append({
+            "frame_id": img_name,
+            "comparison_path": rel_cmp,
+            "hit_coverage_ratio": round(hit_cov, 4),
+            "median_depth_rel_diff": round(d_rel, 4),
         })
 
     mesh_audit = {
-        "method": "3dgs_expected_depth_screened_poisson",
+        "method": "3dgs_expected_depth_oriented_screened_poisson",
         "license": "Apache-2.0 + MIT",
         "role": "mesh_draft",
         "triangles": int(len(faces)),
         "glb_bytes": int(glb_path.stat().st_size),
         "coverage_ratio": round(float(np.mean(covs)) if covs else 0.0, 4),
-        "median_overlay_misalignment_px": round(float(np.median(edge_errs)) if edge_errs else 0.0, 2),
+        "median_depth_rel_diff": round(float(np.median(depth_rel_diffs)) if depth_rel_diffs else 1.0, 4),
+        "shaded_views": shaded_views_audit,
         "elapsed_sec": round(time.perf_counter() - t0, 2),
     }
     return mesh_audit, out_files
@@ -1188,10 +1390,20 @@ def run_capture_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str
                 held_out_names=held_out_names,
                 overlap=manifest.sfm_overlap,
                 masks_dir=masks_dir,
+                exclude_boundary_held_out=manifest.exclude_boundary_held_out,
+                boundary_margin=manifest.held_out_boundary_margin,
             )
 
             cam_ext_path = out_dir / "cameras_extrinsics.json"
             _export_cameras_extrinsics(undist_rec, set(held_names), cam_ext_path)
+
+            # Classify held-out frames into interpolated vs extrapolated by SfM training covisibility
+            held_coverage = _classify_held_out_coverage(
+                undist_rec=undist_rec,
+                ordered_names=ordered_names,
+                held_set=set(held_names),
+                boundary_margin=manifest.held_out_boundary_margin,
+            )
 
             # Stage D2: metric scale calibration
             scale_audit = _calibrate_metric_scale(undist_rec, [h.model_dump() for h in manifest.scale_hints])
@@ -1205,6 +1417,7 @@ def run_capture_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str
                 train_names=train_names,
                 held_names=held_names,
                 enable_person_mask=manifest.enable_person_mask,
+                held_coverage=held_coverage,
             )
 
             # Stage D5: M2 Mesh draft (Screened Poisson -> scene_raw.glb) + overlays
