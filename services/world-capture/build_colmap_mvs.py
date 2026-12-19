@@ -90,6 +90,7 @@ def patch_colmap_mvs_only(colmap_root: Path, cli_src: Path) -> None:
     shutil.copy2(cli_src, colmap_root / "src" / "colmap" / "colmap_mvs_cli.cc")
     cm_txt += (
         "\n# [permissive-mvs] Standalone CUDA MVS CLI\n"
+        "find_package(Boost REQUIRED COMPONENTS filesystem thread)\n"
         "COLMAP_ADD_EXECUTABLE(\n"
         "    NAME colmap_mvs_cli\n"
         "    SRCS colmap_mvs_cli.cc\n"
@@ -98,6 +99,8 @@ def patch_colmap_mvs_only(colmap_root: Path, cli_src: Path) -> None:
         "        colmap_mvs\n"
         "        colmap_scene\n"
         "        colmap_util\n"
+        "        Boost::filesystem\n"
+        "        Boost::thread\n"
         ")\n"
         "set_target_properties(colmap_mvs_cli PROPERTIES OUTPUT_NAME colmap-mvs)\n"
     )
