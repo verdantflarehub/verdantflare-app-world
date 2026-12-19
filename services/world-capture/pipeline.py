@@ -1253,9 +1253,9 @@ def _extract_colmap_mvs_tsdf_mesh(
         raise RuntimeError(f"COLMAP_MVS_BIN_MISSING: {colmap_mvs_bin}")
 
     with _VRAMTracker(interval=0.25) as d5_vram:
-        views_cfg = _write_train_only_patchmatch_cfg(undist_dir, undist_rec, train_names, top_k=20)
+        views_cfg = _write_train_only_patchmatch_cfg(undist_dir, undist_rec, train_names, top_k=10)
 
-        # 1. CUDA PatchMatch Stereo (photometric + geometric consistency pass)
+        # 1. CUDA PatchMatch Stereo (photometric + geometric consistency pass; window_step=2 for ~4x speedup)
         t_pm = time.perf_counter()
         pm_cmd = [
             str(colmap_mvs_bin),
@@ -1263,9 +1263,9 @@ def _extract_colmap_mvs_tsdf_mesh(
             "--workspace_path", str(undist_dir),
             "--max_image_size", str(max_image_size),
             "--window_radius", "5",
-            "--window_step", "1",
+            "--window_step", "2",
             "--num_samples", "15",
-            "--num_iterations", "5",
+            "--num_iterations", "4",
             "--geom_consistency", "1",
             "--filter", "1",
             "--filter_min_ncc", "0.1",

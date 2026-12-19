@@ -351,7 +351,7 @@ def test_mesh_method_default_and_mvs_helpers(tmp_path: Path) -> None:
     m_raw, _ = _make_frames_and_manifest()
     parsed = CaptureManifest.model_validate(m_raw)
     assert parsed.mesh_method == "colmap_mvs_tsdf"
-    assert parsed.mvs_max_image_size == 1200
+    assert parsed.mvs_max_image_size == 960
 
     m_leg = dict(m_raw, mesh_method="poisson_3dgs")
     assert CaptureManifest.model_validate(m_leg).mesh_method == "poisson_3dgs"

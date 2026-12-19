@@ -86,7 +86,7 @@ class CaptureManifest(BaseModel):
     train_steps: int = Field(default=30000, ge=1500, le=30000)
     sfm_overlap: int = Field(default=25, ge=5, le=60)
     mesh_method: MeshMethod = "colmap_mvs_tsdf"
-    mvs_max_image_size: int = Field(default=1200, ge=320, le=2048)
+    mvs_max_image_size: int = Field(default=960, ge=320, le=2048)
     exclude_boundary_held_out: bool = Field(default=True)
     held_out_boundary_margin: int = Field(default=5, ge=0, le=50)
     enable_person_mask: bool = False
@@ -145,7 +145,7 @@ def build_capture_manifest(
     train_steps: int = 30000,
     sfm_overlap: int = 25,
     mesh_method: MeshMethod = "colmap_mvs_tsdf",
-    mvs_max_image_size: int = 1200,
+    mvs_max_image_size: int = 960,
     held_out_every: int = 16,
     held_out_offset: int = 8,
     exclude_boundary_held_out: bool = True,
@@ -369,7 +369,7 @@ def _default_capture_runner(manifest: CaptureManifest, inputs_dir: Path, out_dir
         kwargs["start_new_session"] = True
     proc = subprocess.Popen(cmd, **kwargs)
     try:
-        rc = proc.wait(timeout=2400)
+        rc = proc.wait(timeout=3000)
     except subprocess.TimeoutExpired:
         if os.name != "nt":
             try:
