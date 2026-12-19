@@ -1543,9 +1543,9 @@ def _extract_colmap_mvs_tsdf_mesh(
             if int(np.sum(in_box)) < 256:
                 continue
 
-            rgb_im = np.asarray(rgb_pil.resize((dw, dh), Image.Resampling.BILINEAR), dtype=np.uint8)
+            rgb_im = np.asarray(rgb_pil.resize((dw, dh), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
             depth_t = o3d.t.geometry.Image(o3c.Tensor(np.ascontiguousarray(d_clean[:, :, None]), dtype=o3c.float32, device=tsdf_dev))
-            color_t = o3d.t.geometry.Image(o3c.Tensor(np.ascontiguousarray(rgb_im), dtype=o3c.uint8, device=tsdf_dev))
+            color_t = o3d.t.geometry.Image(o3c.Tensor(np.ascontiguousarray(rgb_im), dtype=o3c.float32, device=tsdf_dev))
             K_t = o3c.Tensor(np.ascontiguousarray(K, dtype=np.float64), dtype=o3c.float64, device=tsdf_dev)
             w2c_t = o3c.Tensor(np.ascontiguousarray(np.linalg.inv(c2w), dtype=np.float64), dtype=o3c.float64, device=tsdf_dev)
 

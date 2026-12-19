@@ -17,7 +17,7 @@ vbg=o3d.t.geometry.VoxelBlockGrid(('tsdf','weight','color'),(o3c.float32,o3c.flo
 K=o3c.Tensor(np.array([[120.,0.,80.],[0.,120.,60.],[0.,0.,1.]],dtype=np.float64),device=dev); \
 E=o3c.Tensor(np.eye(4,dtype=np.float64),device=dev); \
 d=o3d.t.geometry.Image(o3c.Tensor(np.full((120,160,1),1.5,dtype=np.float32),device=dev)); \
-c=o3d.t.geometry.Image(o3c.Tensor(np.full((120,160,3),180,dtype=np.uint8),device=dev)); \
+c=o3d.t.geometry.Image(o3c.Tensor(np.full((120,160,3),0.7,dtype=np.float32),device=dev)); \
 bc=vbg.compute_unique_block_coordinates(d,K,E,1.0,3.0,4.0); \
 vbg.integrate(bc,d,c,K,K,E,1.0,3.0,4.0); \
 m=vbg.extract_triangle_mesh(weight_threshold=0.5).to_legacy(); \
