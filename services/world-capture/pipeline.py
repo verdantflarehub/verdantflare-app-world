@@ -913,12 +913,15 @@ def _write_train_only_patchmatch_cfg(
     undist_dir: Path,
     undist_rec: Any,
     train_names: list[str],
-    top_k: int = 20,
-) -> int:
-    """Write training-only stereo/patch-match.cfg & stereo/fusion.cfg using SfM covisibility.
+    top_k: int = 12,
+    max_ref_views: int = 72,
+) -> dict[str, Any]:
+    """Write parallax-aware, training-only stereo/patch-match.cfg & stereo/fusion.cfg.
 
-    Excludes held-out frames completely from both reference and source views so
-    held-out mesh comparisons remain 100% unseen test views.
+    Uses COLMAP's triangulation-angle weighting (preferring 3–35 deg stereo parallax
+    rather than near-zero-baseline adjacent video frames) and spatial keyframe
+    subsampling so PatchMatch produces dense real-depth maps on 4–5 fps video walkthroughs
+    while keeping held-out frames 100% unseen.
     """
     train_set = set(train_names)
     name_to_im = {im.name: im for im in undist_rec.images.values() if im.has_pose and im.name in train_set}
@@ -926,19 +929,65 @@ def _write_train_only_patchmatch_cfg(
     if len(ordered_train) < 2:
         raise RuntimeError(f"MVS_INSUFFICIENT_TRAIN_IMAGES: {len(ordered_train)}")
 
-    # Build point3D_id -> set of training image names for fast covisibility ranking
-    pt_to_imgs: dict[int, list[str]] = {}
+    # Extract camera centers, sparse 3D points & per-image 3D point IDs
+    centers: dict[str, np.ndarray] = {}
     img_pts: dict[str, set[int]] = {}
+    pt_to_imgs: dict[int, list[str]] = {}
+    pt_xyz: dict[int, np.ndarray] = {}
+    if hasattr(undist_rec, "points3D"):
+        for pid, pt in undist_rec.points3D.items():
+            pt_xyz[int(pid)] = np.asarray(pt.xyz, dtype=np.float64)
+
+    sparse_z_samples: list[float] = []
     for n in ordered_train:
         im = name_to_im[n]
+        if hasattr(im, "projection_center"):
+            centers[n] = np.asarray(im.projection_center(), dtype=np.float64)
+        else:
+            centers[n] = np.zeros(3, dtype=np.float64)
+        pose = None
+        if hasattr(im, "cam_from_world"):
+            pose = im.cam_from_world() if callable(im.cam_from_world) else im.cam_from_world
+        R = np.asarray(pose.rotation.matrix(), dtype=np.float64) if pose is not None else None
+        t = np.asarray(pose.translation, dtype=np.float64) if pose is not None else None
         pids: set[int] = set()
         for p2d in im.points2D:
             if p2d.has_point3D():
                 pid = int(p2d.point3D_id)
                 pids.add(pid)
                 pt_to_imgs.setdefault(pid, []).append(n)
+                if R is not None and pid in pt_xyz:
+                    z = float((R @ pt_xyz[pid] + t)[2])
+                    if z > 1e-3 and np.isfinite(z):
+                        sparse_z_samples.append(z)
         img_pts[n] = pids
 
+    # Spatial keyframe subsampling along camera trajectory (keeps endpoints & evenly spaced path distance)
+    if len(ordered_train) <= max_ref_views:
+        ref_names = list(ordered_train)
+    else:
+        c_arr = np.stack([centers[n] for n in ordered_train], axis=0)
+        seg_d = np.linalg.norm(np.diff(c_arr, axis=0), axis=1)
+        cum_d = np.concatenate([[0.0], np.cumsum(seg_d)])
+        total_d = float(cum_d[-1])
+        if total_d > 1e-5:
+            targets = np.linspace(0.0, total_d, max_ref_views)
+            chosen_idx: list[int] = []
+            used: set[int] = set()
+            for td in targets:
+                idx = int(np.argmin(np.abs(cum_d - td)))
+                while idx in used and idx + 1 < len(ordered_train):
+                    idx += 1
+                if idx not in used:
+                    used.add(idx)
+                    chosen_idx.append(idx)
+            ref_names = [ordered_train[i] for i in sorted(chosen_idx)]
+        else:
+            step = np.linspace(0, len(ordered_train) - 1, max_ref_views)
+            ref_names = [ordered_train[int(round(i))] for i in step]
+
+    # Pre-index ref_names for fast source filtering (prefer other keyframes so geom consistency pairs exist!)
+    ref_set = set(ref_names)
     stereo_dir = undist_dir / "stereo"
     (stereo_dir / "depth_maps").mkdir(parents=True, exist_ok=True)
     (stereo_dir / "normal_maps").mkdir(parents=True, exist_ok=True)
@@ -946,31 +995,91 @@ def _write_train_only_patchmatch_cfg(
 
     pm_lines: list[str] = []
     fusion_lines: list[str] = []
-    for pos, ref_name in enumerate(ordered_train):
-        counts: dict[str, int] = {}
+    chosen_parallax_degs: list[float] = []
+
+    for pos, ref_name in enumerate(ref_names):
+        c0 = centers[ref_name]
+        # Count shared 3D points with OTHER reference keyframes (required for geometric consistency!)
+        counts: dict[str, list[int]] = {}
         for pid in img_pts[ref_name]:
             for other in pt_to_imgs[pid]:
-                if other != ref_name:
-                    counts[other] = counts.get(other, 0) + 1
-        ranked = [k for k, _ in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:top_k]]
-        if len(ranked) < min(6, len(ordered_train) - 1):
-            # Supplement with nearest chronological training neighbors
+                if other != ref_name and other in ref_set:
+                    counts.setdefault(other, []).append(pid)
+
+        scored: list[tuple[float, float, int, str]] = []
+        for other, shared_pids in counts.items():
+            if len(shared_pids) < 12:
+                continue
+            c1 = centers[other]
+            if pt_xyz:
+                sample_pids = shared_pids[:: max(1, len(shared_pids) // 120)][:120]
+                pts = np.stack([pt_xyz[p] for p in sample_pids if p in pt_xyz], axis=0)
+                if len(pts) >= 5:
+                    v0 = pts - c0[None, :]
+                    v0 /= np.maximum(np.linalg.norm(v0, axis=-1, keepdims=True), 1e-8)
+                    v1 = pts - c1[None, :]
+                    v1 /= np.maximum(np.linalg.norm(v1, axis=-1, keepdims=True), 1e-8)
+                    angs = np.degrees(np.arccos(np.clip(np.sum(v0 * v1, axis=-1), -1.0, 1.0)))
+                    med_ang = float(np.median(angs))
+                    # COLMAP triangulation-angle Gaussian preference centered around 6–25 deg
+                    # Strongly penalize near-zero baseline (<1.5 deg) frames that break stereo triangulation
+                    ang_w = np.where(
+                        angs < 5.0,
+                        np.exp(-0.5 * ((angs - 5.0) / 1.5) ** 2),
+                        np.exp(-0.5 * ((angs - 5.0) / 18.0) ** 2),
+                    )
+                    score = float(np.sum(ang_w)) * (len(shared_pids) / float(len(pts)))
+                    if med_ang < 1.2:
+                        score *= 0.05
+                    elif med_ang > 55.0:
+                        score *= 0.1
+                else:
+                    med_ang = 5.0
+                    score = float(len(shared_pids))
+            else:
+                med_ang = 5.0
+                score = float(len(shared_pids))
+            scored.append((score, med_ang, len(shared_pids), other))
+
+        scored.sort(key=lambda x: (-x[0], -x[2], x[3]))
+        ranked_entries = scored[:top_k]
+        ranked = [x[3] for x in ranked_entries]
+        if ranked_entries:
+            chosen_parallax_degs.extend(x[1] for x in ranked_entries)
+
+        if len(ranked) < min(4, len(ref_names) - 1):
             neighbors = sorted(
-                (abs(j - pos), ordered_train[j])
-                for j in range(len(ordered_train))
-                if j != pos and ordered_train[j] not in ranked
+                (abs(j - pos), ref_names[j])
+                for j in range(len(ref_names))
+                if j != pos and ref_names[j] not in ranked
             )
             for _, nb in neighbors:
                 ranked.append(nb)
-                if len(ranked) >= min(top_k, len(ordered_train) - 1):
+                if len(ranked) >= min(top_k, len(ref_names) - 1):
                     break
+
         pm_lines.append(ref_name)
         pm_lines.append(", ".join(ranked))
         fusion_lines.append(ref_name)
 
     (stereo_dir / "patch-match.cfg").write_text("\n".join(pm_lines) + "\n", encoding="utf-8")
     (stereo_dir / "fusion.cfg").write_text("\n".join(fusion_lines) + "\n", encoding="utf-8")
-    return len(ordered_train)
+
+    z_arr = np.asarray(sparse_z_samples, dtype=np.float64) if sparse_z_samples else np.array([], dtype=np.float64)
+    sparse_z_p01 = float(np.percentile(z_arr, 1)) if z_arr.size >= 20 else -1.0
+    sparse_z_p50 = float(np.percentile(z_arr, 50)) if z_arr.size >= 20 else -1.0
+    sparse_z_p99 = float(np.percentile(z_arr, 99)) if z_arr.size >= 20 else -1.0
+
+    return {
+        "ref_names": ref_names,
+        "ref_views_configured": len(ref_names),
+        "total_train_views": len(ordered_train),
+        "median_source_parallax_deg": round(float(np.median(chosen_parallax_degs)), 2) if chosen_parallax_degs else 0.0,
+        "p90_source_parallax_deg": round(float(np.percentile(chosen_parallax_degs, 90)), 2) if chosen_parallax_degs else 0.0,
+        "sparse_z_p01": round(sparse_z_p01, 4),
+        "sparse_z_p50": round(sparse_z_p50, 4),
+        "sparse_z_p99": round(sparse_z_p99, 4),
+    }
 
 
 def _compute_bbox_alignment(mesh_verts: np.ndarray, gs_means_core: np.ndarray) -> dict[str, Any]:
@@ -1253,9 +1362,10 @@ def _extract_colmap_mvs_tsdf_mesh(
         raise RuntimeError(f"COLMAP_MVS_BIN_MISSING: {colmap_mvs_bin}")
 
     with _VRAMTracker(interval=0.25) as d5_vram:
-        views_cfg = _write_train_only_patchmatch_cfg(undist_dir, undist_rec, train_names, top_k=10)
+        cfg_meta = _write_train_only_patchmatch_cfg(undist_dir, undist_rec, train_names, top_k=12, max_ref_views=72)
+        ref_names = cfg_meta["ref_names"]
 
-        # 1. CUDA PatchMatch Stereo (photometric + geometric consistency pass; window_step=2 for ~4x speedup)
+        # 1. CUDA PatchMatch Stereo (parallax-selected keyframes + realistic SfM depth bounds)
         t_pm = time.perf_counter()
         pm_cmd = [
             str(colmap_mvs_bin),
@@ -1265,16 +1375,20 @@ def _extract_colmap_mvs_tsdf_mesh(
             "--window_radius", "5",
             "--window_step", "2",
             "--num_samples", "15",
-            "--num_iterations", "4",
+            "--num_iterations", "5",
             "--geom_consistency", "1",
             "--filter", "1",
             "--filter_min_ncc", "0.1",
-            "--filter_min_triangulation_angle", "3.0",
+            "--filter_min_triangulation_angle", "1.5",
             "--filter_min_num_consistent", "2",
-            "--filter_geom_consistency_max_cost", "1.0",
+            "--filter_geom_consistency_max_cost", "1.5",
             "--cache_size", "8.0",
             "--gpu_index", "0",
         ]
+        if cfg_meta["sparse_z_p01"] > 0.0 and cfg_meta["sparse_z_p99"] > cfg_meta["sparse_z_p01"]:
+            pm_dmin = max(0.05, cfg_meta["sparse_z_p01"] * 0.45)
+            pm_dmax = cfg_meta["sparse_z_p99"] * 1.45
+            pm_cmd.extend(["--depth_min", f"{pm_dmin:.4f}", "--depth_max", f"{pm_dmax:.4f}"])
         pm_proc = subprocess.run(pm_cmd, capture_output=True, text=True)
         if pm_proc.returncode != 0:
             tail = (pm_proc.stderr or pm_proc.stdout or "")[-1000:].strip()
@@ -1291,10 +1405,10 @@ def _extract_colmap_mvs_tsdf_mesh(
             "--output_path", str(fused_ply),
             "--input_type", "geometric",
             "--max_image_size", str(max_image_size),
-            "--min_num_pixels", "5",
+            "--min_num_pixels", "3",
             "--max_reproj_error", "2.0",
-            "--max_depth_error", "0.01",
-            "--max_normal_error", "10.0",
+            "--max_depth_error", "0.02",
+            "--max_normal_error", "15.0",
             "--cache_size", "8.0",
         ]
         masks_root = undist_dir / "masks"
@@ -1318,10 +1432,10 @@ def _extract_colmap_mvs_tsdf_mesh(
         image_lookup = gs_ctx["image_lookup"]
         depth_dir = undist_dir / "stereo" / "depth_maps"
 
-        # Compute robust SfM core bounding box in normalized coordinates
+        # Compute robust SfM core bounding box (p01..p99) in normalized coordinates
         if len(sfm_pts_norm) >= 20:
-            sfm_min = np.percentile(sfm_pts_norm, 5, axis=0)
-            sfm_max = np.percentile(sfm_pts_norm, 95, axis=0)
+            sfm_min = np.percentile(sfm_pts_norm, 1, axis=0)
+            sfm_max = np.percentile(sfm_pts_norm, 99, axis=0)
         else:
             cam_centers = np.stack([v["c2w"][:3, 3] for v in image_lookup.values()], axis=0)
             sfm_min = np.min(cam_centers, axis=0) - 1.0
@@ -1331,10 +1445,11 @@ def _extract_colmap_mvs_tsdf_mesh(
         clip_min = sfm_min - pad
         clip_max = sfm_max + pad
 
-        # Pass 1: gather global depth quantiles across training geometric depth maps
+        # Pass 1: gather global depth quantiles across keyframe geometric depth maps
         valid_entries: list[tuple[str, Path, dict[str, Any]]] = []
         depth_samples: list[np.ndarray] = []
-        for n in train_names:
+        geo_valid_ratios: list[float] = []
+        for n in ref_names:
             meta = image_lookup.get(n)
             if meta is None:
                 continue
@@ -1346,6 +1461,7 @@ def _extract_colmap_mvs_tsdf_mesh(
             d_raw = _read_colmap_mvs_array(dpath)
             d_norm = d_raw * norm_scale
             pos = d_norm[(d_norm > 0.02) & np.isfinite(d_norm)]
+            geo_valid_ratios.append(float(pos.size) / max(float(d_norm.size), 1.0))
             if pos.size < 256:
                 continue
             valid_entries.append((n, dpath, meta))
@@ -1357,14 +1473,15 @@ def _extract_colmap_mvs_tsdf_mesh(
 
         all_d = np.concatenate(depth_samples, axis=0)
         p01 = float(np.percentile(all_d, 1))
-        p90 = float(np.percentile(all_d, 90))
+        p50 = float(np.percentile(all_d, 50))
+        p95 = float(np.percentile(all_d, 95))
         depth_min = max(0.05, p01 * 0.5)
-        depth_max = min(p90 * 1.15, sfm_core_diag * 1.35)
+        depth_max = min(p95 * 1.20, sfm_core_diag * 1.45)
         if depth_max <= depth_min + 0.1:
             depth_max = depth_min + max(1.0, sfm_core_diag)
 
-        voxel_length = float(np.clip(sfm_core_diag / 380.0, 0.005, 0.05))
-        sdf_trunc = voxel_length * 4.0
+        voxel_length = float(np.clip(sfm_core_diag / 360.0, 0.008, 0.06))
+        sdf_trunc = voxel_length * 4.5
 
         volume = o3d.pipelines.integration.ScalableTSDFVolume(
             voxel_length=voxel_length,
@@ -1389,12 +1506,14 @@ def _extract_colmap_mvs_tsdf_mesh(
                 continue
 
             # Per-view upper quantile guard against residual sky/horizon spikes
-            p92_v = float(np.percentile(d_norm[valid], 92))
-            valid &= d_norm <= (p92_v * 1.10)
+            p95_v = float(np.percentile(d_norm[valid], 95))
+            valid &= d_norm <= (p95_v * 1.15)
 
+            rgb_pil = Image.open(meta["image_path"]).convert("RGB")
+            actual_w, actual_h = rgb_pil.size
             K = meta["K"].copy()
-            K[0, :] *= dw / float(meta["orig_w"])
-            K[1, :] *= dh / float(meta["orig_h"])
+            K[0, :] *= dw / float(actual_w)
+            K[1, :] *= dh / float(actual_h)
             c2w = meta["c2w"]
 
             # Frustum + SfM core AABB clipping in world coordinates
@@ -1410,7 +1529,7 @@ def _extract_colmap_mvs_tsdf_mesh(
             if int(np.sum(in_box)) < 256:
                 continue
 
-            rgb_im = np.asarray(Image.open(meta["image_path"]).convert("RGB").resize((dw, dh), Image.Resampling.BILINEAR), dtype=np.uint8)
+            rgb_im = np.asarray(rgb_pil.resize((dw, dh), Image.Resampling.BILINEAR), dtype=np.uint8)
             color_o3d = o3d.geometry.Image(np.ascontiguousarray(rgb_im))
             depth_o3d = o3d.geometry.Image(np.ascontiguousarray(d_clean))
             rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
@@ -1471,6 +1590,71 @@ def _extract_colmap_mvs_tsdf_mesh(
             out_dir=out_dir,
         )
 
+        # 4. Project COLMAP fused.ply back onto first interior view to verify MVS-to-GT & 3DGS alignment
+        fused_proj_stats: dict[str, Any] = {}
+        if fused_ply.is_file() and fused_points > 0 and gs_ctx["alignment_views"]:
+            try:
+                pcd_f = o3d.io.read_point_cloud(str(fused_ply))
+                pts_c = np.asarray(pcd_f.points, dtype=np.float64)
+                cols_c = np.asarray(pcd_f.colors, dtype=np.float32) if pcd_f.has_colors() else None
+                if len(pts_c) > 0:
+                    T_norm = gs_ctx["transform"]
+                    pts_n = (pts_c @ T_norm[:3, :3].T) + T_norm[:3, 3][None, :]
+                    v0 = gs_ctx["alignment_views"][0]
+                    gt_pil0 = Image.open(v0["image_path"]).convert("RGB")
+                    d_gs0 = v0["depth_gs"]
+                    h0, w0 = d_gs0.shape
+                    sc0 = min(1.0, 960.0 / max(w0, h0))
+                    rw0, rh0 = max(64, int(round(w0 * sc0))), max(64, int(round(h0 * sc0)))
+                    K0 = v0["K"].astype(np.float64).copy()
+                    K0[0, :] *= rw0 / float(w0)
+                    K0[1, :] *= rh0 / float(h0)
+                    w2c0 = np.linalg.inv(v0["c2w"].astype(np.float64))
+                    p_cam = (pts_n @ w2c0[:3, :3].T) + w2c0[:3, 3][None, :]
+                    in_front = p_cam[:, 2] > 0.05
+                    p_cam = p_cam[in_front]
+                    c_keep = cols_c[in_front] if cols_c is not None and len(cols_c) == len(pts_c) else None
+                    us = np.round(K0[0, 0] * p_cam[:, 0] / p_cam[:, 2] + K0[0, 2]).astype(np.int32)
+                    vs = np.round(K0[1, 1] * p_cam[:, 1] / p_cam[:, 2] + K0[1, 2]).astype(np.int32)
+                    in_img = (us >= 0) & (us < rw0) & (vs >= 0) & (vs < rh0)
+                    us, vs, zs = us[in_img], vs[in_img], p_cam[in_img, 2]
+                    c_keep = c_keep[in_img] if c_keep is not None else None
+                    # Z-buffer splat (far-to-near sort)
+                    order = np.argsort(-zs)
+                    canvas = np.full((rh0, rw0, 3), np.array([24, 28, 36], dtype=np.uint8), dtype=np.uint8)
+                    zbuf = np.full((rh0, rw0), np.inf, dtype=np.float32)
+                    us_o, vs_o, zs_o = us[order], vs[order], zs[order]
+                    if c_keep is not None:
+                        rgb_u8 = np.clip(c_keep[order] * 255.0, 0, 255).astype(np.uint8)
+                    else:
+                        rgb_u8 = np.full((len(order), 3), 210, dtype=np.uint8)
+                    canvas[vs_o, us_o] = rgb_u8
+                    zbuf[vs_o, us_o] = zs_o.astype(np.float32)
+                    hit_f = np.isfinite(zbuf)
+                    d_gs_r = cv2.resize(d_gs0, (rw0, rh0), interpolation=cv2.INTER_LINEAR)
+                    vf = hit_f & (d_gs_r > 0.05) & np.isfinite(d_gs_r)
+                    f_rel = float(np.median(np.abs(zbuf[vf] - d_gs_r[vf]) / d_gs_r[vf])) if np.any(vf) else 1.0
+                    gt_r0 = np.asarray(gt_pil0.resize((rw0, rh0), Image.Resampling.LANCZOS), dtype=np.uint8)
+                    rel_fp = f"mesh_shaded_comparisons/fused_ply_proj_{Path(v0['frame_id']).stem}.png"
+                    dst_fp = out_dir / rel_fp
+                    Image.fromarray(np.concatenate([gt_r0, canvas], axis=1)).save(dst_fp, optimize=True)
+                    out_files.append({
+                        "path": rel_fp,
+                        "role": "mesh_shaded_comparison",
+                        "mime": "image/png",
+                        "size": dst_fp.stat().st_size,
+                        "sha256": _sha256_file(dst_fp),
+                    })
+                    fused_proj_stats = {
+                        "frame_id": v0["frame_id"],
+                        "comparison_path": rel_fp,
+                        "projected_points": int(len(us)),
+                        "pixel_hit_ratio": round(float(hit_f.mean()), 4),
+                        "median_depth_rel_diff_vs_3dgs": round(f_rel, 4),
+                    }
+            except Exception:
+                pass
+
     d5_peak_vram = round(float(d5_vram.peak_mib), 2)
     d5_elapsed = round(time.perf_counter() - t0, 2)
     mesh_audit = {
@@ -1479,7 +1663,13 @@ def _extract_colmap_mvs_tsdf_mesh(
         "role": "mesh_draft",
         **eval_summary,
         "mvs_stats": {
-            "train_views_configured": views_cfg,
+            "train_views_total": cfg_meta["total_train_views"],
+            "train_views_configured": cfg_meta["ref_views_configured"],
+            "median_source_parallax_deg": cfg_meta["median_source_parallax_deg"],
+            "p90_source_parallax_deg": cfg_meta["p90_source_parallax_deg"],
+            "sparse_z_p50_colmap": cfg_meta["sparse_z_p50"],
+            "geo_z_p50_norm": round(p50, 4),
+            "mean_geo_valid_ratio": round(float(np.mean(geo_valid_ratios)) if geo_valid_ratios else 0.0, 4),
             "valid_depth_maps": len(valid_entries),
             "integrated_views": integrated_views,
             "fused_ply_points": fused_points,
@@ -1494,6 +1684,7 @@ def _extract_colmap_mvs_tsdf_mesh(
             "patchmatch_elapsed_sec": pm_elapsed,
             "stereo_fusion_elapsed_sec": sf_elapsed,
             "tsdf_cleanup_elapsed_sec": tsdf_elapsed,
+            "fused_ply_projection": fused_proj_stats,
         },
         "d5_elapsed_sec": d5_elapsed,
         "elapsed_sec": d5_elapsed,

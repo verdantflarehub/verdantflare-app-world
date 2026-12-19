@@ -189,7 +189,7 @@ func WorldDLSS5Spec() OperatorSpec {
 func WorldCaptureSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "world-capture",
-		AppVersion:  "0.1.8",
+		AppVersion:  "0.1.9",
 		DisplayName: "World Capture Real-Capture",
 		Subtitle:    "实拍照片与视频 GLOMAP + 3DGS + 网格底稿重建算子应用（路线 D · 实验）。",
 		GPUCount:    1,

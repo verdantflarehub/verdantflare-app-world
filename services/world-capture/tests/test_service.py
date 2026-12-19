@@ -409,8 +409,8 @@ def test_mesh_method_default_and_mvs_helpers(tmp_path: Path) -> None:
     rec = _Rec({i: _Img(nm, list(range(i * 3, i * 3 + 20))) for i, nm in enumerate(all_names)})
     train_names = [nm for i, nm in enumerate(all_names) if i not in (2, 7)]
     undist = tmp_path / "undist"
-    n_cfg = _write_train_only_patchmatch_cfg(undist, rec, train_names, top_k=4)
-    assert n_cfg == 8
+    cfg_meta = _write_train_only_patchmatch_cfg(undist, rec, train_names, top_k=4)
+    assert cfg_meta["ref_views_configured"] == 8
     pm_txt = (undist / "stereo" / "patch-match.cfg").read_text(encoding="utf-8")
     fus_txt = (undist / "stereo" / "fusion.cfg").read_text(encoding="utf-8")
     assert "f_02.jpg" not in pm_txt and "f_07.jpg" not in pm_txt
