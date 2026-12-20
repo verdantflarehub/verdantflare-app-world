@@ -1888,8 +1888,8 @@ def _extract_colmap_mvs_tsdf_mesh(
             depth_max = depth_min + max(1.0, sfm_core_diag)
 
         # Anchor voxel resolution and plane scale to median scene depth (p50) when far outdoor points inflate core_diag
-        eff_scene_diag = float(min(sfm_core_diag, max(p50 * 3.8, 1.5)))
-        voxel_length = float(np.clip(eff_scene_diag / 300.0, 0.008, 0.035))
+        eff_scene_diag = float(min(sfm_core_diag, max(p50 * 4.2, 2.0)))
+        voxel_length = float(np.clip(eff_scene_diag / 240.0, 0.015, 0.045))
         trunc_mult = 5.0
         sdf_trunc = voxel_length * trunc_mult
 
@@ -1900,7 +1900,7 @@ def _extract_colmap_mvs_tsdf_mesh(
             attr_channels=((1,), (1,), (3,)),
             voxel_size=voxel_length,
             block_resolution=16,
-            block_count=150000,
+            block_count=60000,
             device=tsdf_dev,
         )
         vbg_filled = (
@@ -2067,6 +2067,8 @@ def _extract_colmap_mvs_tsdf_mesh(
             raise RuntimeError("TSDF_NO_INTEGRATED_VIEWS")
 
         mesh_mvs, raw_tris_mvs = _clean_tsdf_mesh(vbg_mvs, weight_threshold=2.0, fallback_min_tris=25000)
+        del vbg_mvs
+        gc.collect()
         tsdf_elapsed = round(time.perf_counter() - t_tsdf, 2)
 
         plane_fill_audit: dict[str, Any] = {"enabled": False}

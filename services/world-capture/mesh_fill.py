@@ -409,7 +409,7 @@ def extract_planes_and_fill_tsdf_holes(
         # Guard 1: subtract existing TSDF mesh (zero overlap / z-fighting)
         if mvs_has_tris:
             dists_mvs = scene_rc_mvs.compute_distance(
-                o3c.Tensor(cell_pts_3d.astype(np.float32), dtype=o3c.float32)
+                o3c.Tensor(np.ascontiguousarray(cell_pts_3d, dtype=np.float32), dtype=o3c.float32)
             ).numpy()
             keep_c = dists_mvs >= (0.75 * grid_step)
         else:
@@ -825,7 +825,7 @@ def fuse_mono_depth_remaining_holes(
         attr_channels=((1,), (1,), (3,)),
         voxel_size=voxel_length,
         block_resolution=16,
-        block_count=100000,
+        block_count=50000,
         device=tsdf_dev,
     )
 
@@ -891,6 +891,7 @@ def fuse_mono_depth_remaining_holes(
 
     # Pass B: fill ONLY remaining non-MVS, non-plane, non-sky, non-edge, MV-consistent pixels
     accepted_count = 0
+    mono_integrated_views = 0
     mono_fill_ratios: list[float] = []
     fit_rels: list[float] = []
     fit_corrs: list[float] = []
@@ -1026,9 +1027,16 @@ def fuse_mono_depth_remaining_holes(
             fb = vbg_mono.compute_unique_block_coordinates(depth_t, K_t, w2c_t, 1.0, float(dmax_v), trunc_mult)
             if len(fb) > 0:
                 vbg_mono.integrate(fb, depth_t, color_t, K_t, K_t, w2c_t, 1.0, float(dmax_v), trunc_mult)
+                mono_integrated_views += 1
 
     cal_cache.clear()
-    mono_mesh = vbg_mono.extract_triangle_mesh(weight_threshold=2.0).to_legacy()
+    mono_mesh = (
+        vbg_mono.extract_triangle_mesh(weight_threshold=2.0).to_legacy()
+        if mono_integrated_views > 0
+        else o3d.geometry.TriangleMesh()
+    )
+    del vbg_mono
+    gc.collect()
     if len(mono_mesh.triangles) > 0:
         mono_mesh.remove_degenerate_triangles()
         mono_mesh.remove_duplicated_triangles()
@@ -1038,7 +1046,7 @@ def fuse_mono_depth_remaining_holes(
         if pp_has_tris and len(mono_mesh.triangles) > 0:
             mv_v = np.asarray(mono_mesh.vertices, dtype=np.float32)
             mv_f = np.asarray(mono_mesh.triangles, dtype=np.int32)
-            centroids = (mv_v[mv_f[:, 0]] + mv_v[mv_f[:, 1]] + mv_v[mv_f[:, 2]]) / 3.0
+            centroids = np.ascontiguousarray((mv_v[mv_f[:, 0]] + mv_v[mv_f[:, 1]] + mv_v[mv_f[:, 2]]) / 3.0, dtype=np.float32)
             d_pp = scene_rc_pp.compute_distance(o3c.Tensor(centroids, dtype=o3c.float32)).numpy()
             overlap_mask = d_pp < (voxel_length * 1.2)
             if np.any(overlap_mask) and not np.all(overlap_mask):
