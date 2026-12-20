@@ -1887,7 +1887,9 @@ def _extract_colmap_mvs_tsdf_mesh(
         if depth_max <= depth_min + 0.1:
             depth_max = depth_min + max(1.0, sfm_core_diag)
 
-        voxel_length = float(np.clip(sfm_core_diag / 300.0, 0.008, 0.055))
+        # Anchor voxel resolution and plane scale to median scene depth (p50) when far outdoor points inflate core_diag
+        eff_scene_diag = float(min(sfm_core_diag, max(p50 * 3.8, 1.5)))
+        voxel_length = float(np.clip(eff_scene_diag / 300.0, 0.008, 0.035))
         trunc_mult = 5.0
         sdf_trunc = voxel_length * trunc_mult
 
@@ -1898,7 +1900,7 @@ def _extract_colmap_mvs_tsdf_mesh(
             attr_channels=((1,), (1,), (3,)),
             voxel_size=voxel_length,
             block_resolution=16,
-            block_count=100000,
+            block_count=150000,
             device=tsdf_dev,
         )
         vbg_filled = (
@@ -2096,7 +2098,7 @@ def _extract_colmap_mvs_tsdf_mesh(
                     mvs_mesh=mesh_mvs,
                     cam_c2ws=cam_c2ws_all,
                     mvs_views=mvs_views_cache,
-                    core_diag=sfm_core_diag,
+                    core_diag=eff_scene_diag,
                     voxel_length=voxel_length,
                     max_planes=int(p_opts.get("max_planes", 12)),
                     min_inliers=int(p_opts.get("min_inliers", 2500)),

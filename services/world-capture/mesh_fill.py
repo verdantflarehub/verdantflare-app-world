@@ -204,8 +204,8 @@ def extract_planes_and_fill_tsdf_holes(
     cam_h_med = float(np.median(cam_h))
     cam_h_max = float(np.max(cam_h))
 
-    dist_thr = float(np.clip(core_diag * distance_frac, 0.012, 0.08))
-    grid_step = float(np.clip(max(voxel_length * 1.5, core_diag / 140.0), 0.02, 0.08))
+    dist_thr = float(np.clip(core_diag * distance_frac, 0.012, 0.045))
+    grid_step = float(np.clip(max(voxel_length * 1.5, core_diag / 160.0), 0.018, 0.055))
     min_area_norm2 = float(min_area_frac * (core_diag ** 2))
 
     # Build BVH for exact distance-to-pure-MVS-TSDF queries
@@ -227,7 +227,7 @@ def extract_planes_and_fill_tsdf_holes(
         pts_work = np.asarray(pcd_ds.points, dtype=np.float64)
         nrms_work = np.asarray(pcd_ds.normals, dtype=np.float64) if pcd_ds.has_normals() else None
 
-    eff_min_inliers = int(min(min_inliers, max(200, len(pts_work) // 25))) if len(pts_work) < min_inliers * 4 else int(min_inliers)
+    eff_min_inliers = int(min(min_inliers, max(600, len(pts_work) // 80)))
 
     # Sample up to 24 evenly spaced MVS depth views for free-space carving
     carve_views = mvs_views
@@ -297,15 +297,13 @@ def extract_planes_and_fill_tsdf_holes(
         if nrms_work is not None:
             n_in = nrms_work[global_inliers]
             dots = np.abs(n_in @ n)
-            normal_coh = float(np.median(dots))
-            if normal_coh < 0.65:
-                reject_counts["low_normal_coherence"] += 1
-                continue
-            coh_mask = dots >= 0.60
-            if int(np.sum(coh_mask)) < eff_min_inliers:
+            coh_mask = dots >= 0.70
+            coh_ratio = float(np.mean(coh_mask))
+            if coh_ratio < 0.35 or int(np.sum(coh_mask)) < eff_min_inliers:
                 reject_counts["low_normal_coherence"] += 1
                 continue
             p_in = p_in[coh_mask]
+            normal_coh = float(np.median(dots[coh_mask]))
 
         # Gravity-based architectural classification
         up_cos = float(np.dot(n, up_dir))
@@ -709,7 +707,7 @@ def fit_affine_depth_ransac(
         corr = float(np.corrcoef(xs[final_in], ys[final_in])[0, 1])
         if not np.isfinite(corr):
             corr = 0.0
-    if inlier_ratio < 0.50:
+    if inlier_ratio < 0.40:
         return {
             "ok": False,
             "reason": "low_ransac_inlier_ratio",
