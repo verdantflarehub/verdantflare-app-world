@@ -88,7 +88,7 @@ class CaptureManifest(BaseModel):
     scene_name: str = Field(default="real_capture", min_length=1, max_length=128)
     train_steps: int = Field(default=30000, ge=1500, le=30000)
     sfm_overlap: int = Field(default=25, ge=5, le=60)
-    mesh_method: MeshMethod = "colmap_mvs_plane_mono_tsdf"
+    mesh_method: MeshMethod = "colmap_mvs_plane_fill_tsdf"
     mvs_max_image_size: int = Field(default=960, ge=320, le=2048)
     mvs_gs_fill_min_alpha: float = Field(default=0.95, ge=0.5, le=0.999)
     plane_fill_max_planes: int = Field(default=12, ge=1, le=32)
@@ -97,6 +97,7 @@ class CaptureManifest(BaseModel):
     plane_fill_distance_frac: float = Field(default=0.008, ge=0.002, le=0.03)
     plane_fill_allow_ceiling: bool = Field(default=True)
     plane_fill_preferred_view_stems: list[str] = Field(default_factory=list)
+    enable_mono_depth_fill: bool = Field(default=False)
     mono_fill_max_rel_residual: float = Field(default=0.12, ge=0.02, le=0.30)
     mono_fill_min_corr: float = Field(default=0.70, ge=0.30, le=0.99)
     mono_fill_denoising_steps: int = Field(default=4, ge=1, le=10)
@@ -157,7 +158,8 @@ def build_capture_manifest(
     scene_name: str = "real_capture",
     train_steps: int = 30000,
     sfm_overlap: int = 25,
-    mesh_method: MeshMethod = "colmap_mvs_tsdf",
+    mesh_method: MeshMethod = "colmap_mvs_plane_fill_tsdf",
+    enable_mono_depth_fill: bool = False,
     mvs_max_image_size: int = 960,
     held_out_every: int = 16,
     held_out_offset: int = 8,
@@ -197,6 +199,7 @@ def build_capture_manifest(
         "train_steps": train_steps,
         "sfm_overlap": sfm_overlap,
         "mesh_method": mesh_method,
+        "enable_mono_depth_fill": bool(enable_mono_depth_fill),
         "mvs_max_image_size": mvs_max_image_size,
         "exclude_boundary_held_out": exclude_boundary_held_out,
         "held_out_boundary_margin": held_out_boundary_margin,

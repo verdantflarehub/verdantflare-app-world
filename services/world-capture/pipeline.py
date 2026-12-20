@@ -1704,6 +1704,70 @@ def _render_shaded_mesh_and_alignment(
     return eval_summary, out_files
 
 
+def resolve_mesh_fill_flags(manifest: Any) -> dict[str, bool]:
+    """Resolve D5 mesh fill flags; Route D defaults to Pure MVS + RANSAC Plane Fill with mono fill OFF."""
+    method = str(getattr(manifest, "mesh_method", "colmap_mvs_plane_fill_tsdf"))
+    enable_gs_fill = method == "colmap_mvs_gs_fill_tsdf"
+    enable_plane_fill = method in ("colmap_mvs_plane_fill_tsdf", "colmap_mvs_plane_mono_tsdf")
+    explicit_mono = bool(getattr(manifest, "enable_mono_depth_fill", False))
+    enable_mono_fill = (method == "colmap_mvs_plane_mono_tsdf") or (explicit_mono and enable_plane_fill)
+    return {
+        "enable_gs_fill": enable_gs_fill,
+        "enable_plane_fill": enable_plane_fill,
+        "enable_mono_fill": enable_mono_fill,
+    }
+
+
+def _run_optional_mono_fill(
+    *,
+    enable_mono_fill: bool,
+    mvs_views_cache: list[dict[str, Any]],
+    plus_plane_mesh: Any,
+    fill_aabb_min: np.ndarray,
+    fill_aabb_max: np.ndarray,
+    depth_min: float,
+    depth_max: float,
+    voxel_length: float,
+    trunc_mult: float,
+    models_dir: Path | None,
+    mono_fill_opts: dict[str, Any] | None,
+) -> tuple[Any | None, dict[str, Any]]:
+    """Run optional Marigold Depth + UPerNet sky fill ONLY when explicitly enabled (zero model load when disabled)."""
+    if not enable_mono_fill:
+        return None, {"enabled": False}
+    from mesh_fill import fuse_mono_depth_remaining_holes, predict_marigold_depths, segment_sky_masks
+
+    mdir = models_dir or Path(os.environ.get("WORLD_CAPTURE_MODELS_DIR", "/models/world-capture"))
+    m_opts = mono_fill_opts or {}
+    view_img_map = {mv["frame_id"]: mv["image_path"] for mv in mvs_views_cache}
+    sky_masks, sky_sec = segment_sky_masks(view_img_map, mdir, dilate_px=11)
+    mono_depths, mono_pred_sec = predict_marigold_depths(
+        view_img_map,
+        mdir,
+        denoising_steps=int(m_opts.get("denoising_steps", 4)),
+        processing_resolution=768,
+    )
+    mono_mesh, mono_fill_audit = fuse_mono_depth_remaining_holes(
+        mvs_views=mvs_views_cache,
+        mono_depths=mono_depths,
+        sky_masks=sky_masks,
+        plus_plane_mesh=plus_plane_mesh,
+        fill_aabb_min=fill_aabb_min,
+        fill_aabb_max=fill_aabb_max,
+        depth_min=depth_min,
+        depth_max=depth_max,
+        voxel_length=voxel_length,
+        trunc_mult=trunc_mult,
+        max_rel_residual=float(m_opts.get("max_rel_residual", 0.12)),
+        min_corr=float(m_opts.get("min_corr", 0.70)),
+    )
+    mono_fill_audit["sky_seg_elapsed_sec"] = sky_sec
+    mono_fill_audit["marigold_predict_elapsed_sec"] = mono_pred_sec
+    mono_depths.clear()
+    sky_masks.clear()
+    return mono_mesh, mono_fill_audit
+
+
 def _extract_colmap_mvs_tsdf_mesh(
     undist_dir: Path,
     undist_rec: Any,
@@ -2110,36 +2174,19 @@ def _extract_colmap_mvs_tsdf_mesh(
                 )
 
             plus_plane_mesh, _ = build_combined_legacy_mesh(mesh_mvs, plane_patches, None)
-            mono_mesh = None
-            if enable_mono_fill:
-                mdir = models_dir or Path(os.environ.get("WORLD_CAPTURE_MODELS_DIR", "/models/world-capture"))
-                m_opts = mono_fill_opts or {}
-                view_img_map = {mv["frame_id"]: mv["image_path"] for mv in mvs_views_cache}
-                sky_masks, sky_sec = segment_sky_masks(view_img_map, mdir, dilate_px=11)
-                mono_depths, mono_pred_sec = predict_marigold_depths(
-                    view_img_map,
-                    mdir,
-                    denoising_steps=int(m_opts.get("denoising_steps", 4)),
-                    processing_resolution=768,
-                )
-                mono_mesh, mono_fill_audit = fuse_mono_depth_remaining_holes(
-                    mvs_views=mvs_views_cache,
-                    mono_depths=mono_depths,
-                    sky_masks=sky_masks,
-                    plus_plane_mesh=plus_plane_mesh,
-                    fill_aabb_min=fill_aabb_min,
-                    fill_aabb_max=fill_aabb_max,
-                    depth_min=depth_min,
-                    depth_max=depth_max,
-                    voxel_length=voxel_length,
-                    trunc_mult=trunc_mult,
-                    max_rel_residual=float(m_opts.get("max_rel_residual", 0.12)),
-                    min_corr=float(m_opts.get("min_corr", 0.70)),
-                )
-                mono_fill_audit["sky_seg_elapsed_sec"] = sky_sec
-                mono_fill_audit["marigold_predict_elapsed_sec"] = mono_pred_sec
-                mono_depths.clear()
-                sky_masks.clear()
+            mono_mesh, mono_fill_audit = _run_optional_mono_fill(
+                enable_mono_fill=enable_mono_fill,
+                mvs_views_cache=mvs_views_cache,
+                plus_plane_mesh=plus_plane_mesh,
+                fill_aabb_min=fill_aabb_min,
+                fill_aabb_max=fill_aabb_max,
+                depth_min=depth_min,
+                depth_max=depth_max,
+                voxel_length=voxel_length,
+                trunc_mult=trunc_mult,
+                models_dir=models_dir,
+                mono_fill_opts=mono_fill_opts,
+            )
 
             mvs_views_cache.clear()
             raw_tris_before_clean = raw_tris_mvs
@@ -2780,9 +2827,10 @@ def run_capture_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str
                 gc.collect()
                 torch.cuda.empty_cache()
             else:
-                enable_gs_fill = manifest.mesh_method == "colmap_mvs_gs_fill_tsdf"
-                enable_plane_fill = manifest.mesh_method in ("colmap_mvs_plane_fill_tsdf", "colmap_mvs_plane_mono_tsdf")
-                enable_mono_fill = manifest.mesh_method == "colmap_mvs_plane_mono_tsdf"
+                fill_flags = resolve_mesh_fill_flags(manifest)
+                enable_gs_fill = fill_flags["enable_gs_fill"]
+                enable_plane_fill = fill_flags["enable_plane_fill"]
+                enable_mono_fill = fill_flags["enable_mono_fill"]
                 pre_cfg_meta = None
                 gs_ref_depths_map = None
                 gs_render_sec = 0.0

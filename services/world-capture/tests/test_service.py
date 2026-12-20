@@ -25,8 +25,10 @@ from pipeline import (  # noqa: E402
     _fill_mvs_holes_with_gs_depth,
     _longest_jump_free_segment,
     _read_colmap_mvs_array,
+    _run_optional_mono_fill,
     _select_interior_views,
     _write_train_only_patchmatch_cfg,
+    resolve_mesh_fill_flags,
 )
 from spz_v2 import decode_and_verify_spz_v2, encode_gaussians_to_spz_v2  # noqa: E402
 
@@ -347,16 +349,102 @@ def test_classify_held_out_coverage_and_interior_view_selection() -> None:
     assert len(picks) == 3 and 10 not in picks and 60 not in picks
 
 
-def test_mesh_method_default_and_mvs_helpers(tmp_path: Path) -> None:
-    # 1. Default mesh_method is colmap_mvs_plane_mono_tsdf; pure MVS, plane-only, gs-fill & M2 optional; unknown rejected
+def test_mesh_method_default_and_mvs_helpers(tmp_path: Path, monkeypatch: Any) -> None:
+    # 1. Default mesh_method is colmap_mvs_plane_fill_tsdf (mono OFF by default); explicit opt-in enables mono
     m_raw, _ = _make_frames_and_manifest()
     parsed = CaptureManifest.model_validate(m_raw)
-    assert parsed.mesh_method == "colmap_mvs_plane_mono_tsdf"
+    assert parsed.mesh_method == "colmap_mvs_plane_fill_tsdf"
+    assert parsed.enable_mono_depth_fill is False
     assert parsed.mvs_max_image_size == 960
     assert parsed.mvs_gs_fill_min_alpha == 0.95
     assert parsed.mono_fill_max_rel_residual == 0.12
+    assert resolve_mesh_fill_flags(parsed) == {
+        "enable_gs_fill": False,
+        "enable_plane_fill": True,
+        "enable_mono_fill": False,
+    }
 
-    for valid_m in ("colmap_mvs_plane_fill_tsdf", "colmap_mvs_tsdf", "colmap_mvs_gs_fill_tsdf", "poisson_3dgs"):
+    # Explicit opt-in via boolean switch OR mesh_method="colmap_mvs_plane_mono_tsdf"
+    parsed_opt_flag = CaptureManifest.model_validate(dict(m_raw, enable_mono_depth_fill=True))
+    assert resolve_mesh_fill_flags(parsed_opt_flag) == {
+        "enable_gs_fill": False,
+        "enable_plane_fill": True,
+        "enable_mono_fill": True,
+    }
+    parsed_opt_method = CaptureManifest.model_validate(dict(m_raw, mesh_method="colmap_mvs_plane_mono_tsdf"))
+    assert resolve_mesh_fill_flags(parsed_opt_method) == {
+        "enable_gs_fill": False,
+        "enable_plane_fill": True,
+        "enable_mono_fill": True,
+    }
+
+    # Verify disabled mono path NEVER loads Marigold Depth or UPerNet; enabled path invokes both
+    import mesh_fill as mf_mod
+
+    called = {"sky": 0, "mono": 0, "fuse": 0}
+
+    def _boom_sky(*args: Any, **kwargs: Any) -> Any:
+        called["sky"] += 1
+        raise AssertionError("UPerNet sky model must NOT be loaded when mono fill is disabled")
+
+    def _boom_mono(*args: Any, **kwargs: Any) -> Any:
+        called["mono"] += 1
+        raise AssertionError("Marigold Depth must NOT be loaded when mono fill is disabled")
+
+    monkeypatch.setattr(mf_mod, "segment_sky_masks", _boom_sky)
+    monkeypatch.setattr(mf_mod, "predict_marigold_depths", _boom_mono)
+    mono_mesh_off, mono_audit_off = _run_optional_mono_fill(
+        enable_mono_fill=False,
+        mvs_views_cache=[],
+        plus_plane_mesh=None,
+        fill_aabb_min=np.zeros(3),
+        fill_aabb_max=np.ones(3),
+        depth_min=0.1,
+        depth_max=5.0,
+        voxel_length=0.02,
+        trunc_mult=5.0,
+        models_dir=tmp_path,
+        mono_fill_opts={},
+    )
+    assert mono_mesh_off is None
+    assert mono_audit_off == {"enabled": False}
+    assert called == {"sky": 0, "mono": 0, "fuse": 0}
+
+    def _stub_sky(view_map: Any, mdir: Any, dilate_px: int = 11) -> tuple[dict[str, Any], float]:
+        called["sky"] += 1
+        return {}, 0.12
+
+    def _stub_mono(view_map: Any, mdir: Any, denoising_steps: int = 4, processing_resolution: int = 768) -> tuple[dict[str, Any], float]:
+        called["mono"] += 1
+        return {}, 0.34
+
+    def _stub_fuse(**kwargs: Any) -> tuple[str, dict[str, Any]]:
+        called["fuse"] += 1
+        return "stub_mono_mesh", {"enabled": True, "patch_triangles": 42}
+
+    monkeypatch.setattr(mf_mod, "segment_sky_masks", _stub_sky)
+    monkeypatch.setattr(mf_mod, "predict_marigold_depths", _stub_mono)
+    monkeypatch.setattr(mf_mod, "fuse_mono_depth_remaining_holes", _stub_fuse)
+    mono_mesh_on, mono_audit_on = _run_optional_mono_fill(
+        enable_mono_fill=True,
+        mvs_views_cache=[],
+        plus_plane_mesh=None,
+        fill_aabb_min=np.zeros(3),
+        fill_aabb_max=np.ones(3),
+        depth_min=0.1,
+        depth_max=5.0,
+        voxel_length=0.02,
+        trunc_mult=5.0,
+        models_dir=tmp_path,
+        mono_fill_opts={"denoising_steps": 4},
+    )
+    assert mono_mesh_on == "stub_mono_mesh"
+    assert mono_audit_on["enabled"] is True
+    assert mono_audit_on["sky_seg_elapsed_sec"] == 0.12
+    assert mono_audit_on["marigold_predict_elapsed_sec"] == 0.34
+    assert called == {"sky": 1, "mono": 1, "fuse": 1}
+
+    for valid_m in ("colmap_mvs_plane_fill_tsdf", "colmap_mvs_plane_mono_tsdf", "colmap_mvs_tsdf", "colmap_mvs_gs_fill_tsdf", "poisson_3dgs"):
         assert CaptureManifest.model_validate(dict(m_raw, mesh_method=valid_m)).mesh_method == valid_m
 
     app = create_app(workspace_root=tmp_path, runner=_fake_runner, require_lease=False)
