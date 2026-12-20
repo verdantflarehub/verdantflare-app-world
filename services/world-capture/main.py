@@ -73,8 +73,10 @@ DelightMethod = Literal[
 ]
 
 MeshMethod = Literal[
-    "colmap_mvs_gs_fill_tsdf",
+    "colmap_mvs_plane_mono_tsdf",
+    "colmap_mvs_plane_fill_tsdf",
     "colmap_mvs_tsdf",
+    "colmap_mvs_gs_fill_tsdf",
     "poisson_3dgs",
 ]
 
@@ -86,9 +88,18 @@ class CaptureManifest(BaseModel):
     scene_name: str = Field(default="real_capture", min_length=1, max_length=128)
     train_steps: int = Field(default=30000, ge=1500, le=30000)
     sfm_overlap: int = Field(default=25, ge=5, le=60)
-    mesh_method: MeshMethod = "colmap_mvs_gs_fill_tsdf"
+    mesh_method: MeshMethod = "colmap_mvs_plane_mono_tsdf"
     mvs_max_image_size: int = Field(default=960, ge=320, le=2048)
     mvs_gs_fill_min_alpha: float = Field(default=0.95, ge=0.5, le=0.999)
+    plane_fill_max_planes: int = Field(default=12, ge=1, le=32)
+    plane_fill_min_inliers: int = Field(default=2500, ge=200, le=50000)
+    plane_fill_min_area_frac: float = Field(default=0.015, ge=0.002, le=0.25)
+    plane_fill_distance_frac: float = Field(default=0.008, ge=0.002, le=0.03)
+    plane_fill_allow_ceiling: bool = Field(default=True)
+    plane_fill_preferred_view_stems: list[str] = Field(default_factory=list)
+    mono_fill_max_rel_residual: float = Field(default=0.12, ge=0.02, le=0.30)
+    mono_fill_min_corr: float = Field(default=0.70, ge=0.30, le=0.99)
+    mono_fill_denoising_steps: int = Field(default=4, ge=1, le=10)
     exclude_boundary_held_out: bool = Field(default=True)
     held_out_boundary_margin: int = Field(default=5, ge=0, le=50)
     enable_person_mask: bool = False

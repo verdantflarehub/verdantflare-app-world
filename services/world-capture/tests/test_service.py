@@ -348,15 +348,16 @@ def test_classify_held_out_coverage_and_interior_view_selection() -> None:
 
 
 def test_mesh_method_default_and_mvs_helpers(tmp_path: Path) -> None:
-    # 1. Default mesh_method is colmap_mvs_gs_fill_tsdf; colmap_mvs_tsdf & poisson_3dgs optional; unknown rejected
+    # 1. Default mesh_method is colmap_mvs_plane_mono_tsdf; pure MVS, plane-only, gs-fill & M2 optional; unknown rejected
     m_raw, _ = _make_frames_and_manifest()
     parsed = CaptureManifest.model_validate(m_raw)
-    assert parsed.mesh_method == "colmap_mvs_gs_fill_tsdf"
+    assert parsed.mesh_method == "colmap_mvs_plane_mono_tsdf"
     assert parsed.mvs_max_image_size == 960
     assert parsed.mvs_gs_fill_min_alpha == 0.95
+    assert parsed.mono_fill_max_rel_residual == 0.12
 
-    assert CaptureManifest.model_validate(dict(m_raw, mesh_method="colmap_mvs_tsdf")).mesh_method == "colmap_mvs_tsdf"
-    assert CaptureManifest.model_validate(dict(m_raw, mesh_method="poisson_3dgs")).mesh_method == "poisson_3dgs"
+    for valid_m in ("colmap_mvs_plane_fill_tsdf", "colmap_mvs_tsdf", "colmap_mvs_gs_fill_tsdf", "poisson_3dgs"):
+        assert CaptureManifest.model_validate(dict(m_raw, mesh_method=valid_m)).mesh_method == valid_m
 
     app = create_app(workspace_root=tmp_path, runner=_fake_runner, require_lease=False)
     cli = TestClient(app)
@@ -505,3 +506,78 @@ def test_mvs_3dgs_hole_fill_guards_and_multiview_consistency() -> None:
     assert info_bad["rejected_reason"] == "scale_offset_inconsistent"
     assert not np.any(fill_bad)
     assert np.allclose(d_out_bad[:, :40], 2.0)
+
+
+def test_r6_gravity_ransac_affine_plane_fill_and_tagged_glb(tmp_path: Path) -> None:
+    from mesh_fill import (
+        estimate_gravity_up_dir,
+        export_tagged_glb_scene,
+        fit_affine_depth_ransac,
+    )
+
+    # 1. Gravity up-dir from OpenCV identity cameras is [0, -1, 0]
+    up = estimate_gravity_up_dir([np.eye(4, dtype=np.float64), np.eye(4, dtype=np.float64)])
+    assert np.allclose(up, np.array([0.0, -1.0, 0.0]), atol=1e-5)
+
+    # 2. RANSAC affine depth calibration recovers (a=2.5, b=0.8) despite 15% gross outliers
+    rng = np.random.default_rng(7)
+    d_mono = rng.uniform(0.1, 1.0, size=(60, 80)).astype(np.float32)
+    d_mvs = (2.5 * d_mono + 0.8 + rng.normal(0.0, 0.02, size=(60, 80))).astype(np.float32)
+    # Corrupt 15% with wild outliers
+    corrupt = rng.random((60, 80)) < 0.15
+    d_mvs[corrupt] = 18.0
+    fit = fit_affine_depth_ransac(d_mono, d_mvs, np.ones((60, 80), dtype=bool), inlier_rel_thr=0.12)
+    assert fit["ok"] is True
+    assert abs(fit["a"] - 2.5) < 0.15
+    assert abs(fit["b"] - 0.8) < 0.10
+    assert fit["rel_residual"] < 0.05
+    assert fit["corr"] > 0.70
+
+    # Negative correlation rejected
+    fit_neg = fit_affine_depth_ransac(d_mono, 5.0 - 2.0 * d_mono, np.ones((60, 80), dtype=bool))
+    assert fit_neg["ok"] is False
+
+    # 3. Preferred view stems respected by _select_interior_views
+    names = [f"frame_{i:05d}_img_{i:04d}.jpg" for i in range(40)]
+    picks = _select_interior_views(
+        [4, 8, 12, 16, 20, 24, 28, 32],
+        list(range(40)),
+        count=3,
+        preferred_stems=["img_0012", "img_0024", "img_0028"],
+        image_names=names,
+    )
+    assert picks == [12, 24, 28]
+
+    # 4. Blender-tagged multi-node GLB export preserves distinct node names (when trimesh installed)
+    try:
+        import trimesh  # type: ignore
+    except ImportError:
+        return
+    class _StubMesh:
+        def __init__(self, v: np.ndarray, f: np.ndarray) -> None:
+            self.vertices = v
+            self.triangles = f
+            self.vertex_colors = np.full((len(v), 3), 0.5, dtype=np.float32)
+
+        def has_vertex_colors(self) -> bool:
+            return True
+
+    v0 = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
+    f0 = np.array([[0, 1, 2]], dtype=np.int32)
+    n0 = np.array([[0, 0, 1], [0, 0, 1], [0, 0, 1]], dtype=np.float32)
+    glb = tmp_path / "tagged.glb"
+    counts = export_tagged_glb_scene(
+        mvs_mesh=_StubMesh(v0, f0),
+        plane_patches={
+            "floor": (v0 + 2.0, f0, n0),
+            "wall": (v0 + 4.0, f0, n0),
+            "ceiling": (np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.int32), np.zeros((0, 3), dtype=np.float32)),
+        },
+        mono_mesh=_StubMesh(v0 + 6.0, f0),
+        glb_path=glb,
+    )
+    assert counts["mvs_base"] == 1 and counts["plane_floor"] == 1 and counts["plane_wall"] == 1 and counts["mono_depth_fill"] == 1
+    loaded = trimesh.load(str(glb))
+    assert isinstance(loaded, trimesh.Scene)
+    node_names = set(loaded.graph.nodes_geometry)
+    assert {"mvs_tsdf_base", "plane_patch_floor", "plane_patch_wall", "mono_depth_patch"}.issubset(node_names)

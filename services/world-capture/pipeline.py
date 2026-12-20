@@ -870,13 +870,44 @@ def _train_official_gsplat_and_eval(
     return summary, cmp_files, state
 
 
-def _select_interior_views(interp_indices: list[int], train_indices: list[int], count: int = 3) -> list[int]:
-    """Select `count` evenly spaced interior views from interpolated held-out frames (never trajectory endpoints)."""
+def _select_interior_views(
+    interp_indices: list[int],
+    train_indices: list[int],
+    count: int = 3,
+    *,
+    preferred_stems: list[str] | None = None,
+    image_names: list[str] | None = None,
+) -> list[int]:
+    """Select `count` interior views from interpolated held-out frames (honoring preferred stems when present)."""
     pool = list(interp_indices)
     if len(pool) < count and len(train_indices) >= count + 6:
         pool = list(train_indices[3:-3])
     if len(pool) <= count:
         return pool
+    if preferred_stems and image_names:
+        picked: list[int] = []
+        used: set[int] = set()
+        for stem in preferred_stems:
+            for idx in pool:
+                if idx in used:
+                    continue
+                if stem in os.path.basename(image_names[idx]):
+                    picked.append(idx)
+                    used.add(idx)
+                    break
+            if len(picked) >= count:
+                return picked
+        # Fill remaining slots from evenly spaced interior pool
+        rem = [idx for idx in (pool[1:-1] if len(pool) >= count + 2 else pool) if idx not in used]
+        if rem:
+            need = count - len(picked)
+            if len(rem) <= need:
+                picked.extend(rem)
+            else:
+                for i in range(need):
+                    picked.append(rem[int(round(i * (len(rem) - 1) / max(need - 1, 1)))])
+        if len(picked) >= count:
+            return picked[:count]
     if len(pool) >= count + 2:
         # Avoid first/last element of pool when enough interior candidates exist
         inner = pool[1:-1]
@@ -1142,7 +1173,7 @@ def _compute_bbox_alignment(mesh_verts: np.ndarray, gs_means_core: np.ndarray) -
     }
 
 
-def _prepare_gs_alignment_ctx(state: dict[str, Any]) -> dict[str, Any]:
+def _prepare_gs_alignment_ctx(state: dict[str, Any], preferred_view_stems: list[str] | None = None) -> dict[str, Any]:
     """Snapshot CPU-only 3DGS alignment context (opaque core cloud + 3 interior views' depths) before freeing GPU tensors."""
     import torch
 
@@ -1161,7 +1192,13 @@ def _prepare_gs_alignment_ctx(state: dict[str, Any]) -> dict[str, Any]:
         stride = max(1, len(gs_means_core) // 200000)
         gs_means_core = gs_means_core[::stride]
 
-    selected_indices = _select_interior_views(interp_held_indices, train_indices, count=3)
+    selected_indices = _select_interior_views(
+        interp_held_indices,
+        train_indices,
+        count=3,
+        preferred_stems=preferred_view_stems,
+        image_names=list(parser.image_names),
+    )
     alignment_views: list[dict[str, Any]] = []
     for idx in selected_indices:
         img_name = os.path.basename(parser.image_names[idx])
@@ -1681,11 +1718,25 @@ def _extract_colmap_mvs_tsdf_mesh(
     gs_depth_render_elapsed: float = 0.0,
     gs_fill_min_alpha: float = 0.95,
     precomputed_cfg_meta: dict[str, Any] | None = None,
+    enable_plane_fill: bool = False,
+    enable_mono_fill: bool = False,
+    models_dir: Path | None = None,
+    plane_fill_opts: dict[str, Any] | None = None,
+    mono_fill_opts: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """D5 (default): CUDA COLMAP 4.2.1 PatchMatch MVS + optional strictly-gated 3DGS depth hole-fill + Bounded VoxelBlockGrid TSDF -> scene_raw.glb."""
+    """D5: CUDA COLMAP 4.2.1 PatchMatch MVS + Bounded TSDF + optional RANSAC Plane Fill + Marigold Mono Depth Fill."""
     import cv2
     import open3d as o3d
     import trimesh
+    from mesh_fill import (
+        build_combined_legacy_mesh,
+        export_tagged_glb_scene,
+        extract_planes_and_fill_tsdf_holes,
+        fuse_mono_depth_remaining_holes,
+        predict_marigold_depths,
+        render_staged_comparison_and_alignment,
+        segment_sky_masks,
+    )
 
     t0 = time.perf_counter()
     colmap_mvs_bin = Path(os.environ.get("WORLD_CAPTURE_COLMAP_MVS_BIN", "/opt/colmap-mvs/bin/colmap-mvs"))
@@ -1891,8 +1942,9 @@ def _extract_colmap_mvs_tsdf_mesh(
                     "w2c": np.linalg.inv(c2w_c),
                 }
 
-        # Pass 2: integrate pure MVS (vbg_mvs) and MVS+3DGS hole-fill (vbg_filled)
+        # Pass 2: integrate pure MVS (vbg_mvs) and optional 3DGS hole-fill (vbg_filled), caching MVS views for plane/mono stages
         integrated_views = 0
+        mvs_views_cache: list[dict[str, Any]] = []
         hole_fill_per_view: list[dict[str, Any]] = []
         agg_rejects: dict[str, int] = {
             "person_mask": 0,
@@ -1956,6 +2008,19 @@ def _extract_colmap_mvs_tsdf_mesh(
             if len(fb_mvs) > 0:
                 vbg_mvs.integrate(fb_mvs, depth_mvs_t, color_t, K_t, K_t, w2c_t, 1.0, depth_max_v, trunc_mult)
 
+            if enable_plane_fill or enable_mono_fill:
+                mvs_views_cache.append({
+                    "frame_id": n,
+                    "image_path": meta["image_path"],
+                    "d_mvs": d_mvs_clean,
+                    "static_mask": static_mask,
+                    "rgb_im": rgb_im,
+                    "K": K,
+                    "c2w": c2w,
+                    "w2c": np.linalg.inv(c2w),
+                    "cam_center": c2w[:3, 3].copy(),
+                })
+
             if vbg_filled is not None:
                 gs_cur = gs_view_cache[idx_e]
                 if gs_cur is not None:
@@ -2000,34 +2065,127 @@ def _extract_colmap_mvs_tsdf_mesh(
             raise RuntimeError("TSDF_NO_INTEGRATED_VIEWS")
 
         mesh_mvs, raw_tris_mvs = _clean_tsdf_mesh(vbg_mvs, weight_threshold=2.0, fallback_min_tris=25000)
-        if vbg_filled is not None:
-            mesh_final, raw_tris_before_clean = _clean_tsdf_mesh(vbg_filled, weight_threshold=2.0, fallback_min_tris=25000)
-            compare_mesh = mesh_mvs
-        else:
-            mesh_final = mesh_mvs
-            raw_tris_before_clean = raw_tris_mvs
-            compare_mesh = None
         tsdf_elapsed = round(time.perf_counter() - t_tsdf, 2)
 
-        verts = np.asarray(mesh_final.vertices, dtype=np.float32)
-        faces = np.asarray(mesh_final.triangles, dtype=np.int32)
-        vcols = np.asarray(mesh_final.vertex_colors, dtype=np.float32) if mesh_final.has_vertex_colors() else None
-        tm = trimesh.Trimesh(
-            vertices=verts,
-            faces=faces,
-            vertex_colors=(np.clip(vcols, 0.0, 1.0) * 255).astype(np.uint8) if vcols is not None and len(vcols) == len(verts) else None,
-        )
+        plane_fill_audit: dict[str, Any] = {"enabled": False}
+        mono_fill_audit: dict[str, Any] = {"enabled": False}
+        triangles_by_tag: dict[str, int] = {}
         glb_path = out_dir / "scene_raw.glb"
-        tm.export(str(glb_path))
 
-        eval_summary, out_files = _render_shaded_mesh_and_alignment(
-            mesh=mesh_final,
-            glb_path=glb_path,
-            alignment_views=gs_ctx["alignment_views"],
-            gs_means_core=gs_ctx["gs_means_core"],
-            out_dir=out_dir,
-            compare_mesh=compare_mesh,
-        )
+        if enable_plane_fill or enable_mono_fill:
+            plane_patches: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {
+                "floor": (np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.int32), np.zeros((0, 3), dtype=np.float32)),
+                "wall": (np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.int32), np.zeros((0, 3), dtype=np.float32)),
+                "ceiling": (np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.int32), np.zeros((0, 3), dtype=np.float32)),
+            }
+            if enable_plane_fill and fused_ply.is_file() and fused_points >= 200:
+                pcd_pf = o3d.io.read_point_cloud(str(fused_ply))
+                pts_pc = np.asarray(pcd_pf.points, dtype=np.float64)
+                nrms_pc = np.asarray(pcd_pf.normals, dtype=np.float64) if pcd_pf.has_normals() else None
+                T_norm_p = gs_ctx["transform"]
+                pts_pn = (pts_pc @ T_norm_p[:3, :3].T) + T_norm_p[:3, 3][None, :]
+                R_only = T_norm_p[:3, :3] / max(norm_scale, 1e-8)
+                nrms_pn = (nrms_pc @ R_only.T) if nrms_pc is not None and len(nrms_pc) == len(pts_pc) else None
+                if nrms_pn is not None:
+                    nrms_pn /= np.maximum(np.linalg.norm(nrms_pn, axis=-1, keepdims=True), 1e-8)
+                cam_c2ws_all = [v["c2w"] for v in image_lookup.values()]
+                p_opts = plane_fill_opts or {}
+                plane_patches, plane_fill_audit = extract_planes_and_fill_tsdf_holes(
+                    pts_norm=pts_pn,
+                    nrms_norm=nrms_pn,
+                    mvs_mesh=mesh_mvs,
+                    cam_c2ws=cam_c2ws_all,
+                    mvs_views=mvs_views_cache,
+                    core_diag=sfm_core_diag,
+                    voxel_length=voxel_length,
+                    max_planes=int(p_opts.get("max_planes", 12)),
+                    min_inliers=int(p_opts.get("min_inliers", 2500)),
+                    min_area_frac=float(p_opts.get("min_area_frac", 0.015)),
+                    distance_frac=float(p_opts.get("distance_frac", 0.008)),
+                    allow_ceiling=bool(p_opts.get("allow_ceiling", True)),
+                )
+
+            plus_plane_mesh, _ = build_combined_legacy_mesh(mesh_mvs, plane_patches, None)
+            mono_mesh = None
+            if enable_mono_fill:
+                mdir = models_dir or Path(os.environ.get("WORLD_CAPTURE_MODELS_DIR", "/models/world-capture"))
+                m_opts = mono_fill_opts or {}
+                view_img_map = {mv["frame_id"]: mv["image_path"] for mv in mvs_views_cache}
+                sky_masks, sky_sec = segment_sky_masks(view_img_map, mdir, dilate_px=11)
+                mono_depths, mono_pred_sec = predict_marigold_depths(
+                    view_img_map,
+                    mdir,
+                    denoising_steps=int(m_opts.get("denoising_steps", 4)),
+                    processing_resolution=768,
+                )
+                mono_mesh, mono_fill_audit = fuse_mono_depth_remaining_holes(
+                    mvs_views=mvs_views_cache,
+                    mono_depths=mono_depths,
+                    sky_masks=sky_masks,
+                    plus_plane_mesh=plus_plane_mesh,
+                    fill_aabb_min=fill_aabb_min,
+                    fill_aabb_max=fill_aabb_max,
+                    depth_min=depth_min,
+                    depth_max=depth_max,
+                    voxel_length=voxel_length,
+                    trunc_mult=trunc_mult,
+                    max_rel_residual=float(m_opts.get("max_rel_residual", 0.12)),
+                    min_corr=float(m_opts.get("min_corr", 0.70)),
+                )
+                mono_fill_audit["sky_seg_elapsed_sec"] = sky_sec
+                mono_fill_audit["marigold_predict_elapsed_sec"] = mono_pred_sec
+                mono_depths.clear()
+                sky_masks.clear()
+
+            mvs_views_cache.clear()
+            raw_tris_before_clean = raw_tris_mvs
+            triangles_by_tag = export_tagged_glb_scene(mesh_mvs, plane_patches, mono_mesh, glb_path)
+            eval_summary, out_files = render_staged_comparison_and_alignment(
+                mvs_mesh=mesh_mvs,
+                plane_patches=plane_patches,
+                mono_mesh=mono_mesh,
+                glb_path=glb_path,
+                alignment_views=gs_ctx["alignment_views"],
+                gs_means_core=gs_ctx["gs_means_core"],
+                out_dir=out_dir,
+                include_mono_panel=enable_mono_fill,
+                compute_bbox_fn=_compute_bbox_alignment,
+                sha256_fn=_sha256_file,
+            )
+            if plane_fill_audit.get("enabled"):
+                plane_fill_audit["coverage_before_fill"] = eval_summary["coverage_stages"]["pure_mvs"]
+                plane_fill_audit["coverage_after_fill"] = eval_summary["coverage_stages"]["plus_plane"]
+            if mono_fill_audit.get("enabled"):
+                mono_fill_audit["coverage_before_mono"] = eval_summary["coverage_stages"]["plus_plane"]
+                mono_fill_audit["coverage_after_mono"] = eval_summary["coverage_stages"]["plus_plane_mono"]
+        else:
+            mvs_views_cache.clear()
+            if vbg_filled is not None:
+                mesh_final, raw_tris_before_clean = _clean_tsdf_mesh(vbg_filled, weight_threshold=2.0, fallback_min_tris=25000)
+                compare_mesh = mesh_mvs
+            else:
+                mesh_final = mesh_mvs
+                raw_tris_before_clean = raw_tris_mvs
+                compare_mesh = None
+
+            verts = np.asarray(mesh_final.vertices, dtype=np.float32)
+            faces = np.asarray(mesh_final.triangles, dtype=np.int32)
+            vcols = np.asarray(mesh_final.vertex_colors, dtype=np.float32) if mesh_final.has_vertex_colors() else None
+            tm = trimesh.Trimesh(
+                vertices=verts,
+                faces=faces,
+                vertex_colors=(np.clip(vcols, 0.0, 1.0) * 255).astype(np.uint8) if vcols is not None and len(vcols) == len(verts) else None,
+            )
+            tm.export(str(glb_path))
+
+            eval_summary, out_files = _render_shaded_mesh_and_alignment(
+                mesh=mesh_final,
+                glb_path=glb_path,
+                alignment_views=gs_ctx["alignment_views"],
+                gs_means_core=gs_ctx["gs_means_core"],
+                out_dir=out_dir,
+                compare_mesh=compare_mesh,
+            )
 
         # 4. Project COLMAP fused.ply back onto first interior view to verify MVS-to-GT & 3DGS alignment
         fused_proj_stats: dict[str, Any] = {}
@@ -2116,11 +2274,30 @@ def _extract_colmap_mvs_tsdf_mesh(
             "coverage_after_fill": eval_summary.get("coverage_ratio", 0.0),
             "per_view": hole_fill_per_view,
         })
+    if enable_plane_fill and enable_mono_fill:
+        method_label = "colmap_mvs_plane_mono_bounded_tsdf"
+        lic_label = (
+            "BSD-3-Clause (COLMAP 4.2.1 MVS + SciPy) + Apache-2.0 (OpenImageIO 2.5 + OpenCV + Marigold code) "
+            "+ CreativeML Open RAIL++-M (marigold-depth-v1-1 weights) + MIT (Open3D + trimesh + openmmlab/upernet-convnext-small)"
+        )
+    elif enable_plane_fill:
+        method_label = "colmap_mvs_plane_fill_bounded_tsdf"
+        lic_label = "BSD-3-Clause (COLMAP 4.2.1 MVS + SciPy) + Apache-2.0 (OpenImageIO 2.5 + OpenCV) + MIT (Open3D + trimesh)"
+    elif vbg_filled is not None:
+        method_label = "colmap_mvs_gs_fill_bounded_tsdf"
+        lic_label = "BSD-3-Clause (COLMAP 4.2.1 MVS) + Apache-2.0 (OpenImageIO 2.5 + gsplat 1.5.3) + MIT (Open3D + trimesh)"
+    else:
+        method_label = "colmap_patchmatch_mvs_bounded_tsdf"
+        lic_label = "BSD-3-Clause (COLMAP 4.2.1 MVS) + Apache-2.0 (OpenImageIO 2.5) + MIT (Open3D + trimesh)"
+
     mesh_audit = {
-        "method": "colmap_mvs_gs_fill_bounded_tsdf" if vbg_filled is not None else "colmap_patchmatch_mvs_bounded_tsdf",
-        "license": "BSD-3-Clause (COLMAP 4.2.1 MVS) + Apache-2.0 (OpenImageIO 2.5 + gsplat 1.5.3) + MIT (Open3D + trimesh)",
+        "method": method_label,
+        "license": lic_label,
         "role": "mesh_draft",
         **eval_summary,
+        "triangles_by_tag": triangles_by_tag,
+        "plane_fill": plane_fill_audit,
+        "mono_depth_fill": mono_fill_audit,
         "hole_fill": hole_fill_audit,
         "mvs_stats": {
             "train_views_total": cfg_meta["total_train_views"],
@@ -2587,7 +2764,10 @@ def run_capture_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str
             )
 
             # Snapshot CPU-only 3DGS alignment context before freeing 3DGS GPU tensors
-            gs_ctx = _prepare_gs_alignment_ctx(gs_state)
+            gs_ctx = _prepare_gs_alignment_ctx(
+                gs_state,
+                preferred_view_stems=list(manifest.plane_fill_preferred_view_stems) if manifest.plane_fill_preferred_view_stems else None,
+            )
 
             if manifest.mesh_method == "poisson_3dgs":
                 # Optional legacy M2 comparison (disabled by default)
@@ -2597,6 +2777,8 @@ def run_capture_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str
                 torch.cuda.empty_cache()
             else:
                 enable_gs_fill = manifest.mesh_method == "colmap_mvs_gs_fill_tsdf"
+                enable_plane_fill = manifest.mesh_method in ("colmap_mvs_plane_fill_tsdf", "colmap_mvs_plane_mono_tsdf")
+                enable_mono_fill = manifest.mesh_method == "colmap_mvs_plane_mono_tsdf"
                 pre_cfg_meta = None
                 gs_ref_depths_map = None
                 gs_render_sec = 0.0
@@ -2627,6 +2809,21 @@ def run_capture_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str
                     gs_depth_render_elapsed=gs_render_sec,
                     gs_fill_min_alpha=manifest.mvs_gs_fill_min_alpha,
                     precomputed_cfg_meta=pre_cfg_meta,
+                    enable_plane_fill=enable_plane_fill,
+                    enable_mono_fill=enable_mono_fill,
+                    models_dir=models_dir,
+                    plane_fill_opts={
+                        "max_planes": manifest.plane_fill_max_planes,
+                        "min_inliers": manifest.plane_fill_min_inliers,
+                        "min_area_frac": manifest.plane_fill_min_area_frac,
+                        "distance_frac": manifest.plane_fill_distance_frac,
+                        "allow_ceiling": manifest.plane_fill_allow_ceiling,
+                    },
+                    mono_fill_opts={
+                        "max_rel_residual": manifest.mono_fill_max_rel_residual,
+                        "min_corr": manifest.mono_fill_min_corr,
+                        "denoising_steps": manifest.mono_fill_denoising_steps,
+                    },
                 )
 
             # Stage D6 (optional): offline commercial-allowed delighting
