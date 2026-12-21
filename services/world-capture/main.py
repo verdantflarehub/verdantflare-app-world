@@ -103,6 +103,7 @@ class CaptureManifest(BaseModel):
     mono_fill_denoising_steps: int = Field(default=4, ge=1, le=10)
     exclude_boundary_held_out: bool = Field(default=True)
     held_out_boundary_margin: int = Field(default=5, ge=0, le=50)
+    all_submodels: bool = False
     enable_person_mask: bool = False
     enable_delighting: bool = False
     delight_methods: list[DelightMethod] = Field(

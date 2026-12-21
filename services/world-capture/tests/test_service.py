@@ -733,3 +733,21 @@ def test_scene_camera_projects_exported_glb(tmp_path):
     fx, fy, cx, cy = cam["params"]
     pixels = xyz[:, :2] / xyz[:, 2:] * [fx, fy] + [cx, cy]
     np.testing.assert_allclose(pixels, [[320, 240], [420, 240], [320, 324]])
+
+
+def test_all_submodels_inventory(monkeypatch):
+    import pipeline
+    names = [str(i) for i in range(24)]
+    trajectory = [(name, i, np.array([i * .1 + (8 if i >= 12 else 0), 0, 0]))
+                  for i, name in enumerate(names)]
+    monkeypatch.setattr(pipeline, "_camera_centers_ordered", lambda rec, names: rec)
+    chosen = dict(recs={7: trajectory, 3: trajectory[:4]}, submodel_id=7,
+                  solver="glomap", keep_set=set(names[:12]))
+    rows = list(pipeline._inventory(chosen, names, set(names[::2])))
+    assert [(r["model"], len(r["indices"])) for r in rows] == [(3, 4), (7, 12), (7, 12)]
+    assert rows[0]["status"] == "insufficient_views"
+    assert [r["primary"] for r in rows] == [False, True, False]
+    assert all(r["registration"] == "unregistered" and r["scene_to_apartment"] is None for r in rows)
+    assert pipeline._longest_jump_free_segment(trajectory)[0] == trajectory[:12]
+    from main import CaptureManifest
+    assert CaptureManifest.model_fields["all_submodels"].default is False

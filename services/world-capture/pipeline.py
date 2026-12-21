@@ -100,10 +100,10 @@ def _camera_centers_ordered(rec: Any, ordered_names: list[str]) -> list[tuple[st
     return out
 
 
-def _longest_jump_free_segment(ordered: list[tuple[str, int, np.ndarray]]) -> tuple[list[tuple[str, int, np.ndarray]], dict[str, Any]]:
-    """Split camera trajectory at translation jumps > max(12 * median_step, 1.5) and keep longest contiguous segment."""
+def _jump_segments(ordered):
+    """Split registered cameras using the legacy translation threshold."""
     if len(ordered) <= 2:
-        return ordered, {"total_registered": len(ordered), "jumps_detected": 0, "max_step": 0.0, "median_step": 0.0}
+        return [ordered], 0, 0.0, 0.0
     steps = [float(np.linalg.norm(ordered[i + 1][2] - ordered[i][2])) for i in range(len(ordered) - 1)]
     pos_steps = [s for s in steps if s > 1e-6]
     med_step = float(statistics.median(pos_steps)) if pos_steps else 0.1
@@ -118,6 +118,13 @@ def _longest_jump_free_segment(ordered: list[tuple[str, int, np.ndarray]]) -> tu
         else:
             segments[-1].append(ordered[i + 1])
 
+    return segments, jumps, thresh, med_step
+
+
+def _longest_jump_free_segment(ordered: list[tuple[str, int, np.ndarray]]) -> tuple[list[tuple[str, int, np.ndarray]], dict[str, Any]]:
+    if len(ordered) <= 2:
+        return ordered, {"total_registered": len(ordered), "jumps_detected": 0, "max_step": 0.0, "median_step": 0.0}
+    segments, jumps, thresh, med_step = _jump_segments(ordered)
     best = max(segments, key=len)
     best_steps = [float(np.linalg.norm(best[i + 1][2] - best[i][2])) for i in range(len(best) - 1)]
     return best, {
@@ -209,7 +216,7 @@ def _run_sfm(
     masks_dir: Path | None,
     exclude_boundary_held_out: bool = True,
     boundary_margin: int = 5,
-) -> tuple[Path, dict[str, Any], list[str], list[str], Any]:
+) -> dict[str, Any]:
     """D1: GLOMAP Global (with COLMAP incremental fallback) + largest jump-free single submodel."""
     import pycolmap
 
@@ -262,6 +269,7 @@ def _run_sfm(
             "solver": name,
             "submodel_id": int(best_id),
             "submodel_count": len(recs),
+            "recs": recs,
             "rec": best_rec,
             "keep_set": keep_set,
             "held_in_seg": held_in_seg,
@@ -307,6 +315,16 @@ def _run_sfm(
                 if c_score > g_score:
                     chosen = colmap_cand
 
+    if chosen is None:
+        raise ValueError("SFM_SUBMODEL_INSUFFICIENT: solver=none train=0 held_out=0")
+    return chosen
+
+
+def _prepare_segment(chosen, images_dir, sfm_dir, ordered_names, held_out_names,
+                     masks_dir, exclude_boundary_held_out, boundary_margin, t0):
+    import pycolmap
+
+    sfm_dir.mkdir(parents=True, exist_ok=True)
     if chosen is None or len(chosen["train_in_seg"]) < 5 or len(chosen["held_in_seg"]) < 5:
         raise ValueError(
             f"SFM_SUBMODEL_INSUFFICIENT: solver={chosen['solver'] if chosen else 'none'} "
@@ -2799,7 +2817,7 @@ def run_capture_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str
                 mask_audit = _run_person_masks(images_dir, masks_dir, ordered_names, models_dir)
 
             # Stage D1: SfM (GLOMAP + COLMAP fallback + single submodel + jump audit)
-            undist_dir, sfm_audit, train_names, held_names, undist_rec = _run_sfm(
+            chosen = _run_sfm(
                 images_dir=images_dir,
                 sfm_dir=work_dir / "sfm",
                 ordered_names=ordered_names,
@@ -2810,200 +2828,12 @@ def run_capture_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str
                 boundary_margin=manifest.held_out_boundary_margin,
             )
 
-            cam_ext_path = out_dir / "cameras_extrinsics.json"
-
-            # Classify held-out frames into interpolated vs extrapolated by SfM training covisibility
-            held_coverage = _classify_held_out_coverage(
-                undist_rec=undist_rec,
-                ordered_names=ordered_names,
-                held_set=set(held_names),
-                boundary_margin=manifest.held_out_boundary_margin,
-            )
-
-            # Stage D2: metric scale calibration
-            scale_audit = _calibrate_metric_scale(undist_rec, [h.model_dump() for h in manifest.scale_hints])
-
-            # Stage D4: Official gsplat v1.5.3 simple_trainer + dual train/held-out eval + SPZ v2
-            gs_summary, cmp_files, gs_state = _train_official_gsplat_and_eval(
-                undist_dir=undist_dir,
-                work_dir=work_dir,
-                out_dir=out_dir,
-                train_steps=manifest.train_steps,
-                train_names=train_names,
-                held_names=held_names,
-                enable_person_mask=manifest.enable_person_mask,
-                held_coverage=held_coverage,
-            )
-
-            # Snapshot CPU-only 3DGS alignment context before freeing 3DGS GPU tensors
-            gs_ctx = _prepare_gs_alignment_ctx(
-                gs_state,
-                preferred_view_stems=list(manifest.plane_fill_preferred_view_stems) if manifest.plane_fill_preferred_view_stems else None,
-            )
-
-            world_transform = _export_cameras_extrinsics(
-                undist_rec, set(held_names), cam_ext_path, gs_ctx["transform"]
-            )
-            if manifest.mesh_method == "poisson_3dgs":
-                # Optional legacy M2 comparison (disabled by default)
-                mesh_audit, mesh_files = _extract_poisson_mesh_and_overlays(gs_state, gs_ctx, out_dir)
-                gs_state.clear()
-                gc.collect()
-                torch.cuda.empty_cache()
+            args = (manifest, images_dir, ordered_names, held_out_names, masks_dir,
+                    mask_audit, models_dir, vram)
+            if manifest.all_submodels:
+                result_doc = _run_all(chosen, out_dir, args, t0)
             else:
-                fill_flags = resolve_mesh_fill_flags(manifest)
-                enable_gs_fill = fill_flags["enable_gs_fill"]
-                enable_plane_fill = fill_flags["enable_plane_fill"]
-                enable_mono_fill = fill_flags["enable_mono_fill"]
-                pre_cfg_meta = None
-                gs_ref_depths_map = None
-                gs_render_sec = 0.0
-                if enable_gs_fill:
-                    pre_cfg_meta = _write_train_only_patchmatch_cfg(
-                        undist_dir, undist_rec, train_names, top_k=12, max_ref_views=72
-                    )
-                    gs_ref_depths_map, gs_render_sec = _render_gs_ref_depths_to_disk(
-                        gs_state,
-                        pre_cfg_meta["ref_names"],
-                        max_image_size=manifest.mvs_max_image_size,
-                        out_dir=work_dir / "gs_ref_depths",
-                    )
-                # Release 3DGS GPU tensors BEFORE Stage D5 so D5 VRAM peak is isolated and accurate
-                gs_state.clear()
-                gc.collect()
-                torch.cuda.empty_cache()
-                mesh_audit, mesh_files = _extract_colmap_mvs_tsdf_mesh(
-                    undist_dir=undist_dir,
-                    undist_rec=undist_rec,
-                    gs_ctx=gs_ctx,
-                    train_names=train_names,
-                    enable_person_mask=manifest.enable_person_mask,
-                    max_image_size=manifest.mvs_max_image_size,
-                    out_dir=out_dir,
-                    enable_gs_hole_fill=enable_gs_fill,
-                    gs_ref_depths_map=gs_ref_depths_map,
-                    gs_depth_render_elapsed=gs_render_sec,
-                    gs_fill_min_alpha=manifest.mvs_gs_fill_min_alpha,
-                    precomputed_cfg_meta=pre_cfg_meta,
-                    enable_plane_fill=enable_plane_fill,
-                    enable_mono_fill=enable_mono_fill,
-                    models_dir=models_dir,
-                    plane_fill_opts={
-                        "max_planes": manifest.plane_fill_max_planes,
-                        "min_inliers": manifest.plane_fill_min_inliers,
-                        "min_area_frac": manifest.plane_fill_min_area_frac,
-                        "distance_frac": manifest.plane_fill_distance_frac,
-                        "allow_ceiling": manifest.plane_fill_allow_ceiling,
-                    },
-                    mono_fill_opts={
-                        "max_rel_residual": manifest.mono_fill_max_rel_residual,
-                        "min_corr": manifest.mono_fill_min_corr,
-                        "denoising_steps": manifest.mono_fill_denoising_steps,
-                    },
-                )
-
-            # Stage D6 (optional): offline commercial-allowed delighting
-            delight_audit: dict[str, Any] = {"enabled": False}
-            delight_files: list[dict[str, Any]] = []
-            if manifest.enable_delighting:
-                sample_names = [n for n in held_names[:3]] if not manifest.delight_sample_frame_ids else [
-                    n for n in ordered_names if any(fid in n for fid in manifest.delight_sample_frame_ids)
-                ][:3]
-                if not sample_names:
-                    sample_names = ordered_names[:: max(1, len(ordered_names) // 3)][:3]
-                delight_audit, delight_files = _run_delighting(
-                    images_dir=images_dir,
-                    sample_names=sample_names,
-                    methods=list(manifest.delight_methods),
-                    models_dir=models_dir,
-                    out_dir=out_dir,
-                )
-
-        peak_vram_mib = round(max(vram.peak_mib, torch.cuda.max_memory_allocated() / (1024 * 1024)), 2)
-        elapsed_sec = round(time.perf_counter() - t0, 2)
-
-        spz_meta = gs_summary["spz_meta"]
-        initial_gaussians = int(sfm_audit["num_points3d"])
-        final_gaussians = int(spz_meta["exported_gaussians"])
-        capture_audit = {
-            "route": "route_d",
-            "scene_name": manifest.scene_name,
-            "sfm": sfm_audit,
-            "sfm_same_submodel": bool(sfm_audit["same_submodel_verified"]),
-            "scale": scale_audit,
-            "world_transform": world_transform,
-            "dynamic_mask": mask_audit,
-            "training": {
-                "trainer": "gsplat_official/simple_trainer.py",
-                "strategy": "DefaultStrategy",
-                "steps": int(gs_summary["train_steps"]),
-                "refine_start_iter": 500,
-                "refine_every": 100,
-                "refine_stop_iter": 15000,
-                "initial_gaussians": initial_gaussians,
-                "final_gaussians": final_gaussians,
-                "densify_triggered": bool(final_gaussians > initial_gaussians and int(gs_summary["train_steps"]) > 500),
-                "train_elapsed_sec": gs_summary["train_elapsed_sec"],
-            },
-            "train_metrics": gs_summary["train_metrics"],
-            "held_out_metrics": gs_summary["held_out_metrics"],
-            "mesh_draft": mesh_audit,
-            "delighting": delight_audit,
-            "spz_verify": gs_summary["spz_verify"],
-            "peak_vram_mib": peak_vram_mib,
-            "elapsed_sec": elapsed_sec,
-            "licenses": {
-                "sfm": "BSD-3-Clause (pycolmap/GLOMAP)",
-                "3dgs": "Apache-2.0 (gsplat 1.5.3)",
-                "mesh": mesh_audit.get("license", "BSD-3-Clause (COLMAP 4.2.1 MVS) + Apache-2.0 (OpenImageIO 2.5) + MIT (Open3D + trimesh)"),
-                "person_mask": "BSD-3-Clause (torchvision DeepLabV3-ResNet101)",
-                "delighting": "Apache-2.0 / CreativeML Open RAIL++-M / MIT",
-            },
-        }
-        audit_path = out_dir / "capture_audit.json"
-        audit_path.write_text(json.dumps(capture_audit, indent=2, ensure_ascii=False), encoding="utf-8")
-
-        files_list: list[dict[str, Any]] = [
-            {
-                "path": "scene.spz",
-                "role": "world_splat",
-                "mime": "model/spz",
-                "size": spz_meta["spz_bytes"],
-                "sha256": spz_meta["sha256"],
-            },
-            {
-                "path": "cameras_extrinsics.json",
-                "role": "supporting",
-                "mime": "application/json",
-                "size": cam_ext_path.stat().st_size,
-                "sha256": _sha256_file(cam_ext_path),
-            },
-            {
-                "path": "capture_audit.json",
-                "role": "supporting",
-                "mime": "application/json",
-                "size": audit_path.stat().st_size,
-                "sha256": _sha256_file(audit_path),
-            },
-        ]
-        files_list.extend(mesh_files)
-        files_list.extend(cmp_files)
-        files_list.extend(delight_files)
-
-        result_doc = {
-            "engine_version": "glomap-gsplat-v1.5.3-capture-5090",
-            "purpose": "real_capture_experimental",
-            "elapsed_sec": elapsed_sec,
-            "peak_vram_mib": peak_vram_mib,
-            "mean_held_out_psnr": gs_summary["held_out_metrics"]["mean_psnr_raw_db"],
-            "max_empty_pixel_ratio": gs_summary["held_out_metrics"]["max_empty_pixel_ratio"],
-            "exported_gaussians": spz_meta["exported_gaussians"],
-            "spz_bytes": spz_meta["spz_bytes"],
-            "spz_sha256": spz_meta["sha256"],
-            "output_preview": gs_summary["output_preview"],
-            "capture_audit": capture_audit,
-            "files": files_list,
-        }
+                result_doc = _run_segment(chosen, out_dir, args, t0)
         Path(result_file_str).write_text(json.dumps(result_doc), encoding="utf-8")
     except ValueError as exc:
         Path(err_file_str).write_text(json.dumps({"kind": "validation", "message": str(exc)}), encoding="utf-8")
@@ -3011,3 +2841,314 @@ def run_capture_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str
     except Exception as exc:
         Path(err_file_str).write_text(json.dumps({"kind": "runtime", "message": f"{type(exc).__name__}: {exc}"}), encoding="utf-8")
         sys.exit(1)
+
+
+
+def _run_segment(chosen, out_dir, args, t0):
+    import torch
+    manifest, images_dir, ordered_names, held_out_names, masks_dir, mask_audit, models_dir, vram = args
+    work_dir = out_dir / "_work"
+    undist_dir, sfm_audit, train_names, held_names, undist_rec = _prepare_segment(
+        chosen, images_dir, work_dir / "sfm", ordered_names, held_out_names,
+        masks_dir, manifest.exclude_boundary_held_out, manifest.held_out_boundary_margin, t0)
+    cam_ext_path = out_dir / "cameras_extrinsics.json"
+
+    # Classify held-out frames into interpolated vs extrapolated by SfM training covisibility
+    held_coverage = _classify_held_out_coverage(
+        undist_rec=undist_rec,
+        ordered_names=ordered_names,
+        held_set=set(held_names),
+        boundary_margin=manifest.held_out_boundary_margin,
+    )
+
+    # Stage D2: metric scale calibration
+    scale_audit = _calibrate_metric_scale(undist_rec, [h.model_dump() for h in manifest.scale_hints])
+
+    # Stage D4: Official gsplat v1.5.3 simple_trainer + dual train/held-out eval + SPZ v2
+    gs_summary, cmp_files, gs_state = _train_official_gsplat_and_eval(
+        undist_dir=undist_dir,
+        work_dir=work_dir,
+        out_dir=out_dir,
+        train_steps=manifest.train_steps,
+        train_names=train_names,
+        held_names=held_names,
+        enable_person_mask=manifest.enable_person_mask,
+        held_coverage=held_coverage,
+    )
+
+    # Snapshot CPU-only 3DGS alignment context before freeing 3DGS GPU tensors
+    gs_ctx = _prepare_gs_alignment_ctx(
+        gs_state,
+        preferred_view_stems=list(manifest.plane_fill_preferred_view_stems) if manifest.plane_fill_preferred_view_stems else None,
+    )
+
+    world_transform = _export_cameras_extrinsics(
+        undist_rec, set(held_names), cam_ext_path, gs_ctx["transform"]
+    )
+    if manifest.mesh_method == "poisson_3dgs":
+        # Optional legacy M2 comparison (disabled by default)
+        mesh_audit, mesh_files = _extract_poisson_mesh_and_overlays(gs_state, gs_ctx, out_dir)
+        gs_state.clear()
+        gc.collect()
+        torch.cuda.empty_cache()
+    else:
+        fill_flags = resolve_mesh_fill_flags(manifest)
+        enable_gs_fill = fill_flags["enable_gs_fill"]
+        enable_plane_fill = fill_flags["enable_plane_fill"]
+        enable_mono_fill = fill_flags["enable_mono_fill"]
+        pre_cfg_meta = None
+        gs_ref_depths_map = None
+        gs_render_sec = 0.0
+        if enable_gs_fill:
+            pre_cfg_meta = _write_train_only_patchmatch_cfg(
+                undist_dir, undist_rec, train_names, top_k=12, max_ref_views=72
+            )
+            gs_ref_depths_map, gs_render_sec = _render_gs_ref_depths_to_disk(
+                gs_state,
+                pre_cfg_meta["ref_names"],
+                max_image_size=manifest.mvs_max_image_size,
+                out_dir=work_dir / "gs_ref_depths",
+            )
+        # Release 3DGS GPU tensors BEFORE Stage D5 so D5 VRAM peak is isolated and accurate
+        gs_state.clear()
+        gc.collect()
+        torch.cuda.empty_cache()
+        mesh_audit, mesh_files = _extract_colmap_mvs_tsdf_mesh(
+            undist_dir=undist_dir,
+            undist_rec=undist_rec,
+            gs_ctx=gs_ctx,
+            train_names=train_names,
+            enable_person_mask=manifest.enable_person_mask,
+            max_image_size=manifest.mvs_max_image_size,
+            out_dir=out_dir,
+            enable_gs_hole_fill=enable_gs_fill,
+            gs_ref_depths_map=gs_ref_depths_map,
+            gs_depth_render_elapsed=gs_render_sec,
+            gs_fill_min_alpha=manifest.mvs_gs_fill_min_alpha,
+            precomputed_cfg_meta=pre_cfg_meta,
+            enable_plane_fill=enable_plane_fill,
+            enable_mono_fill=enable_mono_fill,
+            models_dir=models_dir,
+            plane_fill_opts={
+                "max_planes": manifest.plane_fill_max_planes,
+                "min_inliers": manifest.plane_fill_min_inliers,
+                "min_area_frac": manifest.plane_fill_min_area_frac,
+                "distance_frac": manifest.plane_fill_distance_frac,
+                "allow_ceiling": manifest.plane_fill_allow_ceiling,
+            },
+            mono_fill_opts={
+                "max_rel_residual": manifest.mono_fill_max_rel_residual,
+                "min_corr": manifest.mono_fill_min_corr,
+                "denoising_steps": manifest.mono_fill_denoising_steps,
+            },
+        )
+
+    # Stage D6 (optional): offline commercial-allowed delighting
+    delight_audit: dict[str, Any] = {"enabled": False}
+    delight_files: list[dict[str, Any]] = []
+    if manifest.enable_delighting:
+        sample_names = [n for n in held_names[:3]] if not manifest.delight_sample_frame_ids else [
+            n for n in ordered_names if any(fid in n for fid in manifest.delight_sample_frame_ids)
+        ][:3]
+        if not sample_names:
+            sample_names = ordered_names[:: max(1, len(ordered_names) // 3)][:3]
+        delight_audit, delight_files = _run_delighting(
+            images_dir=images_dir,
+            sample_names=sample_names,
+            methods=list(manifest.delight_methods),
+            models_dir=models_dir,
+            out_dir=out_dir,
+        )
+
+    peak_vram_mib = round(max(vram.peak_mib, torch.cuda.max_memory_allocated() / (1024 * 1024)), 2)
+    elapsed_sec = round(time.perf_counter() - t0, 2)
+
+    spz_meta = gs_summary["spz_meta"]
+    initial_gaussians = int(sfm_audit["num_points3d"])
+    final_gaussians = int(spz_meta["exported_gaussians"])
+    capture_audit = {
+        "route": "route_d",
+        "scene_name": manifest.scene_name,
+        "sfm": sfm_audit,
+        "sfm_same_submodel": bool(sfm_audit["same_submodel_verified"]),
+        "scale": scale_audit,
+        "world_transform": world_transform,
+        "dynamic_mask": mask_audit,
+        "training": {
+            "trainer": "gsplat_official/simple_trainer.py",
+            "strategy": "DefaultStrategy",
+            "steps": int(gs_summary["train_steps"]),
+            "refine_start_iter": 500,
+            "refine_every": 100,
+            "refine_stop_iter": 15000,
+            "initial_gaussians": initial_gaussians,
+            "final_gaussians": final_gaussians,
+            "densify_triggered": bool(final_gaussians > initial_gaussians and int(gs_summary["train_steps"]) > 500),
+            "train_elapsed_sec": gs_summary["train_elapsed_sec"],
+        },
+        "train_metrics": gs_summary["train_metrics"],
+        "held_out_metrics": gs_summary["held_out_metrics"],
+        "mesh_draft": mesh_audit,
+        "delighting": delight_audit,
+        "spz_verify": gs_summary["spz_verify"],
+        "peak_vram_mib": peak_vram_mib,
+        "elapsed_sec": elapsed_sec,
+        "licenses": {
+            "sfm": "BSD-3-Clause (pycolmap/GLOMAP)",
+            "3dgs": "Apache-2.0 (gsplat 1.5.3)",
+            "mesh": mesh_audit.get("license", "BSD-3-Clause (COLMAP 4.2.1 MVS) + Apache-2.0 (OpenImageIO 2.5) + MIT (Open3D + trimesh)"),
+            "person_mask": "BSD-3-Clause (torchvision DeepLabV3-ResNet101)",
+            "delighting": "Apache-2.0 / CreativeML Open RAIL++-M / MIT",
+        },
+    }
+    audit_path = out_dir / "capture_audit.json"
+    audit_path.write_text(json.dumps(capture_audit, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    files_list: list[dict[str, Any]] = [
+        {
+            "path": "scene.spz",
+            "role": "world_splat",
+            "mime": "model/spz",
+            "size": spz_meta["spz_bytes"],
+            "sha256": spz_meta["sha256"],
+        },
+        {
+            "path": "cameras_extrinsics.json",
+            "role": "supporting",
+            "mime": "application/json",
+            "size": cam_ext_path.stat().st_size,
+            "sha256": _sha256_file(cam_ext_path),
+        },
+        {
+            "path": "capture_audit.json",
+            "role": "supporting",
+            "mime": "application/json",
+            "size": audit_path.stat().st_size,
+            "sha256": _sha256_file(audit_path),
+        },
+    ]
+    files_list.extend(mesh_files)
+    files_list.extend(cmp_files)
+    files_list.extend(delight_files)
+
+    result_doc = {
+        "engine_version": "glomap-gsplat-v1.5.3-capture-5090",
+        "purpose": "real_capture_experimental",
+        "elapsed_sec": elapsed_sec,
+        "peak_vram_mib": peak_vram_mib,
+        "mean_held_out_psnr": gs_summary["held_out_metrics"]["mean_psnr_raw_db"],
+        "max_empty_pixel_ratio": gs_summary["held_out_metrics"]["max_empty_pixel_ratio"],
+        "exported_gaussians": spz_meta["exported_gaussians"],
+        "spz_bytes": spz_meta["spz_bytes"],
+        "spz_sha256": spz_meta["sha256"],
+        "output_preview": gs_summary["output_preview"],
+        "capture_audit": capture_audit,
+        "files": files_list,
+    }
+    return result_doc
+
+
+def _inventory(chosen, names, held):
+    positions = {n: i for i, n in enumerate(names)}
+    for mid, rec in sorted(chosen["recs"].items()):
+        ordered = _camera_centers_ordered(rec, names)
+        segments, jumps, _, _ = _jump_segments(ordered)
+        for sid, segment in enumerate(segments):
+            indices = [positions[row[0]] for row in segment]
+            keep = {names[i] for i in indices}
+            val = len(keep & held)
+            usable = min(val, len(indices) - val) >= 5
+            yield dict(model=int(mid), segment=sid, indices=indices, jumps=jumps,
+                       path=f"submodels/{chosen['solver']}/{mid:04d}/{sid:04d}",
+                       primary=mid == chosen["submodel_id"] and keep == chosen["keep_set"],
+                       held_out=val, status="pending" if usable else "insufficient_views",
+                       retryable=False, scene_to_apartment=None, registration="unregistered")
+
+
+def _delivery(root, path):
+    return dict(path=path.relative_to(root).as_posix(), role="supporting",
+                mime="application/json", size=path.stat().st_size, sha256=_sha256_file(path))
+
+
+def _save_sparse(root, chosen, files):
+    # Independently compressed chunks keep each supporting artifact below 16 MiB.
+    import zlib
+    for mid, rec in sorted(chosen["recs"].items()):
+        raw = root / "_work" / "raw" / str(mid)
+        raw.mkdir(parents=True, exist_ok=True)
+        rec.write(str(raw))
+        dest = root / "submodels" / chosen["solver"] / f"{mid:04d}" / "sparse"
+        dest.mkdir(parents=True, exist_ok=True)
+        for src in sorted(raw.glob("*.bin")):
+            with src.open("rb") as stream:
+                part = 0
+                while chunk := stream.read(10 * 1024**2):
+                    target = dest / f"{src.name}.{part:05d}.json"
+                    target.write_text(json.dumps(dict(name=src.name, part=part,
+                        zlib_base64=base64.b64encode(zlib.compress(chunk)).decode("ascii"))))
+                    files.append(_delivery(root, target))
+                    part += 1
+
+
+def _run_all(chosen, root, args, started):
+    import pycolmap
+    import torch
+
+    manifest, _, names, held, *_ = args
+    rows = list(_inventory(chosen, names, held))
+    files = []
+    _save_sparse(root, chosen, files)
+    result = None
+    for row in sorted(rows, key=lambda r: (not r["primary"], -len(r["indices"]))):
+        if row["status"] != "pending":
+            continue
+        now = time.perf_counter()
+        if now - started > 2400:
+            row.update(status="time_budget", retryable=True)
+            continue
+        mid = row["model"]
+        dest = root / row["path"]
+        dest.mkdir(parents=True, exist_ok=True)
+        ordered = [names[i] for i in row["indices"]]
+        try:
+            candidate = dict(chosen, rec=pycolmap.Reconstruction(str(root / "_work" / "raw" / str(mid))),
+                             submodel_id=mid, keep_set=set(ordered),
+                             held_in_seg=[n for n in ordered if n in held],
+                             train_in_seg=[n for n in ordered if n not in held])
+            cameras = _camera_centers_ordered(candidate["rec"], names)
+            stats = _longest_jump_free_segment(_camera_centers_ordered(candidate["rec"], ordered))[1]
+            stats.update(total_registered=len(cameras), jumps_detected=row["jumps"])
+            candidate["seg_stats"] = stats
+            candidate["reproj_error_px"] = float(candidate["rec"].compute_mean_reprojection_error())
+            doc = _run_segment(candidate, dest, args, now)
+            if not (dest / "scene_raw.glb").is_file():
+                raise ValueError("MESH_MISSING")
+            transform = doc["capture_audit"]["world_transform"]
+            additions = [dict(f, path=row["path"] + "/" + f["path"], role="supporting")
+                         for f in doc["files"] if f["path"] != "scene.spz"]
+            if result is None:
+                for f in doc["files"]:
+                    target = root / f["path"]
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(dest / f["path"], target)
+                result = doc
+                row["root_delivery"] = True
+            files.extend(additions)
+            row.update(status="ok", world_transform=transform, elapsed_sec=doc["elapsed_sec"],
+                       peak_vram_mib=doc["peak_vram_mib"])
+        except Exception as exc:
+            row.update(status="failed", error=type(exc).__name__, retryable=True)
+        finally:
+            gc.collect()
+            torch.cuda.empty_cache()
+    if result is None:
+        raise ValueError("SFM_SUBMODEL_INSUFFICIENT: no segment produced a mesh")
+    result["elapsed_sec"] = round(time.perf_counter() - started, 2)
+    result["peak_vram_mib"] = max(result["peak_vram_mib"], args[-1].peak_mib)
+    index = root / "submodels" / "index.json"
+    index.write_text(json.dumps(dict(solver=chosen["solver"], largest_model=chosen["submodel_id"],
+        frames=[dict(name=n, frame_id=f.frame_id, timestamp_sec=f.timestamp_sec)
+                for n, f in zip(names, manifest.frames)], segments=rows,
+        elapsed_sec=result["elapsed_sec"], peak_vram_mib=result["peak_vram_mib"]), indent=2))
+    result["files"].extend([_delivery(root, index), *files])
+    return result
