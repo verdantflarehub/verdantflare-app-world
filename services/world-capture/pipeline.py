@@ -3090,10 +3090,46 @@ def _save_sparse(root, chosen, files):
                     part += 1
 
 
-def _run_all(chosen, root, args, started):
+def _segment_child(request_path):
+    """Reopen the immutable sparse model in a fresh interpreter and CUDA context."""
     import pycolmap
-    import torch
+    from main import CaptureManifest
 
+    started = time.perf_counter()
+    req = json.loads(Path(request_path).read_bytes())
+    root = Path(req["root"])
+    dest = Path(request_path).parent
+    manifest = CaptureManifest.model_validate(req["manifest"])
+    names = req["names"]
+    ordered = [names[i] for i in req["row"]["indices"]]
+    held = {n for n, f in zip(names, manifest.frames) if f.held_out}
+    mid = req["row"]["model"]
+    rec = pycolmap.Reconstruction(str(root / "_work" / "raw" / str(mid)))
+    cameras = _camera_centers_ordered(rec, names)
+    stats = _longest_jump_free_segment(_camera_centers_ordered(rec, ordered))[1]
+    stats.update(total_registered=len(cameras), jumps_detected=req["row"]["jumps"])
+    candidate = dict(rec=rec, solver=req["solver"], submodel_count=req["count"],
+                     submodel_id=mid, keep_set=set(ordered), seg_stats=stats,
+                     held_in_seg=[n for n in ordered if n in held],
+                     train_in_seg=[n for n in ordered if n not in held],
+                     reproj_error_px=float(rec.compute_mean_reprojection_error()))
+    with _VRAMTracker() as tracker:
+        args = (manifest, root / "_work" / "images", names, held,
+                root / "_work" / "masks" if manifest.enable_person_mask else None,
+                req["mask_audit"], Path(req["models_dir"]), tracker)
+        doc = _run_segment(candidate, dest, args, started)
+    (dest / "_segment_result.json").write_text(json.dumps(doc), encoding="utf-8")
+
+
+def _execute_segment(request_path, timeout):
+    # Inherit the worker process group so service cancellation also stops descendants.
+    cmd = [sys.executable, "-X", "faulthandler", "-c",
+           "import sys, pipeline; pipeline._segment_child(sys.argv[1])", str(request_path)]
+    subprocess.run(cmd, check=True, timeout=timeout)
+    return json.loads((request_path.parent / "_segment_result.json").read_bytes())
+
+
+def _run_all(chosen, root, args, started):
     manifest, _, names, held, *_ = args
     rows = list(_inventory(chosen, names, held))
     files = []
@@ -3103,24 +3139,18 @@ def _run_all(chosen, root, args, started):
         if row["status"] != "pending":
             continue
         now = time.perf_counter()
-        if now - started > 2400:
+        remaining = 2580 - (now - started)
+        if remaining < 120:
             row.update(status="time_budget", retryable=True)
             continue
-        mid = row["model"]
         dest = root / row["path"]
         dest.mkdir(parents=True, exist_ok=True)
-        ordered = [names[i] for i in row["indices"]]
+        request = dest / "_segment_request.json"
+        request.write_text(json.dumps(dict(root=str(root), row=row, names=names,
+            manifest=manifest.model_dump(), solver=chosen["solver"], count=chosen["submodel_count"],
+            mask_audit=args[5], models_dir=str(args[6]))), encoding="utf-8")
         try:
-            candidate = dict(chosen, rec=pycolmap.Reconstruction(str(root / "_work" / "raw" / str(mid))),
-                             submodel_id=mid, keep_set=set(ordered),
-                             held_in_seg=[n for n in ordered if n in held],
-                             train_in_seg=[n for n in ordered if n not in held])
-            cameras = _camera_centers_ordered(candidate["rec"], names)
-            stats = _longest_jump_free_segment(_camera_centers_ordered(candidate["rec"], ordered))[1]
-            stats.update(total_registered=len(cameras), jumps_detected=row["jumps"])
-            candidate["seg_stats"] = stats
-            candidate["reproj_error_px"] = float(candidate["rec"].compute_mean_reprojection_error())
-            doc = _run_segment(candidate, dest, args, now)
+            doc = _execute_segment(request, remaining)
             if not (dest / "scene_raw.glb").is_file():
                 raise ValueError("MESH_MISSING")
             transform = doc["capture_audit"]["world_transform"]
@@ -3136,11 +3166,13 @@ def _run_all(chosen, root, args, started):
             files.extend(additions)
             row.update(status="ok", world_transform=transform, elapsed_sec=doc["elapsed_sec"],
                        peak_vram_mib=doc["peak_vram_mib"])
+        except subprocess.CalledProcessError as exc:
+            row.update(status="failed", error="worker_exit", exitcode=exc.returncode, retryable=True)
+        except subprocess.TimeoutExpired:
+            row.update(status="time_budget", retryable=True)
         except Exception as exc:
             row.update(status="failed", error=type(exc).__name__, retryable=True)
-        finally:
-            gc.collect()
-            torch.cuda.empty_cache()
+        row["elapsed_sec"] = round(time.perf_counter() - now, 2)
     if result is None:
         raise ValueError("SFM_SUBMODEL_INSUFFICIENT: no segment produced a mesh")
     result["elapsed_sec"] = round(time.perf_counter() - started, 2)

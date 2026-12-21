@@ -751,3 +751,36 @@ def test_all_submodels_inventory(monkeypatch):
     assert pipeline._longest_jump_free_segment(trajectory)[0] == trajectory[:12]
     from main import CaptureManifest
     assert CaptureManifest.model_fields["all_submodels"].default is False
+
+
+def test_segment_exit_preserves_prior_and_later_deliveries(tmp_path, monkeypatch):
+    import pipeline
+    import subprocess
+    import time
+    from types import SimpleNamespace
+
+    names = [str(i) for i in range(30)]
+    trajectory = [(name, i, np.array([i * .1 + (i // 10) * 8, 0, 0]))
+                  for i, name in enumerate(names)]
+    monkeypatch.setattr(pipeline, "_camera_centers_ordered", lambda rec, names: rec)
+    monkeypatch.setattr(pipeline, "_save_sparse", lambda *args: None)
+    chosen = dict(recs={1: trajectory}, submodel_id=1, submodel_count=1,
+                  solver="glomap", keep_set=set(names[:10]))
+    manifest = SimpleNamespace(model_dump=lambda: {}, frames=[
+        SimpleNamespace(frame_id=n, timestamp_sec=i) for i, n in enumerate(names)])
+    args = (manifest, None, names, set(names[::2]), None, {}, tmp_path, SimpleNamespace(peak_mib=3))
+
+    def execute(path, timeout):
+        if path.parent.name == "0001":
+            subprocess.run([sys.executable, "-c", "import os; os._exit(17)"], check=True)
+        (path.parent / "scene_raw.glb").write_bytes(b"test")
+        return dict(files=[dict(path="scene_raw.glb")], capture_audit=dict(world_transform={}),
+                    elapsed_sec=1, peak_vram_mib=2)
+
+    monkeypatch.setattr(pipeline, "_execute_segment", execute)
+    result = pipeline._run_all(chosen, tmp_path, args, time.perf_counter())
+    rows = json.loads((tmp_path / "submodels/index.json").read_bytes())["segments"]
+    assert [r["status"] for r in rows] == ["ok", "failed", "ok"]
+    assert rows[1]["exitcode"] == 17 and rows[1]["retryable"]
+    assert result["files"][0]["path"] == "scene_raw.glb"
+    assert result["peak_vram_mib"] == 3
