@@ -410,6 +410,37 @@ def test_mesh_method_default_and_mvs_helpers(tmp_path: Path, monkeypatch: Any) -
     assert mono_audit_off == {"enabled": False}
     assert called == {"sky": 0, "mono": 0, "fuse": 0}
 
+    # Exercise the default export at the old base-only limit, with a doorway.
+    import trimesh
+
+    mask = np.ones((4, 10), dtype=bool)
+    mask[:, 4:6] = False
+    wall = mf_mod._grid_cells_to_mesh(mask, 0, 0, 1, np.zeros(3), *np.eye(3))
+    assert len(wall[1]) == 16
+
+    class Base:
+        def __init__(self, count: int):
+            self.vertices = np.eye(3)
+            self.triangles = np.tile([0, 1, 2], (count, 1))
+
+        def simplify_quadric_decimation(self, target: int):
+            return Base(target)
+
+        def compute_vertex_normals(self):
+            pass
+
+        def has_vertex_colors(self):
+            return False
+
+    scene_args = mf_mod.budget_scene(Base(249999), {"wall": wall}, mono_mesh_off)
+    path = tmp_path / "default.glb"
+    counts = mf_mod.export_tagged_glb_scene(*scene_args, path)
+    scene = trimesh.load(path, force="scene", process=False)
+    assert sum(len(g.faces) for g in scene.geometry.values()) == counts["total"] <= 250000
+    assert counts["plane_wall"] == 16 and counts["mono_depth_fill"] == 0
+    assert np.isclose(scene.geometry["plane_patch_wall"].area, 32)
+    assert called == {"sky": 0, "mono": 0, "fuse": 0}
+
     def _stub_sky(view_map: Any, mdir: Any, dilate_px: int = 11) -> tuple[dict[str, Any], float]:
         called["sky"] += 1
         return {}, 0.12

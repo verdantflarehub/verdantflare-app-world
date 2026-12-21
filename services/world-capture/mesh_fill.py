@@ -119,8 +119,10 @@ def _grid_cells_to_mesh(
     v_axis: np.ndarray,
     normal: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Emit shared-vertex planar quad mesh (2 triangles per surviving hole cell) with analytic normal."""
-    ys, xs = np.nonzero(hole_mask)
+    """Emit shared-vertex planar quad mesh (2 triangles per contiguous row span) with analytic normal."""
+    edges = np.diff(hole_mask.astype(np.int8), axis=1, prepend=0, append=0)
+    ys, xs = np.nonzero(edges == 1)
+    _, ends = np.nonzero(edges == -1)
     if ys.size == 0:
         return (
             np.zeros((0, 3), dtype=np.float32),
@@ -143,10 +145,10 @@ def _grid_cells_to_mesh(
             verts_list.append(p0 + uu * u_axis + vv * v_axis)
         return vid
 
-    for cy, cx in zip(ys.tolist(), xs.tolist()):
+    for cy, cx, end in zip(ys.tolist(), xs.tolist(), ends.tolist()):
         v00 = _vid(cx, cy)
-        v10 = _vid(cx + 1, cy)
-        v11 = _vid(cx + 1, cy + 1)
+        v10 = _vid(end, cy)
+        v11 = _vid(end, cy + 1)
         v01 = _vid(cx, cy + 1)
         faces_list.append((v00, v10, v11))
         faces_list.append((v00, v11, v01))
@@ -1092,6 +1094,49 @@ def fuse_mono_depth_remaining_holes(
         "per_view": per_view_audit,
     }
     return mono_mesh, audit
+
+
+MAX_SCENE_TRIANGLES = 250_000
+
+
+def _reduce_mesh(mesh: Any, budget: int) -> Any:
+    if len(mesh.triangles) <= budget:
+        return mesh
+    reduced = mesh.simplify_quadric_decimation(budget)
+    # Open3D targets an approximate count. Never publish an oversized or empty node.
+    if not 0 < len(reduced.triangles) <= budget:
+        raise ValueError(f"Cannot meet triangle budget {budget} without losing a mesh tag")
+    reduced.compute_vertex_normals()
+    return reduced
+
+
+def budget_scene(mvs: Any, patches: dict, mono: Any) -> tuple[Any, dict, Any]:
+    """Preserve planar spans first and reserve at least half for measured geometry."""
+    base = len(mvs.triangles)
+    extra = len(mono.triangles) if mono is not None else 0
+    planes = sum(len(f) for _, f, _ in patches.values())
+    if base + planes + extra <= MAX_SCENE_TRIANGLES:
+        return mvs, patches, mono
+
+    remaining = MAX_SCENE_TRIANGLES
+    plane_limit = max(remaining // 2, remaining - base - extra)
+    result = patches.copy()
+    for tag, (v, f, n) in patches.items():
+        if not len(f):
+            continue
+        limit = max(1, len(f) * plane_limit // planes)
+        if len(f) > limit:
+            import open3d as o3d
+            patch = o3d.geometry.TriangleMesh(
+                o3d.utility.Vector3dVector(v), o3d.utility.Vector3iVector(f))
+            patch = _reduce_mesh(patch, limit)
+            result[tag] = (np.asarray(patch.vertices), np.asarray(patch.triangles),
+                           np.asarray(patch.vertex_normals))
+        remaining -= len(result[tag][1])
+    if extra:
+        mono = _reduce_mesh(mono, max(1, remaining * extra // (base + extra)))
+        remaining -= len(mono.triangles)
+    return _reduce_mesh(mvs, remaining), result, mono
 
 
 def export_tagged_glb_scene(

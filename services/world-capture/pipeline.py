@@ -1794,6 +1794,7 @@ def _extract_colmap_mvs_tsdf_mesh(
     import trimesh
     from mesh_fill import (
         build_combined_legacy_mesh,
+        budget_scene,
         export_tagged_glb_scene,
         extract_planes_and_fill_tsdf_holes,
         fuse_mono_depth_remaining_holes,
@@ -2190,6 +2191,7 @@ def _extract_colmap_mvs_tsdf_mesh(
 
             mvs_views_cache.clear()
             raw_tris_before_clean = raw_tris_mvs
+            mesh_mvs, plane_patches, mono_mesh = budget_scene(mesh_mvs, plane_patches, mono_mesh)
             triangles_by_tag = export_tagged_glb_scene(mesh_mvs, plane_patches, mono_mesh, glb_path)
             eval_summary, out_files = render_staged_comparison_and_alignment(
                 mvs_mesh=mesh_mvs,
