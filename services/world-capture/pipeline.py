@@ -374,7 +374,20 @@ def _run_sfm(
     return undist_dir, sfm_audit, train_in_seg, held_in_seg, undist_rec
 
 
-def _export_cameras_extrinsics(undist_rec: Any, held_out_set: set[str], out_path: Path) -> None:
+def _export_cameras_extrinsics(undist_rec: Any, held_out_set: set[str], out_path: Path,
+                               transform: np.ndarray) -> dict[str, Any]:
+    # gsplat maps points by a similarity, but a camera basis must stay rigid.
+    T = np.asarray(transform, dtype=np.float64)
+    if (T.shape != (4, 4) or not np.isfinite(T).all()
+            or not np.allclose(T[3], [0, 0, 0, 1])):
+        raise ValueError("Invalid COLMAP-to-scene transform")
+    scale = float(np.linalg.norm(T[:3, 0]))
+    if scale <= 0:
+        raise ValueError("Invalid scene scale")
+    rotation = T[:3, :3] / scale
+    if not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-5) or np.linalg.det(rotation) < 0:
+        raise ValueError("Expected a proper similarity transform")
+    world = {"colmap_to_scene": T.tolist(), "scale": scale}
     cams = []
     for iid, im in sorted(undist_rec.images.items(), key=lambda kv: kv[1].name):
         if not im.has_pose:
@@ -387,6 +400,8 @@ def _export_cameras_extrinsics(undist_rec: Any, held_out_set: set[str], out_path
         w2c[:3, :3] = R
         w2c[:3, 3] = t
         c2w = np.linalg.inv(w2c)
+        scene_pose = T @ c2w
+        scene_pose[:3, :3] = rotation @ c2w[:3, :3]
         cams.append({
             "name": im.name,
             "held_out": im.name in held_out_set,
@@ -394,9 +409,14 @@ def _export_cameras_extrinsics(undist_rec: Any, held_out_set: set[str], out_path
             "height": int(cam.height),
             "model": cam.model.name,
             "params": [float(x) for x in cam.params],
-            "c2w_opencv": [round(float(v), 6) for v in c2w.reshape(-1)],
+            "c2w_opencv": scene_pose.ravel().tolist(),
+            "colmap_c2w_opencv": c2w.ravel().tolist(),
         })
-    out_path.write_text(json.dumps({"convention": "opencv", "cameras": cams}, indent=2), encoding="utf-8")
+    out_path.write_text(json.dumps({
+        "convention": "opencv", "frame": "scene", "world_transform": world,
+        "cameras": cams,
+    }, indent=2, allow_nan=False), encoding="utf-8")
+    return world
 
 
 def _calibrate_metric_scale(undist_rec: Any, scale_hints: list[dict[str, Any]]) -> dict[str, Any]:
@@ -2791,7 +2811,6 @@ def run_capture_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str
             )
 
             cam_ext_path = out_dir / "cameras_extrinsics.json"
-            _export_cameras_extrinsics(undist_rec, set(held_names), cam_ext_path)
 
             # Classify held-out frames into interpolated vs extrapolated by SfM training covisibility
             held_coverage = _classify_held_out_coverage(
@@ -2822,6 +2841,9 @@ def run_capture_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str
                 preferred_view_stems=list(manifest.plane_fill_preferred_view_stems) if manifest.plane_fill_preferred_view_stems else None,
             )
 
+            world_transform = _export_cameras_extrinsics(
+                undist_rec, set(held_names), cam_ext_path, gs_ctx["transform"]
+            )
             if manifest.mesh_method == "poisson_3dgs":
                 # Optional legacy M2 comparison (disabled by default)
                 mesh_audit, mesh_files = _extract_poisson_mesh_and_overlays(gs_state, gs_ctx, out_dir)
@@ -2909,6 +2931,7 @@ def run_capture_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str
             "sfm": sfm_audit,
             "sfm_same_submodel": bool(sfm_audit["same_submodel_verified"]),
             "scale": scale_audit,
+            "world_transform": world_transform,
             "dynamic_mask": mask_audit,
             "training": {
                 "trainer": "gsplat_official/simple_trainer.py",

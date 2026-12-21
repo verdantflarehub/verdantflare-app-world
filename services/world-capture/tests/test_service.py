@@ -700,3 +700,36 @@ def test_r6_gravity_ransac_affine_plane_fill_and_tagged_glb(tmp_path: Path) -> N
     assert isinstance(loaded, trimesh.Scene)
     node_names = set(loaded.graph.nodes_geometry)
     assert {"mvs_tsdf_base", "plane_patch_floor", "plane_patch_wall", "mono_depth_patch"}.issubset(node_names)
+
+
+def test_scene_camera_projects_exported_glb(tmp_path):
+    from types import SimpleNamespace as Obj
+
+    import trimesh
+    from pipeline import _export_cameras_extrinsics
+
+    T = np.array([[0, -2, 0, 3], [2, 0, 0, -4], [0, 0, 2, 5], [0, 0, 0, 1.]])
+    pose = Obj(rotation=Obj(matrix=lambda: np.diag([-1., -1., 1.])),
+               translation=np.array([1., 2., -3.]))
+    image = Obj(name="held.jpg", has_pose=True, camera_id=1, cam_from_world=pose)
+    camera = Obj(width=640, height=480, model=Obj(name="PINHOLE"), params=[400, 420, 320, 240])
+    rec = Obj(images={1: image}, cameras={1: camera})
+    path = tmp_path / "cameras_extrinsics.json"
+    audit = _export_cameras_extrinsics(rec, {image.name}, path, T)
+    data = json.loads(path.read_text())
+    assert data["world_transform"] == audit == {"colmap_to_scene": T.tolist(), "scale": 2}
+    cam = data["cameras"][0]
+    assert cam["held_out"] and data["frame"] == "scene"
+    raw = np.array(cam["colmap_c2w_opencv"]).reshape(4, 4)
+    np.testing.assert_allclose(raw[:3, 3], [1, 2, 3])
+    scene = np.array(cam["c2w_opencv"]).reshape(4, 4)
+    np.testing.assert_allclose(scene[:3, :3].T @ scene[:3, :3], np.eye(3))
+    # COLMAP points (1,2,7), (0,2,7), (1,1,8) transformed independently.
+    glb = tmp_path / "scene_raw.glb"
+    trimesh.Trimesh([[-1, -2, 19], [-1, -4, 19], [1, -2, 21]], [[0, 1, 2]],
+                    process=False).export(str(glb))
+    points = trimesh.load(str(glb), force="mesh", process=False).vertices
+    xyz = (points - scene[:3, 3]) @ scene[:3, :3]
+    fx, fy, cx, cy = cam["params"]
+    pixels = xyz[:, :2] / xyz[:, 2:] * [fx, fy] + [cx, cy]
+    np.testing.assert_allclose(pixels, [[320, 240], [420, 240], [320, 324]])
