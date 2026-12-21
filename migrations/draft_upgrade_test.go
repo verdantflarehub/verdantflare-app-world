@@ -61,7 +61,7 @@ INSERT INTO studio.world_coord_fences VALUES('project',7),('world',9);`); err !=
 		t.Fatal("legacy state changed", err)
 	}
 	var count int
-	if err = db.QueryRow(ctx, "SELECT count(*) FROM studio.world_schema_history").Scan(&count); err != nil || count != 31 {
+	if err = db.QueryRow(ctx, "SELECT count(*) FROM studio.world_schema_history").Scan(&count); err != nil || count != schemaVersion {
 		t.Fatal("upgrade history mismatch", "count", count, "error", err)
 	}
 	if _, err = db.Exec(ctx, "UPDATE studio.world_asset_versions SET manifest_json='{}'"); err == nil {
@@ -72,5 +72,41 @@ INSERT INTO studio.world_coord_fences VALUES('project',7),('world',9);`); err !=
 	}
 	if _, err = db.Exec(ctx, "INSERT INTO studio.world_drafts(draft_id,organization_id,owner_id,purpose,name,subjects) VALUES($1,$1,$1,'collection','Blocked','[]')", id); err == nil {
 		t.Fatal("new draft bypassed closed writer gate")
+	}
+}
+
+func TestWorldSchemaHistoryMatchesAppliedSteps(t *testing.T) {
+	ctx := t.Context()
+	db := testdb.New(t)
+	for i, step := range gateSteps {
+		if step.version != i+2 {
+			t.Fatal("non-contiguous version", step.version)
+		}
+	}
+	for range 2 {
+		if err := ApplyFresh(ctx, db, 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := Check(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, stmt := range []string{
+		"UPDATE studio.world_schema_history SET digest='incorrect' WHERE version=32",
+		"DELETE FROM studio.world_schema_history WHERE version=32",
+	} {
+		tx, err := db.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = tx.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+		if CheckGate(ctx, tx) == nil {
+			t.Fatal("invalid migration history accepted")
+		}
+		if err = tx.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

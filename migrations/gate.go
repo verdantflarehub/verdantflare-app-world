@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"regexp"
@@ -250,11 +251,48 @@ type gateQuery interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
 
+// The initial schema is version 1. Apply and verify the same ordered suffix.
+var gateSteps = [...]struct {
+	version     int
+	sql, digest string
+}{
+	{2, gateSQL, gateDigest()},
+	{3, fenceSQL, fenceDigest()},
+	{4, draftSQL, draftDigest()},
+	{5, draftAssetSQL, draftAssetDigest()},
+	{6, analysisSQL, analysisDigest()},
+	{7, scheduleSQL, scheduleDigest()},
+	{8, associationSQL, associationDigest()},
+	{9, promptsSQL, promptsDigest()},
+	{10, resultsSQL, resultsDigest()},
+	{11, learningSQL, learningDigest()},
+	{12, admissionSQL, admissionDigest()},
+	{13, budgetStatusSQL, budgetStatusDigest()},
+	{14, setReviewSQL, setReviewDigest()},
+	{15, lifecycleSQL, lifecycleDigest()},
+	{16, qualitySQL, qualityDigest()},
+	{17, retrySQL, retryDigest()},
+	{18, associationRetrySQL, associationRetryDigest()},
+	{19, referenceEncodingSQL, referenceEncodingDigest()},
+	{20, finalCoverageSQL, finalCoverageDigest()},
+	{21, revalidationSQL, revalidationDigest()},
+	{22, batchRetrySQL, batchRetryDigest()},
+	{23, styleCorrectionSQL, styleCorrectionDigest()},
+	{24, resultRevalidationSQL, resultRevalidationDigest()},
+	{25, methodDiagnosticSQL, methodDiagnosticDigest()},
+	{26, promptDiagnosticSQL, promptDiagnosticDigest()},
+	{27, promptEvidenceSQL, promptEvidenceDigest()},
+	{28, learningVersionSQL, learningVersionDigest()},
+	{29, reconstructSQL, reconstructDigest()},
+	{30, stageSQL, stageDigest()},
+	{31, replaySQL, replayDigest()},
+	{32, reconstructRouteDSQL, reconstructRouteDDigest()},
+}
+
+const schemaVersion = 1 + len(gateSteps)
+
 func applyGate(ctx context.Context, tx pgx.Tx) error {
-	for _, step := range []struct {
-		version     int
-		sql, digest string
-	}{{2, gateSQL, gateDigest()}, {3, fenceSQL, fenceDigest()}, {4, draftSQL, draftDigest()}, {5, draftAssetSQL, draftAssetDigest()}, {6, analysisSQL, analysisDigest()}, {7, scheduleSQL, scheduleDigest()}, {8, associationSQL, associationDigest()}, {9, promptsSQL, promptsDigest()}, {10, resultsSQL, resultsDigest()}, {11, learningSQL, learningDigest()}, {12, admissionSQL, admissionDigest()}, {13, budgetStatusSQL, budgetStatusDigest()}, {14, setReviewSQL, setReviewDigest()}, {15, lifecycleSQL, lifecycleDigest()}, {16, qualitySQL, qualityDigest()}, {17, retrySQL, retryDigest()}, {18, associationRetrySQL, associationRetryDigest()}, {19, referenceEncodingSQL, referenceEncodingDigest()}, {20, finalCoverageSQL, finalCoverageDigest()}, {21, revalidationSQL, revalidationDigest()}, {22, batchRetrySQL, batchRetryDigest()}, {23, styleCorrectionSQL, styleCorrectionDigest()}, {24, resultRevalidationSQL, resultRevalidationDigest()}, {25, methodDiagnosticSQL, methodDiagnosticDigest()}, {26, promptDiagnosticSQL, promptDiagnosticDigest()}, {27, promptEvidenceSQL, promptEvidenceDigest()}, {28, learningVersionSQL, learningVersionDigest()}, {29, reconstructSQL, reconstructDigest()}, {30, stageSQL, stageDigest()}, {31, replaySQL, replayDigest()}, {32, reconstructRouteDSQL, reconstructRouteDDigest()}} {
+	for _, step := range gateSteps {
 		var hash string
 		err := tx.QueryRow(ctx, "SELECT "+gateHashColumn+" FROM "+gateHistory+" WHERE version=$1", step.version).Scan(&hash)
 		if err == nil {
@@ -299,7 +337,7 @@ func UpgradeGates(ctx context.Context, db *pgxpool.Pool) error {
 	if err = tx.QueryRow(ctx, "SELECT count(*) FROM "+gateHistory).Scan(&count); err != nil {
 		return err
 	}
-	if count != 2 && count != 3 && count != 4 && count != 5 && count != 6 && count != 7 && count != 8 && count != 9 && count != 10 && count != 11 && count != 12 && count != 13 && count != 14 && count != 15 && count != 16 && count != 17 && count != 18 && count != 19 && count != 20 && count != 21 && count != 22 && count != 23 && count != 24 && count != 25 && count != 26 && count != 27 && count != 28 && count != 29 && count != 30 && count != 31 && count != 32 {
+	if count < 2 || count > schemaVersion {
 		return errors.New("unsupported gate upgrade source")
 	}
 	var owner bool
@@ -317,160 +355,21 @@ func UpgradeGates(ctx context.Context, db *pgxpool.Pool) error {
 
 // CheckGate checks actual triggers, not only recorded SQL checksums.
 func CheckGate(ctx context.Context, q gateQuery) error {
-	var hash string
 	var count int
-	if e := q.QueryRow(ctx, "SELECT "+gateHashColumn+" FROM "+gateHistory+" WHERE version=2").Scan(&hash); e != nil {
-		return e
+	if err := q.QueryRow(ctx, "SELECT count(*) FROM "+gateHistory).Scan(&count); err != nil {
+		return err
 	}
-	if e := q.QueryRow(ctx, "SELECT count(*) FROM "+gateHistory).Scan(&count); e != nil {
-		return e
-	}
-	if hash != gateDigest() || count != 31 {
+	if count != schemaVersion {
 		return errors.New("handoff migration mismatch")
 	}
-	if e := q.QueryRow(ctx, "SELECT "+gateHashColumn+" FROM "+gateHistory+" WHERE version=3").Scan(&hash); e != nil {
-		return e
-	}
-	if hash != fenceDigest() {
-		return errors.New("locked fence migration mismatch")
-	}
-	if e := q.QueryRow(ctx, "SELECT "+gateHashColumn+" FROM "+gateHistory+" WHERE version=4").Scan(&hash); e != nil {
-		return e
-	}
-	if hash != draftDigest() {
-		return errors.New("draft migration mismatch")
-	}
-	if e := q.QueryRow(ctx, "SELECT "+gateHashColumn+" FROM "+gateHistory+" WHERE version=5").Scan(&hash); e != nil {
-		return e
-	}
-	if hash != draftAssetDigest() {
-		return errors.New("draft asset migration mismatch")
-	}
-	if e := q.QueryRow(ctx, "SELECT "+gateHashColumn+" FROM "+gateHistory+" WHERE version=6").Scan(&hash); e != nil {
-		return e
-	}
-	if hash != analysisDigest() {
-		return errors.New("analysis migration mismatch")
-	}
-	if e := q.QueryRow(ctx, "SELECT "+gateHashColumn+" FROM "+gateHistory+" WHERE version=7").Scan(&hash); e != nil {
-		return e
-	}
-	if hash != scheduleDigest() {
-		return errors.New("analysis schedule migration mismatch")
-	}
-	if e := q.QueryRow(ctx, "SELECT "+gateHashColumn+" FROM "+gateHistory+" WHERE version=8").Scan(&hash); e != nil {
-		return e
-	}
-	if hash != associationDigest() {
-		return errors.New("analysis association migration mismatch")
-	}
-	if e := q.QueryRow(ctx, "SELECT "+gateHashColumn+" FROM "+gateHistory+" WHERE version=9").Scan(&hash); e != nil {
-		return e
-	}
-	if hash != promptsDigest() {
-		return errors.New("analysis prompts migration mismatch")
-	}
-	if e := q.QueryRow(ctx, "SELECT "+gateHashColumn+" FROM "+gateHistory+" WHERE version=10").Scan(&hash); e != nil {
-		return e
-	}
-	if hash != resultsDigest() {
-		return errors.New("analysis results migration mismatch")
-	}
-	if e := q.QueryRow(ctx, "SELECT "+gateHashColumn+" FROM "+gateHistory+" WHERE version=11").Scan(&hash); e != nil {
-		return e
-	}
-	if hash != learningDigest() {
-		return errors.New("analysis learning migration mismatch")
-	}
-	if e := q.QueryRow(ctx, "SELECT "+gateHashColumn+" FROM "+gateHistory+" WHERE version=12").Scan(&hash); e != nil {
-		return e
-	}
-	if hash != admissionDigest() {
-		return errors.New("analysis admission migration mismatch")
-	}
-	if e := q.QueryRow(ctx, "SELECT "+gateHashColumn+" FROM "+gateHistory+" WHERE version=13").Scan(&hash); e != nil {
-		return e
-	}
-	if hash != budgetStatusDigest() {
-		return errors.New("analysis budget status migration mismatch")
-	}
-	if e := q.QueryRow(ctx, "SELECT "+gateHashColumn+" FROM "+gateHistory+" WHERE version=14").Scan(&hash); e != nil {
-		return e
-	}
-	if hash != setReviewDigest() {
-		return errors.New("set review migration mismatch")
-	}
-	if e := q.QueryRow(ctx, "SELECT "+gateHashColumn+" FROM "+gateHistory+" WHERE version=15").Scan(&hash); e != nil {
-		return e
-	}
-	if hash != lifecycleDigest() {
-		return errors.New("collection lifecycle migration mismatch")
-	}
-	if e := q.QueryRow(ctx, "SELECT "+gateHashColumn+" FROM "+gateHistory+" WHERE version=16").Scan(&hash); e != nil {
-		return e
-	}
-	if hash != qualityDigest() {
-		return errors.New("analysis quality migration mismatch")
-	}
-	if e := q.QueryRow(ctx, "SELECT "+gateHashColumn+" FROM "+gateHistory+" WHERE version=17").Scan(&hash); e != nil {
-		return e
-	}
-	if hash != retryDigest() {
-		return errors.New("analysis retry migration mismatch")
-	}
-	if e := q.QueryRow(ctx, "SELECT "+gateHashColumn+" FROM "+gateHistory+" WHERE version=18").Scan(&hash); e != nil {
-		return e
-	}
-	if hash != associationRetryDigest() {
-		return errors.New("association retry migration mismatch")
-	}
-	if e := q.QueryRow(ctx, "SELECT "+gateHashColumn+" FROM "+gateHistory+" WHERE version=19").Scan(&hash); e != nil {
-		return e
-	}
-	if hash != referenceEncodingDigest() {
-		return errors.New("association reference encoding migration mismatch")
-	}
-	if e := q.QueryRow(ctx, "SELECT "+gateHashColumn+" FROM "+gateHistory+" WHERE version=20").Scan(&hash); e != nil {
-		return e
-	}
-	if hash != finalCoverageDigest() {
-		return errors.New("association coverage migration mismatch")
-	}
-	if e := q.QueryRow(ctx, "SELECT "+gateHashColumn+" FROM "+gateHistory+" WHERE version=21").Scan(&hash); e != nil {
-		return e
-	}
-	if hash != revalidationDigest() {
-		return errors.New("association revalidation migration mismatch")
-	}
-	if err := q.QueryRow(ctx, "SELECT digest FROM studio.world_schema_history WHERE version=22").Scan(&hash); err != nil {
-		return err
-	}
-	if hash != batchRetryDigest() {
-		return errors.New("batch retry migration mismatch")
-	}
-	if err := q.QueryRow(ctx, "SELECT digest FROM studio.world_schema_history WHERE version=23").Scan(&hash); err != nil {
-		return err
-	}
-	if hash != styleCorrectionDigest() {
-		return errors.New("style correction migration mismatch")
-	}
-	if err := q.QueryRow(ctx, "SELECT digest FROM studio.world_schema_history WHERE version=24").Scan(&hash); err != nil {
-		return err
-	}
-	if hash != resultRevalidationDigest() {
-		return errors.New("result revalidation migration mismatch")
-	}
-	if err := q.QueryRow(ctx, "SELECT digest FROM studio.world_schema_history WHERE version=25").Scan(&hash); err != nil {
-		return err
-	}
-	if hash != methodDiagnosticDigest() {
-		return errors.New("method diagnostic migration mismatch")
-	}
-	if err := q.QueryRow(ctx, "SELECT digest FROM studio.world_schema_history WHERE version=26").Scan(&hash); err != nil {
-		return err
-	}
-	if hash != promptDiagnosticDigest() {
-		return errors.New("prompt diagnostic migration mismatch")
+	for _, step := range gateSteps {
+		var hash string
+		if err := q.QueryRow(ctx, "SELECT "+gateHashColumn+" FROM "+gateHistory+" WHERE version=$1", step.version).Scan(&hash); err != nil {
+			return err
+		}
+		if hash != step.digest {
+			return fmt.Errorf("World migration %d checksum mismatch", step.version)
+		}
 	}
 	_, body, ok := strings.Cut(gateSQL, "SET search_path=pg_catalog AS $$")
 	if !ok {
@@ -522,37 +421,6 @@ func CheckGate(ctx context.Context, q gateQuery) error {
 		if !valid {
 			return errors.New("writer guard disabled")
 		}
-	}
-	if err := q.QueryRow(ctx, "SELECT digest FROM studio.world_schema_history WHERE version=27").Scan(&hash); err != nil {
-		return err
-	}
-	if hash != promptEvidenceDigest() {
-		return errors.New("prompt evidence migration mismatch")
-	}
-
-	if err := q.QueryRow(ctx, "SELECT digest FROM studio.world_schema_history WHERE version=28").Scan(&hash); err != nil {
-		return err
-	}
-	if hash != learningVersionDigest() {
-		return errors.New("learning version migration mismatch")
-	}
-	if err := q.QueryRow(ctx, "SELECT digest FROM studio.world_schema_history WHERE version=29").Scan(&hash); err != nil {
-		return err
-	}
-	if hash != reconstructDigest() {
-		return errors.New("reconstruction migration mismatch")
-	}
-	if err := q.QueryRow(ctx, "SELECT digest FROM studio.world_schema_history WHERE version=30").Scan(&hash); err != nil {
-		return err
-	}
-	if hash != stageDigest() {
-		return errors.New("stage session migration mismatch")
-	}
-	if err := q.QueryRow(ctx, "SELECT digest FROM studio.world_schema_history WHERE version=31").Scan(&hash); err != nil {
-		return err
-	}
-	if hash != replayDigest() {
-		return errors.New("stage replay migration mismatch")
 	}
 	for _, table := range stageGatedTables {
 		if e := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=$1::regclass AND tgname=$2 AND tgenabled='A' AND NOT tgisinternal AND tgtype=62 AND tgnargs=0 AND tgqual IS NULL AND tgfoid=$3::regprocedure)`, "studio."+table, gateDomain+"_handoff_gate", "studio."+gateDomain+"_check_writer()").Scan(&valid); e != nil {
