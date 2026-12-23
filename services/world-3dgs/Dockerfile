@@ -2,7 +2,7 @@ FROM registry.cn-qingdao.aliyuncs.com/wod/verdantflare-app:video-minimax-h3-fast
 
 WORKDIR /app
 COPY VERSION pyproject.toml main.py spz_v2.py /app/
-RUN pip install --no-cache-dir fastapi==0.115.12 uvicorn==0.34.0 pydantic==2.11.3 plyfile==1.1 pillow==11.1.0 numpy==1.26.4 gsplat
+RUN pip install --no-cache-dir fastapi==0.115.12 uvicorn==0.34.0 pydantic==2.11.3 plyfile==1.1 pillow==11.1.0 numpy==1.26.4 gsplat==1.5.3
 
 ENV WORLD_3DGS_WORKSPACE=/workspace
 ENV WORLD_3DGS_PEAK_BUDGET_MIB=16384

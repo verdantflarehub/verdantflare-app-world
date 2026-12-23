@@ -62,6 +62,7 @@ class CyclesManifest(BaseModel):
     blend_path: str | None = None
     clearance_path_m: Annotated[list[Annotated[list[FiniteFloat], Field(min_length=3, max_length=3)]], Field(min_length=1, max_length=2048)] | None = None
     grow_grad2d: float | None = Field(default=None, strict=True, ge=0.0001, le=0.0002, allow_inf_nan=False)
+    reset_every: int | None = Field(default=None, strict=True, ge=1000, le=60000)
     sh_rest_lr: float | None = Field(default=None, strict=True, ge=0.0, le=0.0004, allow_inf_nan=False)
     train_steps: int = Field(default=7000, ge=500, le=60000)
     max_gaussians: int | None = Field(default=None, strict=True, ge=1024, le=3000000)
@@ -72,7 +73,7 @@ class CyclesManifest(BaseModel):
     def validate_coverage_and_isolation(self) -> "CyclesManifest":
         if self.sky_dome and self.clearance_path_m is not None:
             raise ValueError("Walk clearance requires sky_dome=false")
-        if self.sky_dome and (self.grow_grad2d is not None or self.sh_rest_lr is not None):
+        if self.sky_dome and (self.reset_every is not None or self.grow_grad2d is not None or self.sh_rest_lr is not None):
             raise ValueError("Indoor refinement requires sky_dome=false")
         if self.sky_dome and self.viewer_background_rgb8 is not None:
             raise ValueError("Viewer compositing requires sky_dome=false")
@@ -414,6 +415,11 @@ def alpha_stats(values):
     return dict(zip(("min", "p001", "p01", "p05", "p50"), q.tolist()))
 
 
+def should_reset_opacity(step: int, interval: int | None, refine_stop: int) -> bool:
+    # gsplat 1.5.3 uses a chained comparison with "0 & step > 0", which never fires.
+    return interval is not None and 0 < step < refine_stop and step % interval == 0
+
+
 def export_limit(manifest):
     return manifest.max_gaussians or int(os.environ.get("WORLD_3DGS_MAX_GAUSSIANS", "450000"))
 
@@ -595,6 +601,10 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
     }
 
     steps = max(manifest.train_steps, 10000)
+    reset_steps = []
+    if manifest.reset_every is not None:
+        from gsplat.strategy.ops import reset_opa
+        torch.manual_seed(42)  # Split offsets in the opt-in strategy.
     strategy = DefaultStrategy(
         prune_opa=0.005,
         grow_grad2d=grow_grad2d,
@@ -602,7 +612,7 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
         prune_scale3d=0.2,
         refine_start_iter=500,
         refine_stop_iter=int(steps * 0.75),
-        reset_every=100000,  # Preserve exact GLB surface opacities without mid-run reset collapse
+        reset_every=manifest.reset_every or 100000,
         refine_every=200,
         verbose=False,
     )
@@ -671,6 +681,10 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
         if manifest.grow_grad2d is not None and manifest.max_gaussians is not None and len(params["means"]) >= manifest.max_gaussians:
             strategy.refine_stop_iter = min(strategy.refine_stop_iter, step)
         strategy.step_post_backward(params=params, optimizers=optimizers, state=strategy_state, step=step, info=info, packed=False)
+        if should_reset_opacity(step, manifest.reset_every, strategy.refine_stop_iter):
+            reset_opa(params=params, optimizers=optimizers, state=strategy_state,
+                      value=strategy.prune_opa * 2.0)
+            reset_steps.append(step)
 
     means = params["means"]
     scales = params["scales"].clamp(-9.0, 3.0)
@@ -817,7 +831,9 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
                          alpha_weight=0.1 if background is not None else 0.0,
                          grow_grad2d=grow_grad2d, sh_rest_lr=sh_rest_lr, clearance=clearance,
                          before_cap=pre_cap_count, exported=len(means),
-                         dssim_weight=manifest.dssim_weight, curve=curve),
+                         dssim_weight=manifest.dssim_weight, curve=curve,
+                         **(dict(reset_every=manifest.reset_every, reset_steps=reset_steps, split_seed=42)
+                            if manifest.reset_every is not None else {})),
         "evaluation": "trained_sh" if manifest.sky_dome else "decoded_spz",
     }, indent=2), encoding="utf-8")
     m_sha = sha256_file(manifest_out)

@@ -135,6 +135,20 @@ class TestWorld3DGSService(unittest.TestCase):
         self.assertEqual(keep.tolist(), [False, False, True, False])
         self.assertEqual((stats["before"], stats["after"], stats["removed_large"]), (3, 1, 2))
 
+    def test_opt_in_reset_schedule(self):
+        validate = w3dgs_main.CyclesManifest.model_validate
+        self.assertIsNone(validate(_sample_manifest()).reset_every)
+        self.assertEqual(validate(dict(_sample_manifest(), sky_dome=False, reset_every=3000)).reset_every, 3000)
+        for value in (True, 999, 60001, "3000", 3000.5):
+            with self.assertRaises(ValueError):
+                validate(dict(_sample_manifest(), sky_dome=False, reset_every=value))
+        with self.assertRaises(ValueError):
+            validate(dict(_sample_manifest(), reset_every=3000))
+        reset = w3dgs_main.should_reset_opacity
+        self.assertEqual([i for i in range(15000) if reset(i, 3000, 11250)], [3000, 6000, 9000])
+        self.assertFalse(reset(6000, 3000, 6000))
+        self.assertFalse(reset(3000, None, 11250))
+
     def test_indoor_refinement_controls(self):
         validate = w3dgs_main.CyclesManifest.model_validate
         old = validate(_sample_manifest())
