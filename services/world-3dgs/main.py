@@ -60,6 +60,8 @@ class CyclesManifest(BaseModel):
     camera_convention: Literal["opengl", "opencv"] = "opengl"
     scene_glb_path: str | None = None
     blend_path: str | None = None
+    grow_grad2d: float | None = Field(default=None, strict=True, ge=0.0001, le=0.0002, allow_inf_nan=False)
+    sh_rest_lr: float | None = Field(default=None, strict=True, ge=0.0, le=0.0004, allow_inf_nan=False)
     train_steps: int = Field(default=7000, ge=500, le=60000)
     max_gaussians: int | None = Field(default=None, strict=True, ge=1024, le=3000000)
     dssim_weight: float = Field(default=0.0, strict=True, ge=0, le=1, allow_inf_nan=False)
@@ -67,6 +69,8 @@ class CyclesManifest(BaseModel):
 
     @model_validator(mode="after")
     def validate_coverage_and_isolation(self) -> "CyclesManifest":
+        if self.sky_dome and (self.grow_grad2d is not None or self.sh_rest_lr is not None):
+            raise ValueError("Indoor refinement requires sky_dome=false")
         if self.sky_dome and self.viewer_background_rgb8 is not None:
             raise ValueError("Viewer compositing requires sky_dome=false")
         if (self.reference_spz_path is None) != (self.reference_spz_sha256 is None):
@@ -555,6 +559,8 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
         "shN": torch.nn.Parameter(torch.zeros((n_pts, (sh_degree + 1) ** 2 - 1, 3), device=device)),
     })
 
+    grow_grad2d = manifest.grow_grad2d if manifest.grow_grad2d is not None else 0.0002
+    sh_rest_lr = manifest.sh_rest_lr if manifest.sh_rest_lr is not None else 8e-3 / 20.0
     lr_means_init = 1.6e-4 * scene_scale
     lr_means_final = 1.6e-6 * scene_scale
     optimizers = {
@@ -563,13 +569,13 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
         "quats": torch.optim.Adam([params["quats"]], lr=1.5e-3, eps=1e-15),
         "opacities": torch.optim.Adam([params["opacities"]], lr=5e-2, eps=1e-15),
         "sh0": torch.optim.Adam([params["sh0"]], lr=8e-3, eps=1e-15),
-        "shN": torch.optim.Adam([params["shN"]], lr=8e-3 / 20.0, eps=1e-15),
+        "shN": torch.optim.Adam([params["shN"]], lr=sh_rest_lr, eps=1e-15),
     }
 
     steps = max(manifest.train_steps, 10000)
     strategy = DefaultStrategy(
         prune_opa=0.005,
-        grow_grad2d=0.0002,
+        grow_grad2d=grow_grad2d,
         grow_scale3d=0.015,
         prune_scale3d=0.2,
         refine_start_iter=500,
@@ -639,6 +645,9 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
         loss.backward()
         for opt in optimizers.values():
             opt.step()
+        # Stop additional splits once an opt-in indoor run reaches its explicit point budget.
+        if manifest.grow_grad2d is not None and manifest.max_gaussians is not None and len(params["means"]) >= manifest.max_gaussians:
+            strategy.refine_stop_iter = min(strategy.refine_stop_iter, step)
         strategy.step_post_backward(params=params, optimizers=optimizers, state=strategy_state, step=step, info=info, packed=False)
 
     means = params["means"]
@@ -781,6 +790,7 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
         "training": dict(steps=steps, frames=len(train_cpu), max_gaussians=max_export,
                          random_background=background is not None,
                          alpha_weight=0.1 if background is not None else 0.0,
+                         grow_grad2d=grow_grad2d, sh_rest_lr=sh_rest_lr,
                          before_cap=pre_cap_count, exported=len(means),
                          dssim_weight=manifest.dssim_weight, curve=curve),
         "evaluation": "trained_sh" if manifest.sky_dome else "decoded_spz",

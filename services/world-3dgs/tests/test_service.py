@@ -118,6 +118,19 @@ class TestWorld3DGSService(unittest.TestCase):
         mixed.backward()
         self.assertTrue(torch.isfinite(x.grad).all())
 
+    def test_indoor_refinement_controls(self):
+        validate = w3dgs_main.CyclesManifest.model_validate
+        old = validate(_sample_manifest())
+        self.assertIsNone(old.grow_grad2d)
+        self.assertIsNone(old.sh_rest_lr)
+        chosen = validate(dict(_sample_manifest(), sky_dome=False, grow_grad2d=0.0001, sh_rest_lr=0.0001))
+        self.assertEqual((chosen.grow_grad2d, chosen.sh_rest_lr), (0.0001, 0.0001))
+        for bad in (dict(grow_grad2d=0.0001), dict(sh_rest_lr=0.0),
+                    dict(sky_dome=False, grow_grad2d=0.0), dict(sky_dome=False, grow_grad2d=True),
+                    dict(sky_dome=False, sh_rest_lr="0.0001"), dict(sky_dome=False, sh_rest_lr=float("nan"))):
+            with self.assertRaises(ValueError):
+                validate(dict(_sample_manifest(), **bad))
+
     def test_indoor_manifest_strict_opt_in(self):
         validate = w3dgs_main.CyclesManifest.model_validate
         self.assertTrue(validate(_sample_manifest()).sky_dome)
