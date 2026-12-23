@@ -63,6 +63,31 @@ def _sample_manifest(held_out_count: int = 3, source: str = "cycles_native_path_
 
 
 class TestWorld3DGSService(unittest.TestCase):
+    def test_background_contract(self):
+        validate = w3dgs_main.CyclesManifest.model_validate
+        self.assertIsNone(validate(_sample_manifest()).viewer_background_rgb8)
+        indoor = dict(_sample_manifest(), sky_dome=False)
+        bg = dict(viewer_background_rgb8=[216, 229, 227])
+        ref = dict(reference_spz_path="ref.spz", reference_spz_sha256="a" * 64)
+        validate(dict(indoor, **bg, **ref))
+        for bad in (dict(_sample_manifest(), **bg), dict(indoor, **ref),
+                    dict(indoor, **bg, reference_spz_path="ref.spz"),
+                    dict(indoor, viewer_background_rgb8=[0, 0, 256]),
+                    dict(indoor, viewer_background_rgb8=[1, True, 1]),
+                    dict(indoor, viewer_background_rgb8=[0, 1])):
+            with self.assertRaises(ValueError):
+                validate(bad)
+
+    def test_premultiplied_composite(self):
+        rgb = np.array([[0.2, 0.1, 0.1]])
+        bg = np.array([0.8, 0.6, 0.2])
+        self.assertIs(w3dgs_main.composite_rgb(rgb, 0.5, None), rgb)
+        np.testing.assert_allclose(w3dgs_main.composite_rgb(rgb, 0.5, bg), [[0.6, 0.4, 0.2]])
+        np.testing.assert_allclose(w3dgs_main.composite_rgb(rgb, 1, bg), rgb)
+        stats = w3dgs_main.alpha_stats(np.linspace(0, 1, 1001))
+        self.assertAlmostEqual(stats["p001"], 0.001)
+        self.assertAlmostEqual(stats["p01"], 0.01)
+
     def test_training_controls(self):
         from unittest.mock import patch
         validate = w3dgs_main.CyclesManifest.model_validate

@@ -48,6 +48,9 @@ class CyclesFrame(BaseModel):
 
 
 class CyclesManifest(BaseModel):
+    viewer_background_rgb8: Annotated[list[Annotated[int, Field(strict=True, ge=0, le=255)]], Field(min_length=3, max_length=3)] | None = None
+    reference_spz_path: str | None = None
+    reference_spz_sha256: Digest | None = None
     sky_dome: bool = Field(default=True, strict=True)
     model_config = ConfigDict(extra="forbid")
     route: Literal["route_b"]
@@ -64,6 +67,14 @@ class CyclesManifest(BaseModel):
 
     @model_validator(mode="after")
     def validate_coverage_and_isolation(self) -> "CyclesManifest":
+        if self.sky_dome and self.viewer_background_rgb8 is not None:
+            raise ValueError("Viewer compositing requires sky_dome=false")
+        if (self.reference_spz_path is None) != (self.reference_spz_sha256 is None):
+            raise ValueError("Reference SPZ requires both path and digest")
+        if self.reference_spz_path is not None and (
+            self.viewer_background_rgb8 is None or not self.reference_spz_path.lower().endswith(".spz")
+        ):
+            raise ValueError("Reference SPZ requires indoor Viewer compositing and an SPZ file")
         if self.sky_dome and self.dssim_weight:
             raise ValueError("D-SSIM requires sky_dome=false")
         ids = [f.camera_id for f in self.frames]
@@ -386,6 +397,16 @@ def _ssim_loss_torch(pred_hwc, gt_hwc):
     return 1.0 - ssim.clamp(0.0, 1.0).mean()
 
 
+def composite_rgb(rgb, alpha, background):
+    # gsplat returns premultiplied RGB over black. Target is display-encoded RGB.
+    return rgb if background is None else rgb + (1.0 - alpha) * background
+
+
+def alpha_stats(values):
+    q = np.quantile(values, [0, 0.001, 0.01, 0.05, 0.5])
+    return dict(zip(("min", "p001", "p01", "p05", "p50"), q.tolist()))
+
+
 def export_limit(manifest):
     return manifest.max_gaussians or int(os.environ.get("WORLD_3DGS_MAX_GAUSSIANS", "450000"))
 
@@ -423,6 +444,15 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
     inputs_dir = Path(inputs_dir_str)
     out_dir = Path(out_dir_str)
     t0 = time.perf_counter()
+
+    reference = None
+    if manifest.reference_spz_path is not None:
+        reference = safe_resolve_under(inputs_dir, manifest.reference_spz_path)
+        if reference.stat().st_size > MAX_SPZ_BYTES or sha256_file(reference) != manifest.reference_spz_sha256:
+            raise ValueError("REFERENCE_SPZ_DIGEST_OR_SIZE")
+        meta = decode_and_verify_spz_v2(reference)
+        if meta["sh_degree"] != 2 or meta["gaussians"] > 3000000 or meta["fractional_bits"] != 12 or meta["flags"]:
+            raise ValueError("REFERENCE_REQUIRES_INDOOR_SH2")
 
     # 1. Verify every frozen native Cycles frame SHA-256 strictly inside inputs_dir
     train_frames: list[tuple[CyclesFrame, Path]] = []
@@ -553,6 +583,10 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
 
     rng = np.random.default_rng(12345)
     order: np.ndarray = rng.permutation(len(train_cpu))
+    background = None
+    if manifest.viewer_background_rgb8 is not None:
+        background = torch.tensor(manifest.viewer_background_rgb8, device=device, dtype=torch.float32) / 255
+        bg_generator = torch.Generator(device=device).manual_seed(947)
     curve = []
     window_start = 0
     totals = torch.zeros(2, device=device)
@@ -585,7 +619,12 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
         )
         strategy.step_pre_backward(params=params, optimizers=optimizers, state=strategy_state, step=step, info=info)
         pred = renders[0]
+        if background is not None:
+            random_bg = torch.rand(3, device=device, generator=bg_generator)
+            pred = composite_rgb(pred, _alphas[0], random_bg)
         loss, mse = reconstruction_loss(pred, gt, manifest.dssim_weight)
+        if background is not None:
+            loss = loss + 0.1 * (1.0 - _alphas[0]).mean()
         if not manifest.sky_dome:
             totals += torch.stack((loss.detach(), mse.detach()))
             if (step + 1) % 500 == 0 or step + 1 == steps:
@@ -683,7 +722,7 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
                 height=h,
                 packed=False,
             )
-            pred = renders[0].clamp(0.0, 1.0)
+            pred = composite_rgb(renders[0], alphas[0], background).clamp(0.0, 1.0)
             mse = float(torch.mean((pred - gt) ** 2).item())
             psnr = 99.0 if mse < 1e-10 else round(10.0 * math.log10(1.0 / mse), 2)
             empty_ratio = round(float((alphas[0] < 0.05).float().mean().item()), 4)
@@ -693,6 +732,27 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
                 previews.append({"path": preview.name, "mime": "image/png", "role": "supporting",
                                  "size": preview.stat().st_size, "sha256": sha256_file(preview)})
             per_view_metrics.append({"camera_id": cid, "psnr_db": psnr, "empty_pixel_ratio": empty_ratio})
+
+            if not manifest.sky_dome:
+                per_view_metrics[-1]["alpha"] = alpha_stats(alphas[0].cpu().numpy())
+
+        # A reference never replaces the trained result or contributes to its gate.
+        reference_metrics = []
+        if reference is not None:
+            rx, rq, rs, ra, rc = [torch.from_numpy(x).to(device) for x in decode_for_evaluation(reference)]
+            for index, (cid, gt_u8, view, intr, w, h) in enumerate(held_cpu[:3]):
+                color, coverage, _ = rasterization(
+                    means=rx, quats=rq, scales=rs, opacities=ra, colors=rc, sh_degree=2,
+                    viewmats=torch.from_numpy(view).to(device).unsqueeze(0),
+                    Ks=torch.from_numpy(intr).to(device).unsqueeze(0), width=w, height=h, packed=False)
+                rgb = composite_rgb(color[0], coverage[0], background).clamp(0, 1)
+                err = (rgb - gt_u8.to(device=device, dtype=torch.float32) / 255).square().mean().item()
+                reference_metrics.append(dict(camera_id=cid, psnr_db=-10 * math.log10(max(err, 1e-10)),
+                                              alpha=alpha_stats(coverage[0].cpu().numpy())))
+                path = out_dir / f"reference-{index}.png"
+                Image.fromarray((rgb * 255).round().byte().cpu().numpy()).save(path)
+                previews.append(dict(path=path.name, mime="image/png", role="supporting",
+                                     size=path.stat().st_size, sha256=sha256_file(path)))
 
     mean_psnr = round(sum(m["psnr_db"] for m in per_view_metrics) / len(per_view_metrics), 2)
     max_empty = max(m["empty_pixel_ratio"] for m in per_view_metrics)
@@ -715,7 +775,12 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
         "glb_audit": glb_audit,
         "spz_verify": spz_verify,
         "sky_dome": manifest.sky_dome,
+        "viewer_background_rgb8": manifest.viewer_background_rgb8,
+        "reference_spz_sha256": manifest.reference_spz_sha256,
+        "reference_metrics": reference_metrics,
         "training": dict(steps=steps, frames=len(train_cpu), max_gaussians=max_export,
+                         random_background=background is not None,
+                         alpha_weight=0.1 if background is not None else 0.0,
                          before_cap=pre_cap_count, exported=len(means),
                          dssim_weight=manifest.dssim_weight, curve=curve),
         "evaluation": "trained_sh" if manifest.sky_dome else "decoded_spz",
@@ -891,6 +956,10 @@ def create_app(
                 fp = safe_resolve_under(inputs_dir, frame.path)
                 if fp.is_file() and sha256_file(fp) != frame.sha256:
                     raise ValueError(f"FRAME_SHA256_MISMATCH: {frame.camera_id}")
+            if manifest.reference_spz_path:
+                ref = safe_resolve_under(inputs_dir, manifest.reference_spz_path)
+                if not ref.is_file() or ref.stat().st_size > MAX_SPZ_BYTES or sha256_file(ref) != manifest.reference_spz_sha256:
+                    raise ValueError("REFERENCE_SPZ_DIGEST_OR_SIZE")
             if manifest.scene_glb_path:
                 glb_p = safe_resolve_under(inputs_dir, manifest.scene_glb_path)
                 if glb_p.is_file() and sha256_file(glb_p) != manifest.scene_sha256:

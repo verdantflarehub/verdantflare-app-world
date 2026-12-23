@@ -85,7 +85,11 @@ def decode_and_verify_spz_v2(spz_path: Path) -> dict[str, Any]:
     compressed = spz_path.read_bytes()
     if len(compressed) > V12_MAX_SPZ_BYTES:
         raise ValueError(f"PACKAGE_SIZE_EXCEEDED: {len(compressed)}")
-    raw = gzip.decompress(compressed)
+    import io
+    with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
+        raw = stream.read(256 * 1024 * 1024 + 1)
+    if len(raw) > 256 * 1024 * 1024:
+        raise ValueError("SPZ_RAW_SIZE_EXCEEDED")
     if len(raw) < 16:
         raise ValueError("SPZ_TRUNCATED_HEADER")
     magic, version, n, sh_degree, frac_bits, flags, _reserved = struct.unpack_from("<IIIBBBB", raw, 0)
