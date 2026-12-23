@@ -25,7 +25,7 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, ValidationError, model_validator
 
-from spz_v2 import decode_and_verify_spz_v2, encode_gaussians_to_spz_v2
+from spz_v2 import decode_for_evaluation, decode_and_verify_spz_v2, encode_gaussians_to_spz_v2
 
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 Name = Annotated[str, Field(min_length=1)]
@@ -48,6 +48,7 @@ class CyclesFrame(BaseModel):
 
 
 class CyclesManifest(BaseModel):
+    sky_dome: bool = Field(default=True, strict=True)
     model_config = ConfigDict(extra="forbid")
     route: Literal["route_b"]
     scene_sha256: Digest
@@ -282,7 +283,7 @@ def _read_accessor_np(doc: dict[str, Any], bin_blob: bytes, acc_idx: int) -> np.
     return arr.reshape(count, ncomp) if ncomp > 1 else arr
 
 
-def sample_points_from_glb(glb_path: Path, num_points: int = 200000, seed: int = 42) -> np.ndarray | None:
+def sample_points_from_glb(glb_path: Path, num_points: int = 200000, seed: int = 42, *, bounds: list | None = None) -> np.ndarray | None:
     """Sample surface-area-weighted 3D points directly from a glTF 2.0 GLB mesh hierarchy (Y-up meters)."""
     data = glb_path.read_bytes()
     if len(data) < 28 or data[:4] != b"glTF":
@@ -348,6 +349,9 @@ def sample_points_from_glb(glb_path: Path, num_points: int = 200000, seed: int =
     v0 = np.concatenate(tris_v0, axis=0)
     v1 = np.concatenate(tris_v1, axis=0)
     v2 = np.concatenate(tris_v2, axis=0)
+    if bounds is not None:
+        vertices = np.concatenate([v0, v1, v2])
+        bounds.extend([vertices.min(axis=0), vertices.max(axis=0)])
     areas = 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
     total_area = float(areas.sum())
     if not math.isfinite(total_area) or total_area <= 1e-8:
@@ -376,6 +380,16 @@ def _ssim_loss_torch(pred_hwc, gt_hwc):
         (mu_x * mu_x + mu_y * mu_y + c1) * (sigma_x + sigma_y + c2) + 1e-8
     )
     return 1.0 - ssim.clamp(0.0, 1.0).mean()
+
+
+def indoor_mask(xyz, alpha, bounds):
+    if len(bounds) != 2 or not np.isfinite(bounds).all():
+        raise ValueError("INDOOR_GLB_BOUNDS_REQUIRED")
+    # Test both original and SPZ 12-bit fractional coordinates at the boundary.
+    lo, hi = bounds[0] - 0.05, bounds[1] + 0.05
+    q = np.rint(xyz * 4096) / 4096
+    inside = np.all((xyz >= lo) & (xyz <= hi) & (q >= lo) & (q <= hi), axis=1)
+    return inside & (alpha.reshape(-1) >= 0.05)
 
 
 def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: str, result_file_str: str) -> None:
@@ -450,7 +464,12 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
 
     init_pts_count = int(os.environ.get("WORLD_3DGS_INIT_POINTS", "180000"))
     dome_pts_count = int(os.environ.get("WORLD_3DGS_DOME_POINTS", "24000"))
-    sampled_pts = sample_points_from_glb(glb_dst, num_points=init_pts_count)
+    bounds = []
+    if not manifest.sky_dome:
+        dome_pts_count = 0
+    sampled_pts = sample_points_from_glb(glb_dst, num_points=init_pts_count, bounds=bounds)
+    if not manifest.sky_dome and (sampled_pts is None or len(bounds) != 2):
+        raise ValueError("INDOOR_GLB_BOUNDS_REQUIRED")
     rng_init = np.random.default_rng(42)
     if sampled_pts is not None and len(sampled_pts) >= 1024:
         pt_min, pt_max = sampled_pts.min(axis=0), sampled_pts.max(axis=0)
@@ -565,7 +584,12 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
     with torch.no_grad():
         opa_01 = torch.sigmoid(opacities)
         keep = opa_01 >= 0.01
-        if int(keep.sum().item()) >= 1024:
+        if not manifest.sky_dome:
+            keep = torch.from_numpy(indoor_mask(means.detach().cpu().numpy(),
+                                    opa_01.detach().cpu().numpy(), bounds)).to(device)
+            if not keep.any():
+                raise ValueError("EMPTY_INDOOR_EXPORT")
+        if not manifest.sky_dome or int(keep.sum().item()) >= 1024:
             means = means[keep]
             scales = scales[keep]
             quats = quats[keep]
@@ -583,19 +607,44 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
             sh0 = sh0[top_idx]
             shN = shN[top_idx]
 
+    # Export before scoring. Indoor jobs retain the trained directional coefficients.
+    rgb_dc_01 = (sh0[:, 0, :] * sh_c0 + 0.5)
+    spz_path = out_dir / "scene.spz"
+    spz_meta = encode_gaussians_to_spz_v2(
+        xyz=means.detach().cpu().numpy(),
+        opacities_01=torch.sigmoid(opacities).detach().cpu().numpy(),
+        rgb_01=rgb_dc_01.detach().cpu().numpy(),
+        log_scales=scales.detach().cpu().numpy(),
+        quats_wxyz=torch.nn.functional.normalize(quats, dim=-1).detach().cpu().numpy(),
+        spz_path=spz_path,
+        sh_rest=None if manifest.sky_dome else shN.detach().cpu().numpy(),
+    )
+    spz_verify = decode_and_verify_spz_v2(spz_path)
+
     # 4. Held-out objective gate evaluation (streaming one view at a time)
     per_view_metrics: list[dict[str, Any]] = []
     with torch.no_grad():
-        sh_eval = torch.cat([sh0, shN], dim=1)
+        if manifest.sky_dome:
+            # Keep the established metric and delivery layout for existing manifests.
+            xyz = means
+            rotations = torch.nn.functional.normalize(quats, dim=-1)
+            sizes = torch.exp(scales)
+            alpha = torch.sigmoid(opacities)
+            sh_eval = torch.cat([sh0, shN], dim=1)
+        else:
+            xyz, rotations, sizes, alpha, sh_eval = [
+                torch.from_numpy(value).to(device) for value in decode_for_evaluation(spz_path)
+            ]
+        previews = []
         for cid, gt_u8, w2c_np, K_np, w, h in held_cpu:
             gt = gt_u8.to(device=device, dtype=torch.float32) / 255.0
             w2c = torch.from_numpy(w2c_np).to(device).unsqueeze(0)
             K = torch.from_numpy(K_np).to(device).unsqueeze(0)
             renders, alphas, _meta = rasterization(
-                means=means,
-                quats=torch.nn.functional.normalize(quats, dim=-1),
-                scales=torch.exp(scales),
-                opacities=torch.sigmoid(opacities),
+                means=xyz,
+                quats=rotations,
+                scales=sizes,
+                opacities=alpha,
                 colors=sh_eval,
                 sh_degree=sh_degree,
                 viewmats=w2c,
@@ -608,24 +657,16 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
             mse = float(torch.mean((pred - gt) ** 2).item())
             psnr = 99.0 if mse < 1e-10 else round(10.0 * math.log10(1.0 / mse), 2)
             empty_ratio = round(float((alphas[0] < 0.05).float().mean().item()), 4)
+            if not manifest.sky_dome and len(previews) < 3:
+                preview = out_dir / f"held-{len(previews)}.png"
+                Image.fromarray((pred * 255).round().byte().cpu().numpy()).save(preview)
+                previews.append({"path": preview.name, "mime": "image/png", "role": "supporting",
+                                 "size": preview.stat().st_size, "sha256": sha256_file(preview)})
             per_view_metrics.append({"camera_id": cid, "psnr_db": psnr, "empty_pixel_ratio": empty_ratio})
 
     mean_psnr = round(sum(m["psnr_db"] for m in per_view_metrics) / len(per_view_metrics), 2)
     max_empty = max(m["empty_pixel_ratio"] for m in per_view_metrics)
     peak_vram_mib = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 2)
-
-    # 5. Encode complete Niantic SPZ v2 (16 + 19*N) using SH0 DC color and roundtrip verify
-    rgb_dc_01 = (sh0[:, 0, :] * sh_c0 + 0.5).clamp(0.0, 1.0)
-    spz_path = out_dir / "scene.spz"
-    spz_meta = encode_gaussians_to_spz_v2(
-        xyz=means.detach().cpu().numpy(),
-        opacities_01=torch.sigmoid(opacities).detach().cpu().numpy(),
-        rgb_01=rgb_dc_01.detach().cpu().numpy(),
-        log_scales=scales.detach().cpu().numpy(),
-        quats_wxyz=torch.nn.functional.normalize(quats, dim=-1).detach().cpu().numpy(),
-        spz_path=spz_path,
-    )
-    spz_verify = decode_and_verify_spz_v2(spz_path)
 
     gc.collect()
     torch.cuda.empty_cache()
@@ -643,6 +684,8 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
         "held_out_metrics": per_view_metrics,
         "glb_audit": glb_audit,
         "spz_verify": spz_verify,
+        "sky_dome": manifest.sky_dome,
+        "evaluation": "trained_sh" if manifest.sky_dome else "decoded_spz",
     }, indent=2), encoding="utf-8")
     m_sha = sha256_file(manifest_out)
     m_bytes = manifest_out.stat().st_size
@@ -674,6 +717,7 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
             {"path": "scene.spz", "role": "world_splat", "mime": "model/spz", "size": spz_meta["spz_bytes"], "sha256": spz_meta["sha256"]},
             {"path": "scene.glb", "role": "geometry", "mime": "model/gltf-binary", "size": glb_bytes, "sha256": glb_sha},
             {"path": "dual_layer_manifest.json", "role": "supporting", "mime": "application/json", "size": m_bytes, "sha256": m_sha},
+            *previews,
         ],
     }), encoding="utf-8")
 

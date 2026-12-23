@@ -63,6 +63,48 @@ def _sample_manifest(held_out_count: int = 3, source: str = "cycles_native_path_
 
 
 class TestWorld3DGSService(unittest.TestCase):
+    def test_indoor_manifest_strict_opt_in(self):
+        validate = w3dgs_main.CyclesManifest.model_validate
+        self.assertTrue(validate(_sample_manifest()).sky_dome)
+        self.assertFalse(validate(dict(_sample_manifest(), sky_dome=False)).sky_dome)
+        for bad in ("false", None, 0):
+            with self.assertRaises(ValueError):
+                validate(dict(_sample_manifest(), sky_dome=bad))
+
+    def test_indoor_prunes_in_world_space_and_after_position_quantization(self):
+        mask = w3dgs_main.indoor_mask
+        bounds = [np.array([-1., 0., 0.]), np.array([1., 1., 1.])]
+        xyz = np.array([[0., 0., 0.], [-1.051, 0., 0.], [1.05, 0., 0.],
+                        [0., 0., 0.], [-1.049, 0., 0.]])
+        alpha = np.array([.9, .8, .7, .049, .05])
+        # 1.05 rounds up to 1.0500488 at 12 fractional bits.
+        np.testing.assert_array_equal(mask(xyz, alpha, bounds), [True, False, False, False, True])
+        with self.assertRaises(ValueError):
+            mask(xyz, alpha, [])
+
+    def test_directional_spz_color_and_readback(self):
+        from spz_v2 import decode_for_evaluation
+        import gzip
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "scene.spz"
+            ac = np.arange(-12, 12, dtype=np.float32).reshape(1, 8, 3) / 128
+            rgb = np.array([[.1, .5, .9]], dtype=np.float32)
+            encode_gaussians_to_spz_v2(np.array([[-1.25, 0., 2.5]]), np.array([.8]),
+                                      rgb, np.zeros((1, 3)), np.array([[-1., 0., 0., 0.]]),
+                                      path, sh_rest=ac)
+            raw = gzip.decompress(path.read_bytes())
+            self.assertEqual(raw[12], 2)
+            self.assertEqual(list(raw[26:29]), [73, 128, 182])
+            self.assertEqual(len(raw), 16 + 43)
+            xyz, rot, scales, alpha, sh = decode_for_evaluation(path)
+            np.testing.assert_allclose(xyz, [[-1.25, 0., 2.5]])
+            np.testing.assert_allclose(np.linalg.norm(rot, axis=1), 1., atol=1e-6)
+            np.testing.assert_allclose(scales, 1.)
+            np.testing.assert_allclose(alpha, [.8])
+            np.testing.assert_allclose(sh[:, 0] * 0.28209479177387814 + .5, rgb, atol=.004)
+            np.testing.assert_array_equal(sh[:, 1:], ac)
+
+
     def test_spz_v2_complete_16_plus_19n_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             spz_p = Path(td) / "scene.spz"

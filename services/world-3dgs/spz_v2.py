@@ -23,6 +23,7 @@ def encode_gaussians_to_spz_v2(
     spz_path: Path,
     *,
     fractional_bits: int = 12,
+    sh_rest: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Encode metric glTF Y-Up Gaussians into complete Niantic SPZ v2 (header 16B + 19B/point)."""
     xyz = np.asarray(xyz, dtype=np.float32).reshape(-1, 3)
@@ -31,7 +32,15 @@ def encode_gaussians_to_spz_v2(
         raise ValueError("cannot encode empty Gaussian set")
 
     alphas_u8 = np.clip(np.round(np.clip(opacities_01, 0.0, 1.0) * 255.0), 0, 255).astype(np.uint8).reshape(n)
-    colors_u8 = np.clip(np.round(np.clip(rgb_01, 0.0, 1.0) * 255.0), 0, 255).astype(np.uint8).reshape(n, 3)
+    # SPZ stores scaled SH coefficients, not display RGB. Preserve unclipped DC.
+    dc = (np.asarray(rgb_01).reshape(n, 3) - 0.5) / 0.28209479177387814
+    colors_u8 = np.clip(np.rint((dc * 0.15 + 0.5) * 255), 0, 255).astype(np.uint8)
+    degree, ac = 0, b""
+    if sh_rest is not None:
+        if sh_rest.shape != (n, 8, 3):
+            raise ValueError("EXPECTED_SH2")
+        degree = 2
+        ac = np.clip(np.rint(sh_rest * 128) + 128, 0, 255).astype(np.uint8).tobytes()
     scales_u8 = np.clip(np.round((np.asarray(log_scales, dtype=np.float32).reshape(n, 3) + 10.0) * 16.0), 0, 255).astype(np.uint8)
 
     q = np.asarray(quats_wxyz, dtype=np.float32).reshape(n, 4).copy()
@@ -47,7 +56,7 @@ def encode_gaussians_to_spz_v2(
         axis=-1,
     ).reshape(-1).tobytes()
 
-    header = struct.pack("<IIIBBBB", SPZ_MAGIC, SPZ_VERSION, n, 0, fractional_bits, 0, 0)
+    header = struct.pack("<IIIBBBB", SPZ_MAGIC, SPZ_VERSION, n, degree, fractional_bits, 0, 0)
     raw = (
         header
         + pos_bytes
@@ -55,6 +64,7 @@ def encode_gaussians_to_spz_v2(
         + colors_u8.reshape(-1).tobytes()
         + scales_u8.reshape(-1).tobytes()
         + rot_u8.reshape(-1).tobytes()
+        + ac
     )
     compressed = gzip.compress(raw, compresslevel=6)
     if len(compressed) > V12_MAX_SPZ_BYTES:
@@ -99,3 +109,23 @@ def decode_and_verify_spz_v2(spz_path: Path) -> dict[str, Any]:
         "compressed_bytes": len(compressed),
         "raw_bytes": len(raw),
     }
+
+
+def decode_for_evaluation(spz_path: Path) -> tuple[np.ndarray, ...]:
+    # Only consume the just-verified local artifact, including quantized alpha and rotation.
+    meta = decode_and_verify_spz_v2(spz_path)
+    n = meta["gaussians"]
+    raw = gzip.decompress(spz_path.read_bytes())
+    data = np.frombuffer(raw, np.uint8, offset=16)
+    packed = data[:9*n].reshape(n, 3, 3).astype(np.int32)
+    xyz = packed @ np.array([1, 256, 65536], dtype=np.int32)
+    xyz = ((xyz ^ 0x800000) - 0x800000).astype(np.float32) / (1 << meta["fractional_bits"])
+    alpha = data[9*n:10*n].astype(np.float32) / 255
+    dc = (data[10*n:13*n].astype(np.float32).reshape(n, 1, 3) / 255 - 0.5) / 0.15
+    scales = np.exp(data[13*n:16*n].astype(np.float32).reshape(n, 3) / 16 - 10)
+    vec = data[16*n:19*n].astype(np.float32).reshape(n, 3) / 127.5 - 1
+    w = np.sqrt(np.maximum(0, 1 - (vec**2).sum(axis=1, keepdims=True)))
+    quat = np.concatenate([w, vec], axis=1)
+    quat /= np.linalg.norm(quat, axis=1, keepdims=True)
+    ac = (data[19*n:].astype(np.float32).reshape(n, -1, 3) - 128) / 128
+    return xyz, quat, scales, alpha, np.concatenate([dc, ac], axis=1)
