@@ -118,6 +118,23 @@ class TestWorld3DGSService(unittest.TestCase):
         mixed.backward()
         self.assertTrue(torch.isfinite(x.grad).all())
 
+    def test_indoor_clearance(self):
+        import torch
+
+        validate = w3dgs_main.CyclesManifest.model_validate
+        self.assertIsNone(validate(_sample_manifest()).clearance_path_m)
+        route = [[0., 1., 0.]]
+        for bad in [dict(clearance_path_m=route), dict(sky_dome=False, clearance_path_m=[]),
+                    dict(sky_dome=False, clearance_path_m=[[0, 1]])]:
+            with self.assertRaises(ValueError):
+                validate(dict(_sample_manifest(), **bad))
+        m = validate(dict(_sample_manifest(), sky_dome=False, clearance_path_m=route))
+        xyz = torch.tensor([[0., 1., z] for z in [0.1, 0.18, 0.2, 0.01]])
+        keep = torch.tensor([True, True, True, False])
+        stats = w3dgs_main.remove_walk_floaters(xyz, torch.zeros_like(xyz), keep, m.clearance_path_m)
+        self.assertEqual(keep.tolist(), [False, False, True, False])
+        self.assertEqual((stats["before"], stats["after"], stats["removed_large"]), (3, 1, 2))
+
     def test_indoor_refinement_controls(self):
         validate = w3dgs_main.CyclesManifest.model_validate
         old = validate(_sample_manifest())

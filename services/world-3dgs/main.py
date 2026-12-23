@@ -60,6 +60,7 @@ class CyclesManifest(BaseModel):
     camera_convention: Literal["opengl", "opencv"] = "opengl"
     scene_glb_path: str | None = None
     blend_path: str | None = None
+    clearance_path_m: Annotated[list[Annotated[list[FiniteFloat], Field(min_length=3, max_length=3)]], Field(min_length=1, max_length=2048)] | None = None
     grow_grad2d: float | None = Field(default=None, strict=True, ge=0.0001, le=0.0002, allow_inf_nan=False)
     sh_rest_lr: float | None = Field(default=None, strict=True, ge=0.0, le=0.0004, allow_inf_nan=False)
     train_steps: int = Field(default=7000, ge=500, le=60000)
@@ -69,6 +70,8 @@ class CyclesManifest(BaseModel):
 
     @model_validator(mode="after")
     def validate_coverage_and_isolation(self) -> "CyclesManifest":
+        if self.sky_dome and self.clearance_path_m is not None:
+            raise ValueError("Walk clearance requires sky_dome=false")
         if self.sky_dome and (self.grow_grad2d is not None or self.sh_rest_lr is not None):
             raise ValueError("Indoor refinement requires sky_dome=false")
         if self.sky_dome and self.viewer_background_rgb8 is not None:
@@ -424,6 +427,25 @@ def reconstruction_loss(pred, gt, weight):
     return base, mse
 
 
+def remove_walk_floaters(centers, log_scales, keep, path):
+    """Drop points inside the declared free space before SPZ export and held-out scoring."""
+    import torch
+
+    route = torch.as_tensor(path, device=centers.device, dtype=centers.dtype)
+    before = int(keep.sum().item())
+    large = 0
+    for i in range(0, len(centers), 16384):
+        chunk = centers[i:i + 16384]
+        mask = keep[i:i + len(chunk)]
+        # Include a margin for 12-bit SPZ rounding on all three axes.
+        distances = torch.cdist(chunk, route, compute_mode="donot_use_mm_for_euclid_dist")
+        drop = mask & (distances.amin(dim=1) < 0.18022)
+        large += int((drop & (log_scales[i:i + len(chunk)].amax(dim=1) > math.log(0.025))).sum().item())
+        mask[drop] = False
+    return dict(radius_m=0.18, path_points=len(path), before=before,
+                after=int(keep.sum().item()), removed_large=large)
+
+
 def indoor_mask(xyz, alpha, bounds):
     if len(bounds) != 2 or not np.isfinite(bounds).all():
         raise ValueError("INDOOR_GLB_BOUNDS_REQUIRED")
@@ -660,10 +682,13 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
     # Prune near-transparent floaters and cap exported gaussians for smooth 60 FPS WebGL2 playback
     with torch.no_grad():
         opa_01 = torch.sigmoid(opacities)
+        clearance = None
         keep = opa_01 >= 0.01
         if not manifest.sky_dome:
             keep = torch.from_numpy(indoor_mask(means.detach().cpu().numpy(),
                                     opa_01.detach().cpu().numpy(), bounds)).to(device)
+            if manifest.clearance_path_m is not None:
+                clearance = remove_walk_floaters(means.detach(), scales.detach(), keep, manifest.clearance_path_m)
             if not keep.any():
                 raise ValueError("EMPTY_INDOOR_EXPORT")
         if not manifest.sky_dome or int(keep.sum().item()) >= 1024:
@@ -790,7 +815,7 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
         "training": dict(steps=steps, frames=len(train_cpu), max_gaussians=max_export,
                          random_background=background is not None,
                          alpha_weight=0.1 if background is not None else 0.0,
-                         grow_grad2d=grow_grad2d, sh_rest_lr=sh_rest_lr,
+                         grow_grad2d=grow_grad2d, sh_rest_lr=sh_rest_lr, clearance=clearance,
                          before_cap=pre_cap_count, exported=len(means),
                          dssim_weight=manifest.dssim_weight, curve=curve),
         "evaluation": "trained_sh" if manifest.sky_dome else "decoded_spz",
