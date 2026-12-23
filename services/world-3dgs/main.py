@@ -62,6 +62,7 @@ class CyclesManifest(BaseModel):
     blend_path: str | None = None
     clearance_path_m: Annotated[list[Annotated[list[FiniteFloat], Field(min_length=3, max_length=3)]], Field(min_length=1, max_length=2048)] | None = None
     grow_grad2d: float | None = Field(default=None, strict=True, ge=0.0001, le=0.0002, allow_inf_nan=False)
+    refine_stop_step: int | None = Field(default=None, strict=True, ge=501, le=60000)
     reset_every: int | None = Field(default=None, strict=True, ge=1000, le=60000)
     sh_rest_lr: float | None = Field(default=None, strict=True, ge=0.0, le=0.0004, allow_inf_nan=False)
     train_steps: int = Field(default=7000, ge=500, le=60000)
@@ -73,6 +74,8 @@ class CyclesManifest(BaseModel):
     def validate_coverage_and_isolation(self) -> "CyclesManifest":
         if self.sky_dome and self.clearance_path_m is not None:
             raise ValueError("Walk clearance requires sky_dome=false")
+        if self.refine_stop_step is not None and (self.sky_dome or self.refine_stop_step > max(self.train_steps, 10000)):
+            raise ValueError("refine_stop_step requires indoor mode and cannot exceed effective steps")
         if self.sky_dome and (self.reset_every is not None or self.grow_grad2d is not None or self.sh_rest_lr is not None):
             raise ValueError("Indoor refinement requires sky_dome=false")
         if self.sky_dome and self.viewer_background_rgb8 is not None:
@@ -415,6 +418,10 @@ def alpha_stats(values):
     return dict(zip(("min", "p001", "p01", "p05", "p50"), q.tolist()))
 
 
+def refinement_end(manifest: CyclesManifest) -> int:
+    return manifest.refine_stop_step or int(max(manifest.train_steps, 10000) * 0.75)
+
+
 def should_reset_opacity(step: int, interval: int | None, refine_stop: int) -> bool:
     # gsplat 1.5.3 uses a chained comparison with "0 & step > 0", which never fires.
     return interval is not None and 0 < step < refine_stop and step % interval == 0
@@ -473,6 +480,8 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
         raise ConnectionError("CUDA GPU runtime unavailable; Route B refuses CPU fallback")
 
     manifest = CyclesManifest.model_validate_json(manifest_json)
+    if manifest.refine_stop_step is not None:
+        torch.manual_seed(42)  # Same RNG for all explicit refinement schedules, with or without resets.
     inputs_dir = Path(inputs_dir_str)
     out_dir = Path(out_dir_str)
     t0 = time.perf_counter()
@@ -604,14 +613,15 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
     reset_steps = []
     if manifest.reset_every is not None:
         from gsplat.strategy.ops import reset_opa
-        torch.manual_seed(42)  # Split offsets in the opt-in strategy.
+    if manifest.reset_every is not None or manifest.refine_stop_step is not None:
+        torch.manual_seed(42)  # Seed split offsets independently of initialization.
     strategy = DefaultStrategy(
         prune_opa=0.005,
         grow_grad2d=grow_grad2d,
         grow_scale3d=0.015,
         prune_scale3d=0.2,
         refine_start_iter=500,
-        refine_stop_iter=int(steps * 0.75),
+        refine_stop_iter=refinement_end(manifest),
         reset_every=manifest.reset_every or 100000,
         refine_every=200,
         verbose=False,
@@ -782,7 +792,12 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
             per_view_metrics.append({"camera_id": cid, "psnr_db": psnr, "empty_pixel_ratio": empty_ratio})
 
             if not manifest.sky_dome:
-                per_view_metrics[-1]["alpha"] = alpha_stats(alphas[0].cpu().numpy())
+                coverage_cpu = alphas[0].cpu().numpy()
+                per_view_metrics[-1]["alpha"] = alpha_stats(coverage_cpu)
+                if manifest.refine_stop_step is not None and per_view_metrics[-1]["alpha"]["p01"] < 0.9:
+                    # Local diagnostic only. Index by hold order, never by a caller-supplied file name.
+                    mask = Image.fromarray(coverage_cpu.reshape(h, w) < 0.9)
+                    mask.save(out_dir / f"_low_alpha_{len(per_view_metrics)-1:03d}.png")
 
         # A reference never replaces the trained result or contributes to its gate.
         reference_metrics = []
@@ -832,6 +847,8 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
                          grow_grad2d=grow_grad2d, sh_rest_lr=sh_rest_lr, clearance=clearance,
                          before_cap=pre_cap_count, exported=len(means),
                          dssim_weight=manifest.dssim_weight, curve=curve,
+                         **(dict(refine_stop_step=manifest.refine_stop_step, effective_stop=strategy.refine_stop_iter,
+                                 torch_seed=42) if manifest.refine_stop_step is not None else {}),
                          **(dict(reset_every=manifest.reset_every, reset_steps=reset_steps, split_seed=42)
                             if manifest.reset_every is not None else {})),
         "evaluation": "trained_sh" if manifest.sky_dome else "decoded_spz",

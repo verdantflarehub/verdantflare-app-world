@@ -135,6 +135,23 @@ class TestWorld3DGSService(unittest.TestCase):
         self.assertEqual(keep.tolist(), [False, False, True, False])
         self.assertEqual((stats["before"], stats["after"], stats["removed_large"]), (3, 1, 2))
 
+    def test_refine_stop_schedule(self):
+        validate = w3dgs_main.CyclesManifest.model_validate
+        end = w3dgs_main.refinement_end
+        self.assertEqual(end(validate(dict(_sample_manifest(), train_steps=60000))), 45000)
+        self.assertEqual(end(validate(dict(_sample_manifest(), train_steps=7000))), 7500)
+        for value in (True, 500, "15000", 15000.5, 60001):
+            with self.assertRaises(ValueError):
+                validate(dict(_sample_manifest(), train_steps=60000, sky_dome=False, refine_stop_step=value))
+        for sky, steps in [(True, 60000), (False, 14000)]:
+            with self.assertRaises(ValueError):
+                validate(dict(_sample_manifest(), sky_dome=sky, train_steps=steps, refine_stop_step=15000))
+        m = validate(dict(_sample_manifest(), sky_dome=False, train_steps=60000,
+                          refine_stop_step=15000, reset_every=3000))
+        self.assertEqual(end(m), 15000)
+        self.assertEqual([i for i in range(60000) if w3dgs_main.should_reset_opacity(i, m.reset_every, end(m))],
+                         [3000, 6000, 9000, 12000])
+
     def test_opt_in_reset_schedule(self):
         validate = w3dgs_main.CyclesManifest.model_validate
         self.assertIsNone(validate(_sample_manifest()).reset_every)
