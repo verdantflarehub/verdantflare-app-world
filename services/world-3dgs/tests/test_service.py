@@ -63,6 +63,36 @@ def _sample_manifest(held_out_count: int = 3, source: str = "cycles_native_path_
 
 
 class TestWorld3DGSService(unittest.TestCase):
+    def test_training_controls(self):
+        from unittest.mock import patch
+        validate = w3dgs_main.CyclesManifest.model_validate
+        legacy = validate(_sample_manifest())
+        self.assertEqual(legacy.dssim_weight, 0)
+        with patch.dict("os.environ", WORLD_3DGS_MAX_GAUSSIANS="450000"):
+            self.assertEqual(w3dgs_main.export_limit(legacy), 450000)
+            indoor = validate(dict(_sample_manifest(), sky_dome=False, max_gaussians=2500000,
+                                   dssim_weight=0.2, train_steps=45000))
+            self.assertEqual(w3dgs_main.export_limit(indoor), 2500000)
+        for bad in [dict(max_gaussians=3000001), dict(max_gaussians=True), dict(max_gaussians=0),
+                    dict(dssim_weight=0.2), dict(sky_dome=False, dssim_weight=-1),
+                    dict(sky_dome=False, dssim_weight=1.1), dict(train_steps=60001)]:
+            with self.assertRaises(ValueError):
+                validate(dict(_sample_manifest(), **bad))
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "training runtime only")
+    def test_structural_loss(self):
+        import torch
+        torch.set_num_threads(2)
+        x = torch.linspace(0, 1, 768).reshape(16, 16, 3).requires_grad_()
+        y = x.detach().flip(0)
+        old, mse = w3dgs_main.reconstruction_loss(x, y, 0)
+        self.assertTrue(torch.equal(old, 0.85 * (x-y).abs().mean() + 0.15 * mse))
+        self.assertAlmostEqual(w3dgs_main._ssim_loss_torch(y, y).item(), 0, places=5)
+        mixed, _ = w3dgs_main.reconstruction_loss(x, y, 0.2)
+        self.assertGreater(mixed.item(), old.item())
+        mixed.backward()
+        self.assertTrue(torch.isfinite(x.grad).all())
+
     def test_indoor_manifest_strict_opt_in(self):
         validate = w3dgs_main.CyclesManifest.model_validate
         self.assertTrue(validate(_sample_manifest()).sky_dome)

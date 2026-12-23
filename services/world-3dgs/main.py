@@ -57,11 +57,15 @@ class CyclesManifest(BaseModel):
     camera_convention: Literal["opengl", "opencv"] = "opengl"
     scene_glb_path: str | None = None
     blend_path: str | None = None
-    train_steps: int = Field(default=7000, ge=500, le=30000)
+    train_steps: int = Field(default=7000, ge=500, le=60000)
+    max_gaussians: int | None = Field(default=None, strict=True, ge=1024, le=3000000)
+    dssim_weight: float = Field(default=0.0, strict=True, ge=0, le=1, allow_inf_nan=False)
     frames: Annotated[list[CyclesFrame], Field(min_length=5)]
 
     @model_validator(mode="after")
     def validate_coverage_and_isolation(self) -> "CyclesManifest":
+        if self.sky_dome and self.dssim_weight:
+            raise ValueError("D-SSIM requires sky_dome=false")
         ids = [f.camera_id for f in self.frames]
         if len(set(ids)) != len(ids):
             raise ValueError("duplicate camera_id in frames")
@@ -366,7 +370,7 @@ def sample_points_from_glb(glb_path: Path, num_points: int = 200000, seed: int =
 
 
 def _ssim_loss_torch(pred_hwc, gt_hwc):
-    """Fast pure-PyTorch 11x11 box/avg SSIM loss on [H, W, 3] tensors in [0, 1]."""
+    """Fast pure-PyTorch 7x7 box/avg SSIM loss on [H, W, 3] tensors in [0, 1]."""
     import torch.nn.functional as F
     x = pred_hwc.permute(2, 0, 1).unsqueeze(0)
     y = gt_hwc.permute(2, 0, 1).unsqueeze(0)
@@ -377,9 +381,22 @@ def _ssim_loss_torch(pred_hwc, gt_hwc):
     sigma_xy = F.avg_pool2d(x * y, 7, 1, 3) - mu_x * mu_y
     c1, c2 = 0.01 ** 2, 0.03 ** 2
     ssim = ((2.0 * mu_x * mu_y + c1) * (2.0 * sigma_xy + c2)) / (
-        (mu_x * mu_x + mu_y * mu_y + c1) * (sigma_x + sigma_y + c2) + 1e-8
+        (mu_x * mu_x + mu_y * mu_y + c1) * (sigma_x + sigma_y + c2)
     )
     return 1.0 - ssim.clamp(0.0, 1.0).mean()
+
+
+def export_limit(manifest):
+    return manifest.max_gaussians or int(os.environ.get("WORLD_3DGS_MAX_GAUSSIANS", "450000"))
+
+
+def reconstruction_loss(pred, gt, weight):
+    import torch.nn.functional as F
+    mse = F.mse_loss(pred, gt)
+    base = 0.85 * F.l1_loss(pred, gt) + 0.15 * mse
+    if weight:
+        base = (1 - weight) * base + weight * _ssim_loss_torch(pred, gt)
+    return base, mse
 
 
 def indoor_mask(xyz, alpha, bounds):
@@ -536,6 +553,9 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
 
     rng = np.random.default_rng(12345)
     order: np.ndarray = rng.permutation(len(train_cpu))
+    curve = []
+    window_start = 0
+    totals = torch.zeros(2, device=device)
     for step in range(steps):
         if step % len(train_cpu) == 0:
             order = rng.permutation(len(train_cpu))
@@ -565,7 +585,16 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
         )
         strategy.step_pre_backward(params=params, optimizers=optimizers, state=strategy_state, step=step, info=info)
         pred = renders[0]
-        loss = 0.85 * torch.nn.functional.l1_loss(pred, gt) + 0.15 * torch.nn.functional.mse_loss(pred, gt)
+        loss, mse = reconstruction_loss(pred, gt, manifest.dssim_weight)
+        if not manifest.sky_dome:
+            totals += torch.stack((loss.detach(), mse.detach()))
+            if (step + 1) % 500 == 0 or step + 1 == steps:
+                avg_loss, avg_mse = (totals / (step + 1 - window_start)).tolist()
+                curve.append(dict(step=step + 1, train_loss=avg_loss,
+                                  train_psnr_db=-10 * math.log10(max(avg_mse, 1e-12)),
+                                  gaussians=len(params["means"])))
+                totals.zero_()
+                window_start = step + 1
         for opt in optimizers.values():
             opt.zero_grad(set_to_none=True)
         loss.backward()
@@ -597,7 +626,8 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
             sh0 = sh0[keep]
             shN = shN[keep]
             opa_01 = opa_01[keep]
-        max_export = int(os.environ.get("WORLD_3DGS_MAX_GAUSSIANS", "450000"))
+        max_export = export_limit(manifest)
+        pre_cap_count = len(means)
         if means.shape[0] > max_export:
             top_idx = torch.topk(opa_01, k=max_export, largest=True).indices
             means = means[top_idx]
@@ -685,6 +715,9 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
         "glb_audit": glb_audit,
         "spz_verify": spz_verify,
         "sky_dome": manifest.sky_dome,
+        "training": dict(steps=steps, frames=len(train_cpu), max_gaussians=max_export,
+                         before_cap=pre_cap_count, exported=len(means),
+                         dssim_weight=manifest.dssim_weight, curve=curve),
         "evaluation": "trained_sh" if manifest.sky_dome else "decoded_spz",
     }, indent=2), encoding="utf-8")
     m_sha = sha256_file(manifest_out)
