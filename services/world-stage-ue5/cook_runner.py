@@ -163,6 +163,45 @@ def safe_package_subpath(root: Path, rel_path: str, field_path: str) -> Path:
     return resolved
 
 
+def validate_stage_options(rig):
+    """Optional stage-rig/v1 extensions; linear environment RGB, display background bytes."""
+    def check(x, lo, hi, path):
+        if (type(x) not in (float, int) or not math.isfinite(x) or not lo <= x <= hi):
+            raise StageRigCookError("INVALID_STAGE_RIG", "Out of range", path)
+
+    extra = {}
+    if "environment" in rig:
+        env = rig["environment"]
+        if not isinstance(env, dict) or set(env) != {"intensity", "color", "background_srgb8"}:
+            raise StageRigCookError("INVALID_STAGE_RIG", "Invalid environment", "environment")
+        check(env["intensity"], 0, 100, "environment.intensity")
+        for name in ("color", "background_srgb8"):
+            rgb = env[name]
+            if not isinstance(rgb, list) or len(rgb) != 3:
+                raise StageRigCookError("INVALID_STAGE_RIG", "Expected RGB triple", name)
+            for x in rgb:
+                check(x, 0, 1 if name == "color" else 255, "environment." + name)
+                if name == "background_srgb8" and x != int(x):
+                    raise StageRigCookError("INVALID_STAGE_RIG", "Expected bytes", name)
+        extra["environment"] = env
+    if "white_temp_k" in rig["color_pipeline"]:
+        temp = rig["color_pipeline"]["white_temp_k"]
+        check(temp, 1800, 12000, "color_pipeline.white_temp_k")
+        extra["white_temp_k"] = temp
+    for i, light in enumerate(rig.get("lights", [])):
+        if not isinstance(light, dict):
+            raise StageRigCookError("INVALID_STAGE_RIG", "Expected light", f"lights[{i}]")
+        kind = light.get("kind", "point")
+        if ("width_m" in light) != ("height_m" in light):
+            raise StageRigCookError("INVALID_STAGE_RIG", "Unpaired rect dimensions", f"lights[{i}]")
+        for key in ("width_m", "height_m", "source_radius_m"):
+            if key in light:
+                if kind not in (("point", "spot") if key == "source_radius_m" else ("rect",)):
+                    raise StageRigCookError("INVALID_STAGE_RIG", "Incompatible light kind", f"lights[{i}].{key}")
+                check(light[key], 0.0001, 100, f"lights[{i}].{key}")
+    return extra
+
+
 def validate_stage_rig_for_cook(package_dir: Path, stage_rig: dict[str, Any]) -> dict[str, Any]:
     """Fail-closed validation of Stage Rig v1 before invoking UE5 Interchange or DLC Cook."""
     if stage_rig.get("schema_version") != "stage-rig/v1":
@@ -249,6 +288,7 @@ def validate_stage_rig_for_cook(package_dir: Path, stage_rig: dict[str, Any]) ->
         })
 
     return {
+        **validate_stage_options(stage_rig),
         "scene_glb_path": str(glb_path),
         "scene_glb_sha256": actual_sha,
         "manual_ev100": float(ev100),
@@ -269,7 +309,7 @@ def compute_composite_cook_cache_key(scene_glb_sha256: str, stage_rig: dict[str,
     canonical_rig = json.dumps(stage_rig, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     rig_sha = hashlib.sha256(canonical_rig.encode("utf-8")).hexdigest()
     envelope = {
-        "cook_protocol": "ue-interchange-uat-iostore-v9",
+        "cook_protocol": "ue-interchange-uat-iostore-v10",
         "stable_pso_sha256": stable_pso_sha256,
         "package_id": package_id,
         "base_release": BASE_RELEASE_VERSION,

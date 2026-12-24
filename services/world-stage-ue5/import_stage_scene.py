@@ -84,7 +84,96 @@ def bind_material_roles(meshes, overrides, mount):
     return bindings
 
 
-def spawn_stage_rig(plan):
+def glb_triangle_count(document):
+    """Count primitives once per mesh asset, independent of scene instancing."""
+    total = 0
+    for mesh in document["meshes"]:
+        for primitive in mesh["primitives"]:
+            mode = primitive.get("mode", 4)
+            if mode not in (4, 5, 6):
+                continue
+            index = primitive["indices"] if "indices" in primitive else primitive["attributes"]["POSITION"]
+            n = document["accessors"][index]["count"]
+            if n < 3 or (mode == 4 and n % 3):
+                raise ValueError("Invalid glTF triangle count")
+            total += n // 3 if mode == 4 else n - 2
+    return total
+
+
+def check_import_counts(expected, records):
+    actual = sum(r["lod0"] for r in records.values())
+    if not expected or expected != actual or any(r["enabled"] for r in records.values()):
+        raise ValueError(f"Static mesh fidelity failure: source={expected} LOD0={actual}")
+
+
+def configure_meshes(meshes, expected):
+    editor = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
+    audit = {}
+    for path, mesh in meshes.items():
+        settings = editor.get_nanite_settings(mesh)
+        record = {"import_enabled": settings.enabled, "import_lod0": mesh.get_num_triangles(0),
+                  "fallback_percent_triangles": settings.fallback_percent_triangles,
+                  "fallback_relative_error": settings.fallback_relative_error}
+        if settings.enabled:
+            settings.enabled = False
+            editor.set_nanite_settings(mesh, settings, True)
+        record.update(enabled=editor.get_nanite_settings(mesh).enabled, lod0=mesh.get_num_triangles(0))
+        audit[path] = record
+    check_import_counts(expected, audit)
+    return {"source": expected, "meshes": audit}
+
+
+def add_environment(actors, mount, plan):
+    env = plan["environment"]
+    # Decode display RGB and compensate manual exposure before UE film mapping.
+    def channel(byte):
+        v = byte / 255.0
+        linear = v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4
+        return linear * (2 ** plan["manual_ev100"])
+
+    rgb = [channel(x) for x in env["background_srgb8"]]
+    mat = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
+        "M_StageSky", mount, unreal.Material, unreal.MaterialFactoryNew())
+    mat.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_UNLIT)
+    mat.set_editor_property("two_sided", True)
+    mat.set_editor_property("is_sky", True)
+    lib = unreal.MaterialEditingLibrary
+    color = lib.create_material_expression(mat, unreal.MaterialExpressionConstant3Vector, -200, 0)
+    color.set_editor_property("constant", unreal.LinearColor(*rgb, 1))
+    if not lib.connect_material_property(color, "", unreal.MaterialProperty.MP_EMISSIVE_COLOR):
+        raise RuntimeError("Sky material output unavailable")
+    lib.recompile_material(mat)
+    # The static mesh factory queries viewport hit proxies even under NullRHI.
+    # Duplicate only a leaf actor and replace its component mesh, never the asset.
+    template = next(a for a in actors.get_all_level_actors()
+                    if isinstance(a, unreal.StaticMeshActor) and not a.get_attached_actors())
+    dome = actors.duplicate_actor(template)
+    dome.detach_from_actor(*([unreal.DetachmentRule.KEEP_WORLD] * 3))
+    dome.set_actor_label("VFStageSky")
+    dome.set_editor_property("tags", [])
+    comp = dome.static_mesh_component
+    comp.set_mobility(unreal.ComponentMobility.MOVABLE)
+    dome.set_actor_location_and_rotation(unreal.Vector(), unreal.Rotator(), False, True)
+    comp.set_editor_property("override_materials", [])
+    comp.set_static_mesh(unreal.load_asset("/Engine/BasicShapes/Sphere.Sphere"))
+    comp.set_material(0, mat)
+    comp.set_cast_shadow(False)
+    comp.set_collision_enabled(unreal.CollisionEnabled.NO_COLLISION)
+    comp.set_editor_property("affect_distance_field_lighting", False)
+    comp.set_editor_property("visible_in_ray_tracing", False)
+    dome.set_actor_scale3d(unreal.Vector(3000, 3000, 3000))
+    sky = actors.spawn_actor_from_class(unreal.SkyLight, unreal.Vector(0, 0, 100))
+    light = sky.get_component_by_class(unreal.SkyLightComponent)
+    light.set_mobility(unreal.ComponentMobility.MOVABLE)
+    light.set_editor_property("sky_distance_threshold", 100000.0)
+    light.set_cast_shadows(True)
+    light.set_light_color(unreal.LinearColor(*env["color"], 1))
+    light.set_intensity(env["intensity"])
+    light.recapture_sky()
+    return {"sky_rgb": rgb, "intensity": light.get_editor_property("intensity")}
+
+
+def spawn_stage_rig(plan, mount):
     actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
     def spawn(cls, spec, name):
         rot = unreal.Quat(*spec["ue_rotation_xyzw"]).rotator()
@@ -94,7 +183,7 @@ def spawn_stage_rig(plan):
         return actor
 
     lights = {}
-    classes = {"directional": unreal.DirectionalLight, "point": unreal.PointLight, "spot": unreal.SpotLight}
+    classes = {"directional": unreal.DirectionalLight, "point": unreal.PointLight, "spot": unreal.SpotLight, "rect": unreal.RectLight}
     for spec in plan["converted_lights"]:
         kind = spec["kind"]
         actor = spawn(classes[kind], spec, spec["light_id"])
@@ -102,7 +191,18 @@ def spawn_stage_rig(plan):
         light.set_mobility(unreal.ComponentMobility.MOVABLE)
         if kind != "directional":
             light.set_editor_property("intensity_units", unreal.LightUnits.CANDELAS)
-        intensity = spec["illuminance_lux"] if kind == "directional" else spec["luminous_intensity_cd"]
+        if kind == "directional":
+            intensity = spec["illuminance_lux"]
+        elif "luminous_flux_lm" in spec:
+            light.set_editor_property("intensity_units", unreal.LightUnits.LUMENS)
+            intensity = spec["luminous_flux_lm"]
+        else:
+            intensity = spec["luminous_intensity_cd"]
+        if kind == "rect" and "width_m" in spec:
+            light.set_source_width(100 * spec["width_m"])
+            light.set_source_height(100 * spec["height_m"])
+        if "source_radius_m" in spec:
+            light.set_source_radius(100 * spec["source_radius_m"])
         light.set_intensity(intensity)
         light.set_editor_property("use_temperature", True)
         light.set_temperature(spec["kelvin"])
@@ -119,7 +219,7 @@ def spawn_stage_rig(plan):
         camera.set_aspect_ratio(width / height)
         camera.set_field_of_view(math.degrees(2 * math.atan(width / (2 * spec["focal_length_mm"]))))
         exposure = camera.get_editor_property("post_process_settings")
-        # EV100 = log2(N² / t) at ISO 100. UE camera_shutter_speed is 1/t.
+        # EV100 at ISO 100, shutter speed in inverse seconds.
         aperture = 4.0
         for field, value in {
             "auto_exposure_method": unreal.AutoExposureMethod.AEM_MANUAL,
@@ -131,6 +231,9 @@ def spawn_stage_rig(plan):
         }.items():
             exposure.set_editor_property("override_" + field, True)
             exposure.set_editor_property(field, value)
+        if "white_temp_k" in plan:
+            exposure.set_editor_property("override_white_temp", True)
+            exposure.set_editor_property("white_temp", plan["white_temp_k"])
         camera.set_editor_property("post_process_settings", exposure)
         camera.set_editor_property("post_process_blend_weight", 1.0)
         if index == 0:
@@ -139,7 +242,10 @@ def spawn_stage_rig(plan):
         ev100 = math.log2(settings.camera_shutter_speed * settings.depth_of_field_fstop ** 2
                           * 100.0 / settings.camera_iso)
         cameras.append({"camera_id": spec["camera_id"], "ev100": ev100})
-    return {"lights": lights, "cameras": cameras}
+    result = {"lights": lights, "cameras": cameras}
+    if "environment" in plan:
+        result["environment"] = add_environment(actors, mount, plan)
+    return result
 
 
 def import_scene():
@@ -176,14 +282,20 @@ def import_scene():
                 meshes[mesh.get_path_name()] = mesh
     if not meshes:
         raise RuntimeError("Interchange imported no static meshes into the scene plugin")
+    with path.open("rb") as stream:
+        stream.seek(12)
+        length, kind = struct.unpack("<I4s", stream.read(8))
+        source_count = glb_triangle_count(json.loads(stream.read(length)))
+    audit = configure_meshes(meshes, source_count)
     bindings = bind_material_roles(meshes, overrides, mount)
-    rig = spawn_stage_rig(plan)
+    rig = spawn_stage_rig(plan, mount)
     if not level.save_current_level() or not unreal.EditorAssetLibrary.save_directory(mount):
         raise RuntimeError("Unable to save imported scene assets")
     Path(os.environ["VF_IMPORT_RECEIPT"]).write_text(
         json.dumps({"level": mount + "/Stage", "meshes": sorted(meshes), "material_bindings": bindings,
-                    "stage_rig": rig}), encoding="utf-8"
+                    "stage_rig": rig, "geometry": audit}), encoding="utf-8"
     )
 
 
-import_scene()
+if "VF_IMPORT_PLAN" in os.environ:
+    import_scene()
