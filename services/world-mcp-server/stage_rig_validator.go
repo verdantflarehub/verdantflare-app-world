@@ -1,6 +1,6 @@
 package main
 
-// Stage Rig v1 fail-closed static validator (design §3.1, acceptance S1).
+// Stage Rig v1 fail-closed static validator (design 搂3.1, acceptance S1).
 //
 // Every rejection is a structured 422 INVALID_STAGE_RIG carrying the exact
 // field path. Validation runs strictly before any :5056 lease request or Cook
@@ -141,7 +141,14 @@ func (m MapPackageSource) Open(rel string) (io.ReadCloser, error) {
 }
 
 // StageRig is the validated, typed rig.
+type StageEnvironment struct {
+	Intensity  float64    `json:"intensity"`
+	Color      [3]float64 `json:"color"`
+	Background [3]uint8   `json:"background_srgb8"`
+}
+
 type StageRig struct {
+	Environment       *StageEnvironment     `json:"environment,omitempty"`
 	SchemaVersion     string                `json:"schema_version"`
 	Backdrop          StageRigBackdrop      `json:"backdrop"`
 	ColorPipeline     StageRigColor         `json:"color_pipeline"`
@@ -165,12 +172,16 @@ type StageRigBackdrop struct {
 }
 
 type StageRigColor struct {
-	WorkingSpace  string  `json:"working_space"`
-	ViewTransform string  `json:"view_transform"`
-	ManualEV100   float64 `json:"manual_ev100"`
+	WhiteTempK    *float64 `json:"white_temp_k,omitempty"`
+	WorkingSpace  string   `json:"working_space"`
+	ViewTransform string   `json:"view_transform"`
+	ManualEV100   float64  `json:"manual_ev100"`
 }
 
 type StageRigLight struct {
+	WidthM                        *float64   `json:"width_m,omitempty"`
+	HeightM                       *float64   `json:"height_m,omitempty"`
+	SourceRadiusM                 *float64   `json:"source_radius_m,omitempty"`
 	LightID                       string     `json:"light_id"`
 	Kind                          string     `json:"kind"`
 	PositionM                     [3]float64 `json:"position_m"`
@@ -253,7 +264,7 @@ func ValidateStageRig(raw []byte, src StagePackageSource) (*StageRig, *StageRigE
 	}
 	w := rigWalker{}
 	rig := &StageRig{}
-	obj, e := w.object("$", root, []string{"schema_version", "backdrop", "color_pipeline", "lights", "cameras", "material_overrides"}, []string{"schema_version", "backdrop", "color_pipeline"})
+	obj, e := w.object("$", root, []string{"schema_version", "backdrop", "color_pipeline", "lights", "cameras", "material_overrides", "environment"}, []string{"schema_version", "backdrop", "color_pipeline"})
 	if e != nil {
 		return nil, e
 	}
@@ -268,6 +279,37 @@ func ValidateStageRig(raw []byte, src StagePackageSource) (*StageRig, *StageRigE
 	}
 	if e = w.color(&rig.ColorPipeline, obj["color_pipeline"]); e != nil {
 		return nil, e
+	}
+	if v, ok := obj["environment"]; ok {
+		fields := []string{"intensity", "color", "background_srgb8"}
+		env, err := w.object("environment", v, fields, fields)
+		if err != nil {
+			return nil, err
+		}
+		a := new(StageEnvironment)
+		if a.Intensity, err = w.rangeNum("environment.intensity", env["intensity"], 0, 100); err != nil {
+			return nil, err
+		}
+		for _, key := range fields[1:] {
+			arr, err := w.vec("environment."+key, env[key], 3)
+			if err != nil {
+				return nil, err
+			}
+			for j, x := range arr {
+				if key == "color" {
+					if x < 0 || x > 1 {
+						return nil, rigErr("environment.color", "linear components must be in [0,1]")
+					}
+					a.Color[j] = x
+				} else {
+					if x < 0 || x > 255 || x != math.Trunc(x) {
+						return nil, rigErr("environment.background_srgb8", "expected RGB bytes")
+					}
+					a.Background[j] = uint8(x)
+				}
+			}
+		}
+		rig.Environment = a
 	}
 	if v, ok := obj["lights"]; ok {
 		if rig.Lights, e = w.lights(v); e != nil {
@@ -511,7 +553,7 @@ func (w rigWalker) backdrop(out *StageRigBackdrop, v any) *StageRigError {
 }
 
 func (w rigWalker) color(out *StageRigColor, v any) *StageRigError {
-	obj, e := w.object("color_pipeline", v, []string{"working_space", "view_transform", "manual_ev100", "auto_exposure"}, []string{"working_space", "view_transform", "manual_ev100"})
+	obj, e := w.object("color_pipeline", v, []string{"working_space", "view_transform", "manual_ev100", "auto_exposure", "white_temp_k"}, []string{"working_space", "view_transform", "manual_ev100"})
 	if e != nil {
 		return e
 	}
@@ -529,6 +571,13 @@ func (w rigWalker) color(out *StageRigColor, v any) *StageRigError {
 	}
 	if out.ManualEV100, e = w.rangeNum("color_pipeline.manual_ev100", obj["manual_ev100"], -6, 16); e != nil {
 		return e
+	}
+	if t, ok := obj["white_temp_k"]; ok {
+		value, err := w.rangeNum("color_pipeline.white_temp_k", t, 1800, 12000)
+		if err != nil {
+			return err
+		}
+		out.WhiteTempK = &value
 	}
 	if ae, ok := obj["auto_exposure"]; ok {
 		if b, isBool := ae.(bool); !isBool || b {
@@ -550,7 +599,7 @@ func (w rigWalker) lights(v any) ([]StageRigLight, *StageRigError) {
 	out := make([]StageRigLight, 0, len(arr))
 	for i, item := range arr {
 		f := fmt.Sprintf("lights[%d]", i)
-		obj, e := w.object(f, item, []string{"light_id", "kind", "position_m", "rotation_xyzw", "illuminance_lux", "luminous_intensity_cd", "luminous_flux_lm", "kelvin", "tint_rgb", "cast_shadows", "volumetric_scattering_intensity", "fixture_node_name", "enabled"}, []string{"light_id", "kind", "position_m", "rotation_xyzw", "kelvin", "tint_rgb", "cast_shadows", "volumetric_scattering_intensity"})
+		obj, e := w.object(f, item, []string{"light_id", "kind", "position_m", "rotation_xyzw", "illuminance_lux", "luminous_intensity_cd", "luminous_flux_lm", "kelvin", "tint_rgb", "cast_shadows", "volumetric_scattering_intensity", "fixture_node_name", "enabled", "width_m", "height_m", "source_radius_m"}, []string{"light_id", "kind", "position_m", "rotation_xyzw", "kelvin", "tint_rgb", "cast_shadows", "volumetric_scattering_intensity"})
 		if e != nil {
 			return nil, e
 		}
@@ -609,6 +658,28 @@ func (w rigWalker) lights(v any) ([]StageRigLight, *StageRigError) {
 		}
 		if photometric != 1 {
 			return nil, rigErr(f, "exactly one photometric quantity (illuminance_lux | luminous_intensity_cd | luminous_flux_lm) is required")
+		}
+		for _, dim := range []struct {
+			name    string
+			target  **float64
+			allowed bool
+		}{
+			{"width_m", &l.WidthM, l.Kind == "rect"}, {"height_m", &l.HeightM, l.Kind == "rect"},
+			{"source_radius_m", &l.SourceRadiusM, l.Kind == "point" || l.Kind == "spot"},
+		} {
+			if raw, ok := obj[dim.name]; ok {
+				if !dim.allowed {
+					return nil, rigErr(f+"."+dim.name, "incompatible light kind")
+				}
+				value, err := w.rangeNum(f+"."+dim.name, raw, 0.0001, 100)
+				if err != nil {
+					return nil, err
+				}
+				*dim.target = &value
+			}
+		}
+		if (l.WidthM == nil) != (l.HeightM == nil) {
+			return nil, rigErr(f, "rect dimensions must be paired")
 		}
 		if l.Kelvin, e = w.rangeNum(f+".kelvin", obj["kelvin"], 1800, 12000); e != nil {
 			return nil, e

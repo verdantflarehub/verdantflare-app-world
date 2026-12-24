@@ -184,3 +184,33 @@ func TestStageRigRejectsNonGLBContainer(t *testing.T) {
 		t.Fatal("non-glb accepted", err)
 	}
 }
+
+func TestOptionalIndoorRig(t *testing.T) {
+	configure := func(d map[string]any) {
+		d["environment"] = map[string]any{"intensity": 0.32, "color": []any{1, 1, 1}, "background_srgb8": []any{154, 154, 154}}
+		d["color_pipeline"].(map[string]any)["white_temp_k"] = 5000
+		l := d["lights"].([]any)[1].(map[string]any)
+		l["kind"] = "rect"
+		l["width_m"] = 1.5
+		l["height_m"] = 2.0
+	}
+	src, raw := mutateRig(t, configure)
+	rig, e := ValidateStageRig(raw, src)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if rig.Environment.Background[0] != 154 || *rig.ColorPipeline.WhiteTempK != 5000 || *rig.Lights[1].WidthM != 1.5 {
+		t.Fatal("lost optional rig fields")
+	}
+	for _, bad := range []func(map[string]any){
+		func(d map[string]any) { d["environment"].(map[string]any)["background_srgb8"] = []any{1, 2, 3.1} },
+		func(d map[string]any) { d["color_pipeline"].(map[string]any)["white_temp_k"] = 0 },
+		func(d map[string]any) { delete(d["lights"].([]any)[1].(map[string]any), "height_m") },
+		func(d map[string]any) { d["lights"].([]any)[1].(map[string]any)["source_radius_m"] = .1 },
+	} {
+		src, raw := mutateRig(t, func(d map[string]any) { configure(d); bad(d) })
+		if _, e := ValidateStageRig(raw, src); e == nil {
+			t.Fatal("invalid optional field accepted")
+		}
+	}
+}
