@@ -135,6 +135,20 @@ class TestWorld3DGSService(unittest.TestCase):
         self.assertEqual(keep.tolist(), [False, False, True, False])
         self.assertEqual((stats["before"], stats["after"], stats["removed_large"]), (3, 1, 2))
 
+    def test_indoor_depth_replay(self):
+        from depth_audit import summarize
+        result = summarize(np.array([2.21, 2.19, 3.]), np.array([2., 2., 2.]), np.array([True, True, False]))
+        self.assertEqual(result, dict(valid=2, behind=1, ratio=0.5))
+        spec = dict(spz_path="local.spz", sha256="a"*64, poses=[np.eye(4).flatten().tolist()],
+                    width=1280, height=720, fov_y=65)
+        validate = w3dgs_main.CyclesManifest.model_validate
+        m = dict(_sample_manifest(), sky_dome=False, viewer_background_rgb8=[216, 229, 227], depth_audit=spec)
+        self.assertEqual(validate(m).depth_audit.width, 1280)
+        for bad in (dict(sky_dome=True), dict(depth_audit=dict(spec, sha256="bad")),
+                    dict(depth_audit=dict(spec, width=9999)), dict(depth_audit=dict(spec, poses=[]))):
+            with self.assertRaises(ValueError):
+                validate({**m, **bad})
+
     def test_refine_stop_schedule(self):
         validate = w3dgs_main.CyclesManifest.model_validate
         end = w3dgs_main.refinement_end

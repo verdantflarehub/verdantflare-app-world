@@ -25,6 +25,7 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, ValidationError, model_validator
 
+from depth_audit import DepthAudit, measure
 from spz_v2 import decode_for_evaluation, decode_and_verify_spz_v2, encode_gaussians_to_spz_v2
 
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
@@ -48,6 +49,7 @@ class CyclesFrame(BaseModel):
 
 
 class CyclesManifest(BaseModel):
+    depth_audit: DepthAudit | None = None
     viewer_background_rgb8: Annotated[list[Annotated[int, Field(strict=True, ge=0, le=255)]], Field(min_length=3, max_length=3)] | None = None
     reference_spz_path: str | None = None
     reference_spz_sha256: Digest | None = None
@@ -72,6 +74,11 @@ class CyclesManifest(BaseModel):
 
     @model_validator(mode="after")
     def validate_coverage_and_isolation(self) -> "CyclesManifest":
+        if self.depth_audit is not None and (
+            self.sky_dome or self.viewer_background_rgb8 is None or self.reference_spz_path is not None
+            or not self.scene_glb_path or self.clearance_path_m is not None
+        ):
+            raise ValueError("Depth replay requires an indoor GLB, viewer background and no reference or clearance")
         if self.sky_dome and self.clearance_path_m is not None:
             raise ValueError("Walk clearance requires sky_dome=false")
         if self.refine_stop_step is not None and (self.sky_dome or self.refine_stop_step > max(self.train_steps, 10000)):
@@ -309,7 +316,7 @@ def _read_accessor_np(doc: dict[str, Any], bin_blob: bytes, acc_idx: int) -> np.
     return arr.reshape(count, ncomp) if ncomp > 1 else arr
 
 
-def sample_points_from_glb(glb_path: Path, num_points: int = 200000, seed: int = 42, *, bounds: list | None = None) -> np.ndarray | None:
+def sample_points_from_glb(glb_path: Path, num_points: int = 200000, seed: int = 42, *, bounds: list | None = None, parts: list | None = None) -> np.ndarray | None:
     """Sample surface-area-weighted 3D points directly from a glTF 2.0 GLB mesh hierarchy (Y-up meters)."""
     data = glb_path.read_bytes()
     if len(data) < 28 or data[:4] != b"glTF":
@@ -362,6 +369,9 @@ def sample_points_from_glb(glb_path: Path, num_points: int = 200000, seed: int =
                     tris_v0.append(tri_pts[:, 0])
                     tris_v1.append(tri_pts[:, 1])
                     tris_v2.append(tri_pts[:, 2])
+                if parts is not None:
+                    material = doc["materials"][prim["material"]].get("name", "") if "material" in prim else ""
+                    parts.append((np.stack((tris_v0[-1], tris_v1[-1], tris_v2[-1]), axis=1), material))
         for ch in node.get("children") or []:
             _visit(ch, world_mat)
 
@@ -469,83 +479,10 @@ def indoor_mask(xyz, alpha, bounds):
     return inside & (alpha.reshape(-1) >= 0.05)
 
 
-def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: str, result_file_str: str) -> None:
-    """Isolated GPU subprocess so CUDA context & 100% VRAM are reclaimed by OS on exit."""
+def _train_spz(manifest, train_frames, train_cpu, glb_dst, device, out_dir):
     import torch
-    from PIL import Image
     from gsplat.rendering import rasterization
     from gsplat.strategy import DefaultStrategy
-
-    if not torch.cuda.is_available():
-        raise ConnectionError("CUDA GPU runtime unavailable; Route B refuses CPU fallback")
-
-    manifest = CyclesManifest.model_validate_json(manifest_json)
-    if manifest.refine_stop_step is not None:
-        torch.manual_seed(42)  # Same RNG for all explicit refinement schedules, with or without resets.
-    inputs_dir = Path(inputs_dir_str)
-    out_dir = Path(out_dir_str)
-    t0 = time.perf_counter()
-
-    reference = None
-    if manifest.reference_spz_path is not None:
-        reference = safe_resolve_under(inputs_dir, manifest.reference_spz_path)
-        if reference.stat().st_size > MAX_SPZ_BYTES or sha256_file(reference) != manifest.reference_spz_sha256:
-            raise ValueError("REFERENCE_SPZ_DIGEST_OR_SIZE")
-        meta = decode_and_verify_spz_v2(reference)
-        if meta["sh_degree"] != 2 or meta["gaussians"] > 3000000 or meta["fractional_bits"] != 12 or meta["flags"]:
-            raise ValueError("REFERENCE_REQUIRES_INDOOR_SH2")
-
-    # 1. Verify every frozen native Cycles frame SHA-256 strictly inside inputs_dir
-    train_frames: list[tuple[CyclesFrame, Path]] = []
-    held_out_frames: list[tuple[CyclesFrame, Path]] = []
-    for frame in manifest.frames:
-        fp = safe_resolve_under(inputs_dir, frame.path)
-        if not fp.is_file():
-            raise RuntimeError(f"native Cycles frame missing: {frame.path}")
-        if sha256_file(fp) != frame.sha256:
-            raise RuntimeError(f"SHA-256 mismatch for native frame {frame.camera_id}")
-        (held_out_frames if frame.held_out else train_frames).append((frame, fp))
-
-    # 2. Prepare & verify Dual-UV scene.glb
-    glb_dst = out_dir / "scene.glb"
-    if manifest.scene_glb_path:
-        glb_src = safe_resolve_under(inputs_dir, manifest.scene_glb_path)
-        if not glb_src.is_file():
-            raise RuntimeError(f"scene_glb_path missing: {manifest.scene_glb_path}")
-        if sha256_file(glb_src) != manifest.scene_sha256:
-            raise RuntimeError("scene_glb_path SHA-256 mismatch against manifest.scene_sha256")
-        shutil.copy2(glb_src, glb_dst)
-    else:
-        blend_src = safe_resolve_under(inputs_dir, str(manifest.blend_path))
-        blender_bin = os.environ.get("BLENDER_BIN", "blender")
-        bake_script = os.environ.get("CYCLES_DUALUV_BAKE_SCRIPT", "")
-        if not bake_script or not Path(bake_script).is_file():
-            raise ConnectionError("CYCLES_DUALUV_BAKE_SCRIPT not available in runtime image")
-        proc = subprocess.run(
-            [blender_bin, "--background", str(blend_src), "--python", bake_script, "--", str(out_dir)],
-            timeout=900,
-            check=False,
-        )
-        if proc.returncode != 0 or not glb_dst.is_file():
-            raise RuntimeError(f"Blender Dual-UV bake failed exitcode={proc.returncode}")
-
-    glb_audit = inspect_glb_dual_uv(glb_dst)
-
-    # 3. Stream frames from CPU to GPU per step + GLB surface-prior initialization + gsplat DefaultStrategy
-    device = torch.device("cuda")
-    torch.cuda.empty_cache()
-    torch.cuda.reset_peak_memory_stats()
-
-    def _load_cpu_view(frame: CyclesFrame, fp: Path):
-        im = Image.open(fp).convert("RGB")
-        w, h = im.size
-        gt_cpu = torch.from_numpy(np.array(im, dtype=np.uint8, copy=True))
-        w2c_np = world_from_camera_to_opencv_w2c(frame.world_from_camera, manifest.camera_convention)
-        K_np = np.asarray(frame.intrinsics, dtype=np.float32).reshape(3, 3)
-        return gt_cpu, w2c_np, K_np, w, h
-
-    train_cpu = [_load_cpu_view(f, fp) for f, fp in train_frames]
-    held_cpu = [(f.camera_id, *_load_cpu_view(f, fp)) for f, fp in held_out_frames]
 
     cam_centers = np.stack([np.asarray(f.world_from_camera, dtype=np.float32).reshape(4, 4)[:3, 3] for f, _ in train_frames])
     scene_scale = float(max(np.linalg.norm(cam_centers - cam_centers.mean(axis=0), axis=1).max() * 1.1, 2.0))
@@ -746,6 +683,116 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
         spz_path=spz_path,
         sh_rest=None if manifest.sky_dome else shN.detach().cpu().numpy(),
     )
+    training = dict(steps=steps, frames=len(train_cpu), max_gaussians=max_export,
+                         random_background=background is not None,
+                         alpha_weight=0.1 if background is not None else 0.0,
+                         grow_grad2d=grow_grad2d, sh_rest_lr=sh_rest_lr, clearance=clearance,
+                         before_cap=pre_cap_count, exported=len(means),
+                         dssim_weight=manifest.dssim_weight, curve=curve,
+                         **(dict(refine_stop_step=manifest.refine_stop_step, effective_stop=strategy.refine_stop_iter,
+                                 torch_seed=42) if manifest.refine_stop_step is not None else {}),
+                         **(dict(reset_every=manifest.reset_every, reset_steps=reset_steps, split_seed=42)
+                            if manifest.reset_every is not None else {}))
+    return spz_meta, training, (means, quats, scales, opacities, sh0, shN)
+
+
+def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: str, result_file_str: str) -> None:
+    """Isolated GPU subprocess so CUDA context & 100% VRAM are reclaimed by OS on exit."""
+    import torch
+    from PIL import Image
+    from gsplat.rendering import rasterization
+
+    if not torch.cuda.is_available():
+        raise ConnectionError("CUDA GPU runtime unavailable; Route B refuses CPU fallback")
+
+    manifest = CyclesManifest.model_validate_json(manifest_json)
+    if manifest.refine_stop_step is not None:
+        torch.manual_seed(42)  # Same RNG for all explicit refinement schedules, with or without resets.
+    inputs_dir = Path(inputs_dir_str)
+    out_dir = Path(out_dir_str)
+    t0 = time.perf_counter()
+
+    reference = None
+    if manifest.reference_spz_path is not None:
+        reference = safe_resolve_under(inputs_dir, manifest.reference_spz_path)
+        if reference.stat().st_size > MAX_SPZ_BYTES or sha256_file(reference) != manifest.reference_spz_sha256:
+            raise ValueError("REFERENCE_SPZ_DIGEST_OR_SIZE")
+        meta = decode_and_verify_spz_v2(reference)
+        if meta["sh_degree"] != 2 or meta["gaussians"] > 3000000 or meta["fractional_bits"] != 12 or meta["flags"]:
+            raise ValueError("REFERENCE_REQUIRES_INDOOR_SH2")
+
+    # 1. Verify every frozen native Cycles frame SHA-256 strictly inside inputs_dir
+    train_frames: list[tuple[CyclesFrame, Path]] = []
+    held_out_frames: list[tuple[CyclesFrame, Path]] = []
+    for frame in manifest.frames:
+        fp = safe_resolve_under(inputs_dir, frame.path)
+        if not fp.is_file():
+            raise RuntimeError(f"native Cycles frame missing: {frame.path}")
+        if sha256_file(fp) != frame.sha256:
+            raise RuntimeError(f"SHA-256 mismatch for native frame {frame.camera_id}")
+        (held_out_frames if frame.held_out else train_frames).append((frame, fp))
+
+    # 2. Prepare & verify Dual-UV scene.glb
+    glb_dst = out_dir / "scene.glb"
+    if manifest.scene_glb_path:
+        glb_src = safe_resolve_under(inputs_dir, manifest.scene_glb_path)
+        if not glb_src.is_file():
+            raise RuntimeError(f"scene_glb_path missing: {manifest.scene_glb_path}")
+        if sha256_file(glb_src) != manifest.scene_sha256:
+            raise RuntimeError("scene_glb_path SHA-256 mismatch against manifest.scene_sha256")
+        shutil.copy2(glb_src, glb_dst)
+    else:
+        blend_src = safe_resolve_under(inputs_dir, str(manifest.blend_path))
+        blender_bin = os.environ.get("BLENDER_BIN", "blender")
+        bake_script = os.environ.get("CYCLES_DUALUV_BAKE_SCRIPT", "")
+        if not bake_script or not Path(bake_script).is_file():
+            raise ConnectionError("CYCLES_DUALUV_BAKE_SCRIPT not available in runtime image")
+        proc = subprocess.run(
+            [blender_bin, "--background", str(blend_src), "--python", bake_script, "--", str(out_dir)],
+            timeout=900,
+            check=False,
+        )
+        if proc.returncode != 0 or not glb_dst.is_file():
+            raise RuntimeError(f"Blender Dual-UV bake failed exitcode={proc.returncode}")
+
+    glb_audit = inspect_glb_dual_uv(glb_dst)
+
+    # 3. Stream frames from CPU to GPU per step + GLB surface-prior initialization + gsplat DefaultStrategy
+    device = torch.device("cuda")
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+
+    def _load_cpu_view(frame: CyclesFrame, fp: Path):
+        im = Image.open(fp).convert("RGB")
+        w, h = im.size
+        gt_cpu = torch.from_numpy(np.array(im, dtype=np.uint8, copy=True))
+        w2c_np = world_from_camera_to_opencv_w2c(frame.world_from_camera, manifest.camera_convention)
+        K_np = np.asarray(frame.intrinsics, dtype=np.float32).reshape(3, 3)
+        return gt_cpu, w2c_np, K_np, w, h
+
+    train_cpu = [_load_cpu_view(f, fp) for f, fp in train_frames]
+    held_cpu = [(f.camera_id, *_load_cpu_view(f, fp)) for f, fp in held_out_frames]
+
+    spz_path = out_dir / "scene.spz"
+    sh_degree = 2
+    background = None
+    if manifest.viewer_background_rgb8 is not None:
+        background = torch.tensor(manifest.viewer_background_rgb8, device=device, dtype=torch.float32) / 255
+    audit = manifest.depth_audit
+    depth_report = None
+    if audit is None:
+        spz_meta, training, tensors = _train_spz(manifest, train_frames, train_cpu, glb_dst, device, out_dir)
+        means, quats, scales, opacities, sh0, shN = tensors
+    else:
+        source = safe_resolve_under(inputs_dir, audit.spz_path)
+        if source.stat().st_size > MAX_SPZ_BYTES or sha256_file(source) != audit.sha256:
+            raise ValueError("DEPTH_AUDIT_DIGEST_OR_SIZE")
+        meta = decode_and_verify_spz_v2(source)
+        if meta["sh_degree"] != 2 or meta["gaussians"] > 3000000 or meta["fractional_bits"] != 12 or meta["flags"]:
+            raise ValueError("DEPTH_AUDIT_REQUIRES_INDOOR_SH2")
+        shutil.copyfile(source, spz_path)
+        spz_meta = dict(exported_gaussians=meta["gaussians"], spz_bytes=source.stat().st_size, sha256=audit.sha256)
+        training = dict(steps=0, frames=0, mode="depth_replay", source_sha256=audit.sha256)
     spz_verify = decode_and_verify_spz_v2(spz_path)
 
     # 4. Held-out objective gate evaluation (streaming one view at a time)
@@ -799,6 +846,12 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
                     mask = Image.fromarray(coverage_cpu.reshape(h, w) < 0.9)
                     mask.save(out_dir / f"_low_alpha_{len(per_view_metrics)-1:03d}.png")
 
+        if audit is not None:
+            parts = []
+            sample_points_from_glb(glb_dst, 1, parts=parts)
+            depth_report = measure(audit, parts, held_cpu, (xyz, rotations, sizes, alpha, sh_eval),
+                                   background, out_dir, world_from_camera_to_opencv_w2c, manifest.camera_convention)
+
         # A reference never replaces the trained result or contributes to its gate.
         reference_metrics = []
         if reference is not None:
@@ -841,16 +894,8 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
         "viewer_background_rgb8": manifest.viewer_background_rgb8,
         "reference_spz_sha256": manifest.reference_spz_sha256,
         "reference_metrics": reference_metrics,
-        "training": dict(steps=steps, frames=len(train_cpu), max_gaussians=max_export,
-                         random_background=background is not None,
-                         alpha_weight=0.1 if background is not None else 0.0,
-                         grow_grad2d=grow_grad2d, sh_rest_lr=sh_rest_lr, clearance=clearance,
-                         before_cap=pre_cap_count, exported=len(means),
-                         dssim_weight=manifest.dssim_weight, curve=curve,
-                         **(dict(refine_stop_step=manifest.refine_stop_step, effective_stop=strategy.refine_stop_iter,
-                                 torch_seed=42) if manifest.refine_stop_step is not None else {}),
-                         **(dict(reset_every=manifest.reset_every, reset_steps=reset_steps, split_seed=42)
-                            if manifest.reset_every is not None else {})),
+        "training": training,
+        **({"depth_audit": depth_report} if depth_report is not None else {}),
         "evaluation": "trained_sh" if manifest.sky_dome else "decoded_spz",
     }, indent=2), encoding="utf-8")
     m_sha = sha256_file(manifest_out)
@@ -858,10 +903,10 @@ def _gsplat_worker_proc(manifest_json: str, inputs_dir_str: str, out_dir_str: st
 
     elapsed = round(time.perf_counter() - t0, 3)
     Path(result_file_str).write_text(json.dumps({
-        "engine_version": "gsplat-cycles-dualuv-5090",
+        "engine_version": "gsplat-cycles-dualuv-5090" if audit is None else "gsplat-depth-replay-5090",
         "elapsed_sec": elapsed,
         "peak_vram_mib": peak_vram_mib,
-        "train_views": len(train_frames),
+        "train_views": len(train_frames) if audit is None else 0,
         "held_out_views": len(held_out_frames),
         "mean_held_out_psnr": mean_psnr,
         "max_empty_pixel_ratio": max_empty,
