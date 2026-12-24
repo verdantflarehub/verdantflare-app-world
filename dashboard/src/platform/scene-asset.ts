@@ -1,4 +1,4 @@
-import type { L0BackdropCamera } from '../components/StageL0Viewer.vue'
+import type { L0Backdrop, L0BackdropCamera } from '../components/StageL0Viewer.vue'
 import { assetDomain } from './world-catalog.ts'
 import type { AssetFile, AssetOpen } from './world-model.ts'
 
@@ -36,6 +36,7 @@ export interface SceneAssetInspection {
   downloadTargetFile?: AssetFile
   cameras: SceneCameraEntry[]
   l0Cameras: L0BackdropCamera[]
+  l0Splat: Pick<L0Backdrop, 'photoreal_splat' | 'splat_transform' | 'splat_options'>
   fileSizes: Record<string, number>
 }
 
@@ -50,6 +51,10 @@ function parseJson(raw?: string | null): Record<string, unknown> | null {
   } catch {
     return null
   }
+}
+
+function isNums(value: unknown, length: number): value is number[] {
+  return Array.isArray(value) && value.length === length && value.every(n => typeof n === 'number' && Number.isFinite(n))
 }
 
 export function formatByteSize(bytes?: number | null): string {
@@ -241,6 +246,33 @@ export function inspectSceneAsset(
     }
   }
 
+  if (!l0Cameras.length && Array.isArray(setDoc?.cameras)) {
+    for (const raw of setDoc.cameras) {
+      const c = asObj(raw)
+      if (typeof c?.id !== 'string' || !isNums(c.position, 3) || !isNums(c.target, 3)) continue
+      l0Cameras.push({
+        camera_id: c.id,
+        position_m: c.position as [number, number, number],
+        target_m: c.target as [number, number, number],
+        ...(typeof c.fov_y_deg === 'number' ? { fov_y_deg: c.fov_y_deg } : {}),
+        ...(typeof c.clip_near_m === 'number' ? { clip_near_m: c.clip_near_m } : {}),
+        ...(typeof c.clip_far_m === 'number' ? { clip_far_m: c.clip_far_m } : {}),
+      })
+    }
+  }
+
+  const splatEntry = Array.isArray(setDoc?.files)
+    ? setDoc.files.map(asObj).find(f => f?.role === 'splat')
+    : Object.values(asObj(setDoc?.files) || {}).map(asObj).find(f => f?.role === 'splat')
+  const l0Splat: SceneAssetInspection['l0Splat'] = {}
+  if (schemaVer === '1.2' && splatEntry && sceneSpzFile) {
+    l0Splat.photoreal_splat = true
+    const transform = Array.isArray(splatEntry.transform) ? splatEntry.transform.flat() : null
+    if (isNums(transform, 16)) l0Splat.splat_transform = transform
+    const options = asObj(splatEntry.render_options)
+    if (options) l0Splat.splat_options = options as SceneAssetInspection['l0Splat']['splat_options']
+  }
+
   if (cameras.length === 0 && imageFiles.length > 0) {
     imageFiles.forEach((img, index) => {
       const base = (cleanPath(img.path).split('/').pop() || `预览 ${index + 1}`).replace(/\.[^.]+$/, '')
@@ -305,6 +337,7 @@ export function inspectSceneAsset(
     downloadTargetFile: sceneGlbFile || sceneSpzFile || setJsonFile || rigJsonFile,
     cameras,
     l0Cameras,
+    l0Splat,
     fileSizes,
   }
 }

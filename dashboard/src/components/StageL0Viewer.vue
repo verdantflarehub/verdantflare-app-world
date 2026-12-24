@@ -2,12 +2,15 @@
 // L0 client-side walkthrough: renders the set revision's backdrop/scene.glb and the far-field
 // scene.spz (Spark Gaussian splats) in the browser with zero server GPU, starting from the rig's
 // main camera. three.js and Spark are loaded on demand so they stay out of the main bundle.
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 export interface L0BackdropCamera {
   camera_id: string
   position_m: [number, number, number]
-  rotation_xyzw: [number, number, number, number]
+  rotation_xyzw?: [number, number, number, number]
+  /** Set package cameras aim at a point instead of carrying a quaternion. */
+  target_m?: [number, number, number]
+  fov_y_deg?: number
   sensor_height_mm?: number
   focal_length_mm?: number
   clip_near_m?: number
@@ -17,9 +20,13 @@ export interface L0Backdrop {
   scene_glb_url: string
   scene_spz_url?: string
   cameras: L0BackdropCamera[]
+  /** Set package v1.2: scene.spz is the whole photoreal set, shown alone as in the Viewer app. */
+  photoreal_splat?: boolean
+  splat_transform?: number[]
+  splat_options?: { maxPixelRadius?: number; clipXY?: number; [key: string]: number | boolean | undefined }
 }
 
-const props = defineProps<{ load: () => Promise<L0Backdrop> }>()
+const props = defineProps<{ load: () => Promise<L0Backdrop>; cameraId?: string }>()
 const emit = defineEmits<{ (e: 'ready', info: { glb: boolean; spz: boolean }): void }>()
 
 const canvasEl = ref<HTMLCanvasElement | null>(null)
@@ -28,15 +35,17 @@ const phase = ref<'loading' | 'ready' | 'error'>('loading')
 const detail = ref('正在读取固定片场包…')
 const progress = ref({ glb: 0, spz: 0 })
 const hasSpz = ref(false)
+const hasGlb = ref(true)
 
 let disposed = false
 let frame = 0
 let resizeObs: ResizeObserver | null = null
 let cleanup: (() => void) | null = null
-let resetView: (() => void) | null = null
+let resetView: ((cameraId?: string) => void) | null = null
 
 function pct(v: number) { return Math.round(v * 100) }
-function backToMainCamera() { resetView?.() }
+function backToMainCamera() { resetView?.(props.cameraId) }
+watch(() => props.cameraId, id => resetView?.(id))
 
 onMounted(async () => {
   try {
@@ -52,7 +61,8 @@ onMounted(async () => {
     const renderer = new THREE.WebGLRenderer({ canvas: canvasEl.value, antialias: true, powerPreference: 'high-performance' })
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
     renderer.outputColorSpace = THREE.SRGBColorSpace
-    renderer.toneMapping = THREE.ACESFilmicToneMapping
+    const photoreal = !!backdrop.photoreal_splat && !!backdrop.scene_spz_url
+    renderer.toneMapping = photoreal ? THREE.NoToneMapping : THREE.ACESFilmicToneMapping
     const scene = new THREE.Scene()
     scene.background = new THREE.Color(0x0d1210)
     scene.add(new THREE.HemisphereLight(0xdfe8ff, 0x2a2520, 1.1))
@@ -60,26 +70,41 @@ onMounted(async () => {
     sun.position.set(8, 20, 6)
     scene.add(sun)
 
-    const cam = backdrop.cameras.find(c => c.camera_id === 'cam_dolly_main') || backdrop.cameras[0]
-    const vfov = cam?.focal_length_mm && cam?.sensor_height_mm ? (2 * Math.atan(cam.sensor_height_mm / 2 / cam.focal_length_mm) * 180) / Math.PI : 45
-    const camera = new THREE.PerspectiveCamera(vfov, 16 / 9, cam?.clip_near_m || 0.1, cam?.clip_far_m || 2000)
+    const mainCam = backdrop.cameras.find(c => c.camera_id === 'cam_dolly_main') || backdrop.cameras[0]
+    const vfovOf = (c?: L0BackdropCamera) => c?.fov_y_deg
+      || (c?.focal_length_mm && c?.sensor_height_mm ? (2 * Math.atan(c.sensor_height_mm / 2 / c.focal_length_mm) * 180) / Math.PI : 45)
+    const camera = new THREE.PerspectiveCamera(vfovOf(mainCam), 16 / 9, mainCam?.clip_near_m || 0.1, mainCam?.clip_far_m || 2000)
     const controls = new OrbitControls(camera, canvasEl.value)
     controls.enableDamping = true
-    resetView = () => {
+    if (photoreal) {
+      // Inside a room, orbiting a distant target swings the camera through walls: look around in place.
+      controls.rotateSpeed = -0.35
+      controls.enableZoom = false
+      canvasEl.value.addEventListener('wheel', event => {
+        event.preventDefault()
+        camera.fov = Math.min(80, Math.max(20, camera.fov + event.deltaY * 0.03))
+        camera.updateProjectionMatrix()
+      }, { passive: false })
+    }
+    resetView = cameraId => {
+      const cam = backdrop.cameras.find(c => c.camera_id === cameraId) || mainCam
       if (cam) {
         camera.position.set(...cam.position_m)
-        camera.quaternion.set(...cam.rotation_xyzw)
+        if (cam.rotation_xyzw) camera.quaternion.set(...cam.rotation_xyzw)
+        else if (cam.target_m) camera.lookAt(...cam.target_m)
+        camera.fov = vfovOf(cam)
+        camera.updateProjectionMatrix()
       } else {
         camera.position.set(0, 1.6, 6)
         camera.lookAt(0, 1.2, 0)
       }
       const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion)
-      controls.target.copy(camera.position).addScaledVector(forward, 8)
+      controls.target.copy(camera.position).addScaledVector(forward, photoreal ? 0.1 : 8)
       controls.update()
     }
-    resetView()
+    resetView(props.cameraId)
 
-    const sparkRenderer = new spark.SparkRenderer({ renderer })
+    const sparkRenderer = new spark.SparkRenderer({ ...(photoreal ? backdrop.splat_options : {}), renderer })
     scene.add(sparkRenderer)
 
     const resize = () => {
@@ -94,8 +119,9 @@ onMounted(async () => {
 
     const loads: Promise<unknown>[] = []
     let glbOk = false, spzOk = false
-    detail.value = '正在下载 scene.glb…'
-    loads.push(new Promise<void>((resolve, reject) => {
+    const loadGlb = () => new Promise<void>((resolve, reject) => {
+      hasGlb.value = true
+      detail.value = '正在下载 scene.glb…'
       new GLTFLoader().load(backdrop.scene_glb_url, gltf => {
         if (!disposed) scene.add(gltf.scene)
         glbOk = true
@@ -104,13 +130,24 @@ onMounted(async () => {
       }, ev => {
         if (ev.total) progress.value = { ...progress.value, glb: ev.loaded / ev.total }
       }, err => reject(err))
-    }))
+    })
+    // The photoreal splat stands alone; the mesh is only its fallback, so skip that download.
+    hasGlb.value = !photoreal
+    if (photoreal) detail.value = '正在下载 scene.spz…'
+    else if (backdrop.scene_glb_url) loads.push(loadGlb())
     let splat: InstanceType<typeof spark.SplatMesh> | null = null
     if (backdrop.scene_spz_url) {
       hasSpz.value = true
       splat = new spark.SplatMesh({ url: backdrop.scene_spz_url, fileType: spark.SplatFileType.SPZ })
+      const transform = backdrop.splat_transform
+      if (photoreal && transform?.length === 16) {
+        splat.applyMatrix4(new THREE.Matrix4().fromArray(transform).transpose()) // row-major contract
+      }
       scene.add(splat)
-      loads.push(splat.initialized.then(() => { spzOk = true; progress.value = { ...progress.value, spz: 1 } }))
+      const splatLoad = splat.initialized.then(() => { spzOk = true; progress.value = { ...progress.value, spz: 1 } })
+      loads.push(photoreal && backdrop.scene_glb_url
+        ? splatLoad.catch(async cause => { await loadGlb(); throw cause })
+        : splatLoad)
     }
 
     const tick = () => {
@@ -163,7 +200,7 @@ defineExpose({ resetView: backToMainCamera })
     <div v-if="phase !== 'ready'" class="l0-status" role="status">
       <strong>{{ phase === 'error' ? 'L0 预览不可用' : '正在载入 L0 端侧漫游' }}</strong>
       <span>{{ detail }}</span>
-      <span v-if="phase === 'loading'">scene.glb {{ pct(progress.glb) }}%<template v-if="hasSpz"> · scene.spz {{ pct(progress.spz) }}%</template></span>
+      <span v-if="phase === 'loading'"><template v-if="hasGlb">scene.glb {{ pct(progress.glb) }}%</template><template v-if="hasGlb && hasSpz"> · scene.spz {{ pct(progress.spz) }}%</template></span>
     </div>
     <div v-else-if="detail" class="l0-status l0-status-soft" role="status">{{ detail }}</div>
     <button v-if="phase === 'ready'" type="button" class="l0-reset" @click="backToMainCamera">回到主机位</button>

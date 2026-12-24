@@ -152,3 +152,24 @@ test('inspectSceneAsset degrades cleanly for static image-only scene reference',
   assert.equal(info.cameras.length, 1)
   assert.equal(formatByteSize(1536), '1.5 KiB')
 })
+
+test('inspectSceneAsset feeds the L0 view from set.json when the package carries no stage_rig.json', () => {
+  const files = ['set.json', 'scene.glb', 'scene.spz', 'stage-rig.json'].map((name, n) => ({
+    file_id: `f${n}`, path: `blender/A4/${name}`, role: 'output', content_ref: ref(n + 1),
+  }))
+  const asset = {
+    asset_id: 'a', asset_version_id: 'v',
+    manifest: { schema_version: 1, kind: 'asset-version', asset_id: 'a', name: '两居室', asset_type: 'scene', subjects: [], files, source: {}, depends_on: [] },
+  } as unknown as AssetOpen
+  const camera = { id: 'living', label: '客厅', position: [4.8, 1.65, 3.8], target: [6, 1.24, 1], fov_y_deg: 58.7, clip_near_m: 0.05 }
+  const identity = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+  const doc = {
+    schema_version: '1.2',
+    cameras: [camera, { id: 'broken', position: [1, 2], target: [0, 0, 0] }],
+    files: [{ path: 'scene.spz', role: 'splat', transform: identity, render_options: { maxPixelRadius: 2048 } }],
+  }
+  const info = inspectSceneAsset(asset, { setJson: JSON.stringify(doc) })
+  assert.deepEqual(info.l0Cameras, [{ camera_id: 'living', position_m: [4.8, 1.65, 3.8], target_m: [6, 1.24, 1], fov_y_deg: 58.7, clip_near_m: 0.05 }])
+  assert.deepEqual(info.l0Splat, { photoreal_splat: true, splat_transform: identity.flat(), splat_options: { maxPixelRadius: 2048 } })
+  assert.deepEqual(inspectSceneAsset(asset, { setJson: JSON.stringify({ ...doc, schema_version: '1.1' }) }).l0Splat, {})
+})

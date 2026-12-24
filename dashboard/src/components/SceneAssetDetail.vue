@@ -47,6 +47,7 @@ let alive = true
 let hidden = false
 let revoked = false
 let generation = 0
+let metadataLoad: Promise<void> = Promise.resolve()
 let abortController = new AbortController()
 
 const shortID = (value: string) => (value ? `${value.slice(0, 8)}…` : '—')
@@ -170,6 +171,8 @@ async function resolveControlledDownloadUrl(file: AssetFile): Promise<string> {
 }
 
 async function loadL0FromAsset(): Promise<L0Backdrop> {
+  // Cameras and splat options come from set.json, which is still loading when the hero mounts.
+  await metadataLoad
   const glbFile = info.value.sceneGlbFile
   const spzFile = info.value.sceneSpzFile
   if (!glbFile && !spzFile) throw new Error('当前场景版本未包含可端侧漫游的 scene.glb 或 scene.spz。')
@@ -181,6 +184,7 @@ async function loadL0FromAsset(): Promise<L0Backdrop> {
     scene_glb_url: glbUrl,
     scene_spz_url: spzUrl,
     cameras: info.value.l0Cameras,
+    ...info.value.l0Splat,
   }
 }
 
@@ -263,7 +267,7 @@ function fileSizeText(file: AssetFile): string {
 
 watch(
   () => [props.asset.asset_id, props.asset.asset_version_id],
-  () => void loadMetadata(),
+  () => { metadataLoad = loadMetadata() },
   { immediate: true }
 )
 
@@ -278,7 +282,7 @@ const stopLifecycle = appSDK.lifecycle.subscribe(event => {
   }
   if (event === 'active') {
     hidden = false
-    if (!revoked) void loadMetadata()
+    if (!revoked) metadataLoad = loadMetadata()
   }
 })
 
@@ -401,6 +405,7 @@ onBeforeUnmount(() => {
               v-if="info.has3DPreview && heroMode === 'l0'"
               :key="`${asset.asset_id}:${asset.asset_version_id}`"
               :load="loadL0FromAsset"
+              :camera-id="activeCamera?.id"
             />
             <img
               v-else-if="activeImageUrl"
