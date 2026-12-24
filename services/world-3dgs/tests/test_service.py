@@ -135,6 +135,27 @@ class TestWorld3DGSService(unittest.TestCase):
         self.assertEqual(keep.tolist(), [False, False, True, False])
         self.assertEqual((stats["before"], stats["after"], stats["removed_large"]), (3, 1, 2))
 
+    def test_frozen_enclosure_and_sh(self):
+        validate = w3dgs_main.CyclesManifest.model_validate
+        default = validate(_sample_manifest())
+        self.assertIsNone(default.fixed_enclosure_rgb8)
+        self.assertEqual(default.sh_rest_l2, 0)
+        m = dict(_sample_manifest(), sky_dome=False, fixed_enclosure_rgb8=[154]*3, sh_rest_l2=.001)
+        validate(m)
+        for bad in (dict(sky_dome=True), dict(sh_rest_l2=-.1), dict(sh_rest_l2=True),
+                    dict(sh_rest_l2=float("nan")), dict(fixed_enclosure_rgb8=[0, 256, 1])):
+            with self.assertRaises(ValueError):
+                validate({**m, **bad})
+        bounds = [[0, -.14, -1.30], [11.26, 2.99, 9.67]]
+        g = w3dgs_main.fixed_enclosure(bounds, [154]*3, 2500000)
+        self.assertTrue(w3dgs_main.indoor_mask(g["means"], np.ones(len(g["means"])), np.array(bounds)).all())
+        self.assertFalse(g["shN"].any())
+        self.assertTrue(np.allclose(g["means"].min(0), np.array(bounds[0]) - .03))
+        self.assertTrue(np.allclose(g["means"].max(0), np.array(bounds[1]) + .03))
+        self.assertTrue(np.allclose(g["sh0"]*.28209479177387814+.5, 154/255))
+        with self.assertRaises(ValueError):
+            w3dgs_main.fixed_enclosure(bounds, [154]*3, 1024)
+
     def test_indoor_depth_replay(self):
         from depth_audit import summarize
         result = summarize(np.array([2.21, 2.19, 3.]), np.array([2., 2., 2.]), np.array([True, True, False]))

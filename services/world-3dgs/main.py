@@ -49,6 +49,8 @@ class CyclesFrame(BaseModel):
 
 
 class CyclesManifest(BaseModel):
+    fixed_enclosure_rgb8: Annotated[list[Annotated[int, Field(strict=True, ge=0, le=255)]], Field(min_length=3, max_length=3)] | None = None
+    sh_rest_l2: float = Field(default=0.0, strict=True, ge=0.0, le=0.1, allow_inf_nan=False)
     depth_audit: DepthAudit | None = None
     viewer_background_rgb8: Annotated[list[Annotated[int, Field(strict=True, ge=0, le=255)]], Field(min_length=3, max_length=3)] | None = None
     reference_spz_path: str | None = None
@@ -74,6 +76,8 @@ class CyclesManifest(BaseModel):
 
     @model_validator(mode="after")
     def validate_coverage_and_isolation(self) -> "CyclesManifest":
+        if (self.fixed_enclosure_rgb8 is not None or self.sh_rest_l2) and (self.sky_dome or self.depth_audit is not None):
+            raise ValueError("Fixed enclosure and SH penalty are for indoor training only")
         if self.depth_audit is not None and (
             self.sky_dome or self.viewer_background_rgb8 is None or self.reference_spz_path is not None
             or not self.scene_glb_path or self.clearance_path_m is not None
@@ -479,6 +483,37 @@ def indoor_mask(xyz, alpha, bounds):
     return inside & (alpha.reshape(-1) >= 0.05)
 
 
+def fixed_enclosure(bounds, rgb8, budget):
+    """Six thin sheets at GLB bounds + 3 cm. Return constants outside optimizer/strategy state."""
+    lo = np.asarray(bounds[0], dtype=np.float64) - 0.03
+    hi = np.asarray(bounds[1], dtype=np.float64) + 0.03
+    pitch = 0.075
+    counts = np.ceil((hi - lo) / pitch) + 1
+    if not np.isfinite(counts).all() or np.any(counts < 2) or np.any(counts > 4096):
+        raise ValueError("Invalid fixed enclosure bounds")
+    nx, ny, nz = map(int, counts)
+    n = 2 * (nx * ny + nx * nz + ny * nz)
+    if n > min(250000, budget - 1024):
+        raise ValueError("Fixed enclosure exceeds point budget")
+    points, logs = [], []
+    for axis in range(3):
+        a, b = [k for k in range(3) if k != axis]
+        grid = np.stack(np.meshgrid(*[np.linspace(lo[k], hi[k], int(counts[k])) for k in (a,b)]), -1).reshape(-1, 2)
+        for edge in (lo[axis], hi[axis]):
+            v = np.empty((len(grid), 3), np.float32)
+            v[:, [a, b]] = grid
+            v[:, axis] = edge
+            scale = np.full_like(v, math.log(0.091))
+            scale[:, axis] = math.log(0.001)
+            points.append(v)
+            logs.append(scale)
+    dc = (np.asarray(rgb8, dtype=np.float32) / 255 - .5) / 0.28209479177387814
+    return dict(means=np.concatenate(points), scales=np.concatenate(logs),
+                quats=np.tile(np.array([1.,0.,0.,0.], np.float32), (n,1)),
+                opacities=np.full(n, 8., np.float32),
+                sh0=np.tile(dc, (n,1,1)), shN=np.zeros((n,8,3), np.float32))
+
+
 def _train_spz(manifest, train_frames, train_cpu, glb_dst, device, out_dir):
     import torch
     from gsplat.rendering import rasterization
@@ -532,6 +567,17 @@ def _train_spz(manifest, train_frames, train_cpu, glb_dst, device, out_dir):
         "sh0": torch.nn.Parameter(torch.zeros((n_pts, 1, 3), device=device)),
         "shN": torch.nn.Parameter(torch.zeros((n_pts, (sh_degree + 1) ** 2 - 1, 3), device=device)),
     })
+
+    fixed = None
+    fixed_count = 0
+    if manifest.fixed_enclosure_rgb8 is not None:
+        values = fixed_enclosure(bounds, manifest.fixed_enclosure_rgb8, export_limit(manifest))
+        fixed = {k: torch.from_numpy(a).to(device) for k, a in values.items()}
+        fixed_count = len(fixed["means"])
+        if n_pts + fixed_count > export_limit(manifest):
+            raise ValueError("Initialization plus fixed enclosure exceeds budget")
+    def combined(key):
+        return params[key] if fixed is None else torch.cat((params[key], fixed[key]), dim=0)
 
     grow_grad2d = manifest.grow_grad2d if manifest.grow_grad2d is not None else 0.0002
     sh_rest_lr = manifest.sh_rest_lr if manifest.sh_rest_lr is not None else 8e-3 / 20.0
@@ -588,12 +634,12 @@ def _train_spz(manifest, train_frames, train_cpu, glb_dst, device, out_dir):
         gt = gt_u8.to(device=device, dtype=torch.float32) / 255.0
         w2c = torch.from_numpy(w2c_np).to(device).unsqueeze(0)
         K = torch.from_numpy(K_np).to(device).unsqueeze(0)
-        sh_all = torch.cat([params["sh0"], params["shN"]], dim=1)
+        sh_all = torch.cat([combined("sh0"), combined("shN")], dim=1)
         renders, _alphas, info = rasterization(
-            means=params["means"],
-            quats=torch.nn.functional.normalize(params["quats"], dim=-1),
-            scales=torch.exp(params["scales"].clamp(-9.0, 3.0)),
-            opacities=torch.sigmoid(params["opacities"]),
+            means=combined("means"),
+            quats=torch.nn.functional.normalize(combined("quats"), dim=-1),
+            scales=torch.exp(combined("scales").clamp(-9.0, 3.0)),
+            opacities=torch.sigmoid(combined("opacities")),
             colors=sh_all,
             sh_degree=sh_deg_now,
             viewmats=w2c,
@@ -608,6 +654,8 @@ def _train_spz(manifest, train_frames, train_cpu, glb_dst, device, out_dir):
             random_bg = torch.rand(3, device=device, generator=bg_generator)
             pred = composite_rgb(pred, _alphas[0], random_bg)
         loss, mse = reconstruction_loss(pred, gt, manifest.dssim_weight)
+        if manifest.sh_rest_l2:
+            loss = loss + manifest.sh_rest_l2 * params["shN"].square().sum(dim=(1, 2)).mean()
         if background is not None:
             loss = loss + 0.1 * (1.0 - _alphas[0]).mean()
         if not manifest.sky_dome:
@@ -624,8 +672,12 @@ def _train_spz(manifest, train_frames, train_cpu, glb_dst, device, out_dir):
         loss.backward()
         for opt in optimizers.values():
             opt.step()
+        if fixed_count:
+            # gsplat 1.5.3 unpacked strategy indexes gradients only where both radii are positive.
+            info["radii"] = info["radii"].clone()
+            info["radii"][:, -fixed_count:] = 0
         # Stop additional splits once an opt-in indoor run reaches its explicit point budget.
-        if manifest.grow_grad2d is not None and manifest.max_gaussians is not None and len(params["means"]) >= manifest.max_gaussians:
+        if manifest.grow_grad2d is not None and manifest.max_gaussians is not None and len(params["means"]) + fixed_count >= manifest.max_gaussians:
             strategy.refine_stop_iter = min(strategy.refine_stop_iter, step)
         strategy.step_post_backward(params=params, optimizers=optimizers, state=strategy_state, step=step, info=info, packed=False)
         if should_reset_opacity(step, manifest.reset_every, strategy.refine_stop_iter):
@@ -661,15 +713,22 @@ def _train_spz(manifest, train_frames, train_cpu, glb_dst, device, out_dir):
             shN = shN[keep]
             opa_01 = opa_01[keep]
         max_export = export_limit(manifest)
-        pre_cap_count = len(means)
-        if means.shape[0] > max_export:
-            top_idx = torch.topk(opa_01, k=max_export, largest=True).indices
+        pre_cap_count = len(means) + fixed_count
+        if means.shape[0] > max_export - fixed_count:
+            top_idx = torch.topk(opa_01, k=max_export - fixed_count, largest=True).indices
             means = means[top_idx]
             scales = scales[top_idx]
             quats = quats[top_idx]
             opacities = opacities[top_idx]
             sh0 = sh0[top_idx]
             shN = shN[top_idx]
+
+        if fixed is not None:
+            means, scales, quats, opacities, sh0, shN = [
+                torch.cat((x, fixed[key]), dim=0) for x, key in zip(
+                    (means, scales, quats, opacities, sh0, shN),
+                    ("means", "scales", "quats", "opacities", "sh0", "shN"), strict=True)
+            ]
 
     # Export before scoring. Indoor jobs retain the trained directional coefficients.
     rgb_dc_01 = (sh0[:, 0, :] * sh_c0 + 0.5)
@@ -693,6 +752,9 @@ def _train_spz(manifest, train_frames, train_cpu, glb_dst, device, out_dir):
                                  torch_seed=42) if manifest.refine_stop_step is not None else {}),
                          **(dict(reset_every=manifest.reset_every, reset_steps=reset_steps, split_seed=42)
                             if manifest.reset_every is not None else {}))
+    if fixed_count or manifest.sh_rest_l2:
+        training.update(fixed_count=fixed_count, fixed_enclosure_rgb8=manifest.fixed_enclosure_rgb8,
+                        sh_rest_l2=manifest.sh_rest_l2, curve_excludes_fixed=True)
     return spz_meta, training, (means, quats, scales, opacities, sh0, shN)
 
 
