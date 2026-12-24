@@ -148,15 +148,20 @@ type StageEnvironment struct {
 }
 
 type StageRig struct {
-	Environment       *StageEnvironment     `json:"environment,omitempty"`
-	SchemaVersion     string                `json:"schema_version"`
-	Backdrop          StageRigBackdrop      `json:"backdrop"`
-	ColorPipeline     StageRigColor         `json:"color_pipeline"`
-	Lights            []StageRigLight       `json:"lights"`
-	Cameras           []StageRigCamera      `json:"cameras"`
-	MaterialOverrides []StageRigMaterialRef `json:"material_overrides"`
-	RigSHA256         string                `json:"-"`
-	SceneMaterials    []string              `json:"-"`
+	DebugSession         bool                  `json:"debug_session,omitempty"`
+	DebugViews           map[string]string     `json:"debug_views,omitempty"`
+	RoomRectsXZ          [][4]float64          `json:"room_rects_xz,omitempty"`
+	AgxMHC               bool                  `json:"agx_mhc,omitempty"`
+	CompensateBackground bool                  `json:"compensate_background,omitempty"`
+	Environment          *StageEnvironment     `json:"environment,omitempty"`
+	SchemaVersion        string                `json:"schema_version"`
+	Backdrop             StageRigBackdrop      `json:"backdrop"`
+	ColorPipeline        StageRigColor         `json:"color_pipeline"`
+	Lights               []StageRigLight       `json:"lights"`
+	Cameras              []StageRigCamera      `json:"cameras"`
+	MaterialOverrides    []StageRigMaterialRef `json:"material_overrides"`
+	RigSHA256            string                `json:"-"`
+	SceneMaterials       []string              `json:"-"`
 }
 
 type StageRigFileRef struct {
@@ -179,6 +184,7 @@ type StageRigColor struct {
 }
 
 type StageRigLight struct {
+	VisibleGlossy                 *bool      `json:"visible_glossy,omitempty"`
 	WidthM                        *float64   `json:"width_m,omitempty"`
 	HeightM                       *float64   `json:"height_m,omitempty"`
 	SourceRadiusM                 *float64   `json:"source_radius_m,omitempty"`
@@ -264,7 +270,7 @@ func ValidateStageRig(raw []byte, src StagePackageSource) (*StageRig, *StageRigE
 	}
 	w := rigWalker{}
 	rig := &StageRig{}
-	obj, e := w.object("$", root, []string{"schema_version", "backdrop", "color_pipeline", "lights", "cameras", "material_overrides", "environment"}, []string{"schema_version", "backdrop", "color_pipeline"})
+	obj, e := w.object("$", root, []string{"schema_version", "backdrop", "color_pipeline", "lights", "cameras", "material_overrides", "environment", "debug_session", "debug_views", "room_rects_xz", "agx_mhc", "compensate_background"}, []string{"schema_version", "backdrop", "color_pipeline"})
 	if e != nil {
 		return nil, e
 	}
@@ -319,6 +325,57 @@ func ValidateStageRig(raw []byte, src StagePackageSource) (*StageRig, *StageRigE
 	if v, ok := obj["cameras"]; ok {
 		if rig.Cameras, e = w.cameras(v); e != nil {
 			return nil, e
+		}
+	}
+	for key, field := range map[string]*bool{"debug_session": &rig.DebugSession, "agx_mhc": &rig.AgxMHC, "compensate_background": &rig.CompensateBackground} {
+		if v, ok := obj[key]; ok {
+			flag, valid := v.(bool)
+			if !valid {
+				return nil, rigErr(key, "expected boolean")
+			}
+			*field = flag
+		}
+	}
+	if rig.CompensateBackground && (rig.Environment == nil || rig.ColorPipeline.WhiteTempK == nil) {
+		return nil, rigErr("compensate_background", "requires white_temp_k and environment")
+	}
+	if v, ok := obj["room_rects_xz"]; ok {
+		rects, valid := v.([]any)
+		if !valid || len(rects) < 1 || len(rects) > 64 {
+			return nil, rigErr("room_rects_xz", "expected 1..64 rectangles")
+		}
+		for _, r := range rects {
+			a, err := w.vec("room_rects_xz", r, 4)
+			if err != nil {
+				return nil, err
+			}
+			if a[0] >= a[2] || a[1] >= a[3] || a[0] < -10000 || a[1] < -10000 || a[2] > 10000 || a[3] > 10000 {
+				return nil, rigErr("room_rects_xz", "invalid bounds")
+			}
+			rig.RoomRectsXZ = append(rig.RoomRectsXZ, [4]float64(a))
+		}
+	}
+	if v, ok := obj["debug_views"]; ok {
+		views, valid := v.(map[string]any)
+		if !valid || !rig.DebugSession || len(views) == 0 {
+			return nil, rigErr("debug_views", "requires debug session and camera presets")
+		}
+		ids := map[string]bool{}
+		for _, c := range rig.Cameras {
+			ids[c.CameraID] = true
+		}
+		rig.DebugViews = map[string]string{}
+		for k, v := range views {
+			if !ids[k] {
+				return nil, rigErr("debug_views", "unknown camera")
+			}
+			mode, _ := v.(string)
+			switch mode {
+			case "scene", "surface", "hit", "white_off", "film", "agx":
+				rig.DebugViews[k] = mode
+			default:
+				return nil, rigErr("debug_views", "unknown view")
+			}
 		}
 	}
 	if v, ok := obj["material_overrides"]; ok {
@@ -599,7 +656,7 @@ func (w rigWalker) lights(v any) ([]StageRigLight, *StageRigError) {
 	out := make([]StageRigLight, 0, len(arr))
 	for i, item := range arr {
 		f := fmt.Sprintf("lights[%d]", i)
-		obj, e := w.object(f, item, []string{"light_id", "kind", "position_m", "rotation_xyzw", "illuminance_lux", "luminous_intensity_cd", "luminous_flux_lm", "kelvin", "tint_rgb", "cast_shadows", "volumetric_scattering_intensity", "fixture_node_name", "enabled", "width_m", "height_m", "source_radius_m"}, []string{"light_id", "kind", "position_m", "rotation_xyzw", "kelvin", "tint_rgb", "cast_shadows", "volumetric_scattering_intensity"})
+		obj, e := w.object(f, item, []string{"light_id", "kind", "position_m", "rotation_xyzw", "illuminance_lux", "luminous_intensity_cd", "luminous_flux_lm", "kelvin", "tint_rgb", "cast_shadows", "volumetric_scattering_intensity", "fixture_node_name", "enabled", "width_m", "height_m", "source_radius_m", "visible_glossy"}, []string{"light_id", "kind", "position_m", "rotation_xyzw", "kelvin", "tint_rgb", "cast_shadows", "volumetric_scattering_intensity"})
 		if e != nil {
 			return nil, e
 		}
@@ -709,6 +766,13 @@ func (w rigWalker) lights(v any) ([]StageRigLight, *StageRigError) {
 			if l.FixtureNodeName == "" || len(l.FixtureNodeName) > 256 || strings.ContainsRune(l.FixtureNodeName, 0) {
 				return nil, rigErr(f+".fixture_node_name", "must be 1..256 printable characters")
 			}
+		}
+		if v, ok := obj["visible_glossy"]; ok {
+			flag, valid := v.(bool)
+			if !valid {
+				return nil, rigErr(f+".visible_glossy", "expected boolean")
+			}
+			l.VisibleGlossy = &flag
 		}
 		if en, ok := obj["enabled"]; ok {
 			b, isBool := en.(bool)

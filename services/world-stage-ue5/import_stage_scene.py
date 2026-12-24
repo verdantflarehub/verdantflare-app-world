@@ -40,6 +40,9 @@ def import_source(source_path, work_dir, overrides, clearcoat_master):
         header = json.dumps(document, separators=(",", ":")).encode("utf-8")
         header += b" " * (-len(header) % 4)
         dest = work_dir / "interchange_input.glb"
+        if dest.resolve() == source_path.resolve():
+            # Labels were normalized when constructing the temporary partition.
+            return source_path
         with dest.open("wb") as out:
             out.write(struct.pack("<4sIII4s", magic, version, size - length + len(header), len(header), kind))
             out.write(header)
@@ -123,6 +126,61 @@ def configure_meshes(meshes, expected):
     return {"source": expected, "meshes": audit}
 
 
+def source_white(k):
+    """Inverse white adaptation of neutral D65 in linear Rec.709, normalized at 6500 K."""
+    def rgb(t):
+        if t >= 4000:
+            x = ((-4.6070e9/t**3 + 2.9678e6/t**2 + 99.11/t + .244063) if t<=7000
+                 else (-2.0064e9/t**3 + 1.9018e6/t**2 + 247.48/t + .237040))
+            y = -3*x*x + 2.87*x - .275
+        else:
+            x = -.2661239e9/t**3 - .2343580e6/t**2 + 877.6956/t + .179910
+            y = (-1.1063814*x**3 - 1.3481102*x*x + 2.18555832*x - .20219683 if t<=2222
+                 else -.9549476*x**3 - 1.37418593*x*x + 2.09137015*x - .16748867)
+        a,b = x/y,(1-x-y)/y
+        return (3.2404542*a-1.5371385-.4985314*b, -.969266*a+1.8760108+.041556*b,
+                .0556434*a-.2040259+1.0572252*b)
+    return [max(0,v/r) for v,r in zip(rgb(k),rgb(6500))]
+
+
+def import_agx(mount):
+    # UE color-grading LUTs use 16 blue slices with red horizontal and green vertical.
+    pixels = bytes.fromhex(Path(__file__).with_name("agx_mhc.hex").read_text(encoding="ascii"))
+    if len(pixels)!=16**3*3:
+        raise ValueError("Invalid AgX LUT")
+    path = Path(os.environ["VF_IMPORT_PLAN"]).with_name("VF_AgX_MHC.tga")
+    header = struct.pack("<BBBHHBHHHHBB",0,0,2,0,0,0,0,0,256,16,24,32)
+    path.write_bytes(header+b"".join(pixels[i:i+3][::-1] for i in range(0,len(pixels),3)))
+    task = unreal.AssetImportTask()
+    for k,v in dict(filename=str(path),destination_path=mount,automated=True,save=False,
+                    replace_existing=False).items():
+        task.set_editor_property(k,v)
+    unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
+    objects = task.get_objects()
+    texture = next(obj for obj in objects if isinstance(obj,unreal.Texture2D))
+    for k,v in dict(lod_group=unreal.TextureGroup.TEXTUREGROUP_COLOR_LOOKUP_TABLE,
+                    mip_gen_settings=unreal.TextureMipGenSettings.TMGS_NO_MIPMAPS,
+                    compression_settings=unreal.TextureCompressionSettings.TC_VECTOR_DISPLACEMENTMAP,
+                    srgb=False).items():
+        texture.set_editor_property(k,v)
+    return texture
+
+
+def camera_options(plan, camera_id, lut):
+    view = plan.get("debug_views",{}).get(camera_id)
+    options = {}
+    if "white_temp_k" in plan:
+        options["white_temp"] = 6500.0 if view=="white_off" else plan["white_temp_k"]
+    if view=="hit":
+        options["lumen_ray_lighting_mode"] = unreal.LumenRayLightingModeOverride.HIT_LIGHTING
+    if view=="agx" or (plan.get("agx_mhc") and view!="film"):
+        # A fixed shaper expands LUT coverage to 8x reference white; bake_agx.py undoes the gain.
+        options.update(tone_curve_amount=0.0, expand_gamut=0.0, blue_correction=0.0,
+                       color_gain=unreal.Vector4(.125,.125,.125,1.0),
+                       color_grading_lut=lut, color_grading_intensity=1.0)
+    return options
+
+
 def add_environment(actors, mount, plan):
     env = plan["environment"]
     # Decode display RGB and compensate manual exposure before UE film mapping.
@@ -132,6 +190,8 @@ def add_environment(actors, mount, plan):
         return linear * (2 ** plan["manual_ev100"])
 
     rgb = [channel(x) for x in env["background_srgb8"]]
+    if plan.get("compensate_background"):
+        rgb = [v*g for v,g in zip(rgb,source_white(plan["white_temp_k"]))]
     mat = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
         "M_StageSky", mount, unreal.Material, unreal.MaterialFactoryNew())
     mat.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_UNLIT)
@@ -208,9 +268,13 @@ def spawn_stage_rig(plan, mount):
         light.set_temperature(spec["kelvin"])
         light.set_light_color(unreal.LinearColor(*spec.get("tint_rgb", [1, 1, 1]), 1))
         light.set_cast_shadows(spec.get("cast_shadows", True))
+        if "visible_glossy" in spec:
+            light.set_editor_property("specular_scale", 1.0 if spec["visible_glossy"] else 0.0)
         light.set_visibility(spec.get("enabled", True))
         lights[spec["light_id"]] = light.get_editor_property("intensity")
 
+    views = plan.get("debug_views", {})
+    lut = import_agx(mount) if plan.get("agx_mhc") or "agx" in views.values() else None
     cameras = []
     for index, spec in enumerate(plan["converted_cameras"]):
         actor = spawn(unreal.CameraActor, spec, spec["camera_id"])
@@ -231,9 +295,9 @@ def spawn_stage_rig(plan, mount):
         }.items():
             exposure.set_editor_property("override_" + field, True)
             exposure.set_editor_property(field, value)
-        if "white_temp_k" in plan:
-            exposure.set_editor_property("override_white_temp", True)
-            exposure.set_editor_property("white_temp", plan["white_temp_k"])
+        for key,value in camera_options(plan, spec["camera_id"], lut).items():
+            exposure.set_editor_property("override_"+key, True)
+            exposure.set_editor_property(key, value)
         camera.set_editor_property("post_process_settings", exposure)
         camera.set_editor_property("post_process_blend_weight", 1.0)
         if index == 0:
@@ -241,7 +305,9 @@ def spawn_stage_rig(plan, mount):
         settings = camera.get_editor_property("post_process_settings")
         ev100 = math.log2(settings.camera_shutter_speed * settings.depth_of_field_fstop ** 2
                           * 100.0 / settings.camera_iso)
-        cameras.append({"camera_id": spec["camera_id"], "ev100": ev100})
+        cameras.append({"camera_id": spec["camera_id"], "ev100": ev100,
+                        "view": views.get(spec["camera_id"]), "white_temp": settings.white_temp,
+                        "lut": bool(settings.color_grading_lut)})
     result = {"lights": lights, "cameras": cameras}
     if "environment" in plan:
         result["environment"] = add_environment(actors, mount, plan)
@@ -287,6 +353,10 @@ def import_scene():
         length, kind = struct.unpack("<I4s", stream.read(8))
         source_count = glb_triangle_count(json.loads(stream.read(length)))
     audit = configure_meshes(meshes, source_count)
+    if "partition" in plan:
+        audit["partition"] = plan["partition"]
+        if len(meshes)!=plan["partition"]["groups"] or source_count!=plan["partition"]["triangles"]:
+            raise ValueError("Interchange partition mismatch")
     bindings = bind_material_roles(meshes, overrides, mount)
     rig = spawn_stage_rig(plan, mount)
     if not level.save_current_level() or not unreal.EditorAssetLibrary.save_directory(mount):

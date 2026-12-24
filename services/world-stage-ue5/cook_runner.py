@@ -107,7 +107,7 @@ def has_iostore_header(path: Path) -> bool:
         return stream.read(16) == b"-==--==--==--==-"
 
 
-def verify_session_dlc(cache_root: Path, cache_key: str, manifest_sha256: str) -> tuple[str, dict[Path, str]]:
+def verify_session_dlc(cache_root: Path, cache_key: str, manifest_sha256: str, *, debug_views=None) -> tuple[str, dict[Path, str]]:
     """Resolve the exact map and containers authorized by the control plane."""
     if not HEX64_RE.fullmatch(cache_key) or not HEX64_RE.fullmatch(manifest_sha256):
         raise ValueError("Invalid DLC receipt digest")
@@ -135,6 +135,8 @@ def verify_session_dlc(cache_root: Path, cache_key: str, manifest_sha256: str) -
         raise ValueError("Incomplete DLC container set")
     if len({p.name for p in files}) != len(files):
         raise ValueError("Ambiguous DLC container names")
+    if debug_views is not None:
+        debug_views.update(manifest.get("debug_views", {}))
     return f"/{name}/Stage", files
 
 
@@ -188,10 +190,41 @@ def validate_stage_options(rig):
         temp = rig["color_pipeline"]["white_temp_k"]
         check(temp, 1800, 12000, "color_pipeline.white_temp_k")
         extra["white_temp_k"] = temp
+    def invalid(path):
+        raise StageRigCookError("INVALID_STAGE_RIG", "Bad stage option", path)
+
+    for key in ("debug_session", "compensate_background", "agx_mhc"):
+        if key in rig:
+            if type(rig[key]) is not bool:
+                invalid(key)
+            extra[key] = rig[key]
+    if rig.get("compensate_background") and ("environment" not in extra or "white_temp_k" not in extra):
+        invalid("compensate_background")
+    if "debug_views" in rig:
+        views = rig["debug_views"]
+        ids = {c["camera_id"] for c in rig.get("cameras", [])}
+        if (not rig.get("debug_session") or not isinstance(views, dict) or not views or
+                not set(views) <= ids or any(v not in ("scene","surface","hit","white_off","film","agx") for v in views.values())):
+            invalid("debug_views")
+        extra["debug_views"] = views
+    if "room_rects_xz" in rig:
+        rooms = rig["room_rects_xz"]
+        if not isinstance(rooms,list) or not 1 <= len(rooms) <= 64:
+            invalid("room_rects_xz")
+        for rect in rooms:
+            if not isinstance(rect,list) or len(rect)!=4:
+                invalid("room_rects_xz")
+            for x in rect:
+                check(x,-10000,10000,"room_rects_xz")
+            if rect[0]>=rect[2] or rect[1]>=rect[3]:
+                invalid("room_rects_xz")
+        extra["room_rects_xz"] = rooms
     for i, light in enumerate(rig.get("lights", [])):
         if not isinstance(light, dict):
             raise StageRigCookError("INVALID_STAGE_RIG", "Expected light", f"lights[{i}]")
         kind = light.get("kind", "point")
+        if "visible_glossy" in light and type(light["visible_glossy"]) is not bool:
+            invalid(f"lights[{i}].visible_glossy")
         if ("width_m" in light) != ("height_m" in light):
             raise StageRigCookError("INVALID_STAGE_RIG", "Unpaired rect dimensions", f"lights[{i}]")
         for key in ("width_m", "height_m", "source_radius_m"):
@@ -309,7 +342,7 @@ def compute_composite_cook_cache_key(scene_glb_sha256: str, stage_rig: dict[str,
     canonical_rig = json.dumps(stage_rig, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     rig_sha = hashlib.sha256(canonical_rig.encode("utf-8")).hexdigest()
     envelope = {
-        "cook_protocol": "ue-interchange-uat-iostore-v10",
+        "cook_protocol": "ue-interchange-uat-iostore-v11",
         "stable_pso_sha256": stable_pso_sha256,
         "package_id": package_id,
         "base_release": BASE_RELEASE_VERSION,
@@ -434,6 +467,12 @@ def _cook_locked(package_id: str, validated: dict[str, Any], cache_key: str,
 
     t_import_start = time.monotonic()
     import_plan_path = target_out_dir / "interchange_import_plan.json"
+    if "room_rects_xz" in validated:
+        from partition_scene import partition_scene
+        target = target_out_dir / "interchange_input.glb"
+        validated["partition"] = partition_scene(Path(validated["scene_glb_path"]), target,
+                                                 validated["room_rects_xz"])
+        validated["scene_glb_path"] = str(target.resolve())
     import_plan_path.write_text(json.dumps(validated, indent=2, sort_keys=True), encoding="utf-8")
 
     project_dir = target_out_dir / "project"
@@ -565,6 +604,7 @@ def _cook_locked(package_id: str, validated: dict[str, Any], cache_key: str,
     if total_elapsed > max_cook_seconds:
         raise TimeoutError("DLC cook and PSO verification exceeded budget")
     manifest_payload = {
+        "debug_views": validated.get("debug_views", {}) if validated.get("debug_session") else {},
         "stable_pso": {"pak": pak, "path": internal_path, "entries": entries,
                        "sha256": hashlib.sha256(cache_bytes).hexdigest(),
                        "input_sha256": recordings_hash},

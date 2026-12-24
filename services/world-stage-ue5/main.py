@@ -793,6 +793,12 @@ def create_stage_runtime_app(
         # state_lock: the frame pump needs the lock to record engine frames.
         try:
             calls = rc.build(cmd, [])
+            views = active_session.get("debug_views")
+            if views and cmd.get("Camera"):
+                # Values are fixed here, never copy a rig string into a command.
+                mode = views.get(cmd["Camera"].get("CameraId"))
+                display = {"scene": 3, "surface": 5}.get(mode, 0)
+                calls.insert(0, rc.console_call(f"r.Lumen.Visualize {display}"))
             if cmd.get("bHistoryReset"):
                 # No separate vf.Stage.HistoryReset call (Remote Control runs one request per engine
                 # tick, so it landed a frame away from the seq stamp): the frame pump marks the cut on
@@ -1144,9 +1150,10 @@ def create_stage_runtime_app(
                 raise HTTPException(status_code=503, detail={"code": "LAVAPIPE_FORBIDDEN", "message": "Software Vulkan ICD rejected"})
 
             dlc = None
+            debug_views = {}
             if req.dlc_cache_key or req.manifest_sha256 or os.environ.get("VF_ENABLE_LIVE_GPU") == "1":
                 try:
-                    dlc = verify_session_dlc(ws_root / "dlc-cache", req.dlc_cache_key, req.manifest_sha256)
+                    dlc = verify_session_dlc(ws_root / "dlc-cache", req.dlc_cache_key, req.manifest_sha256, debug_views=debug_views)
                 except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
                     raise HTTPException(status_code=409, detail={"code": "DLC_RECEIPT_INVALID"}) from exc
             dll_path = detect_host_ngx_dll(ngx_mount_dir)
@@ -1219,6 +1226,7 @@ def create_stage_runtime_app(
                 "start_receipt": receipt,
                 "start_request": req,
                 "dlc": dlc,
+                "debug_views": debug_views,
                 "child_pids": [],
                 "runtime_events": [],
                 # (command_seq, pose): the Cook view pose at seq 0, then every applied set_camera.
