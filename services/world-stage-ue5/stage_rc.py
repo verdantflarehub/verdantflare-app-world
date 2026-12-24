@@ -175,6 +175,17 @@ class StageRemoteControl:
             raise StageRCError("only vf.Stage.* integer stamps are sent as console commands")
         return _call(KISMET_SYSTEM, "ExecuteConsoleCommand", {"WorldContextObject": self.level, "Command": command})
 
+    def debug_camera_calls(self, views: dict[str, str], camera_id: str) -> list[dict]:
+        """Only the debug camera map of the verified Cook receipt can enable visualization."""
+        if not views:
+            return []
+        mode = views.get(camera_id)
+        command = {"scene": "r.Lumen.Visualize 3", "surface": "r.Lumen.Visualize 5"}.get(mode)
+        if command is None:
+            command = "r.Lumen.Visualize 0"
+        return [_call(KISMET_SYSTEM, "ExecuteConsoleCommand",
+                      {"WorldContextObject": self.level, "Command": command})]
+
     def build(self, cmd: dict[str, Any], lights: list[dict[str, Any]]) -> list[dict[str, Any]]:
         calls: list[dict[str, Any]] = []
         for light in lights:

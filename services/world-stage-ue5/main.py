@@ -795,10 +795,7 @@ def create_stage_runtime_app(
             calls = rc.build(cmd, [])
             views = active_session.get("debug_views")
             if views and cmd.get("Camera"):
-                # Values are fixed here, never copy a rig string into a command.
-                mode = views.get(cmd["Camera"].get("CameraId"))
-                display = {"scene": 3, "surface": 5}.get(mode, 0)
-                calls.insert(0, rc.console_call(f"r.Lumen.Visualize {display}"))
+                calls[:0] = rc.debug_camera_calls(views, cmd["Camera"].get("CameraId"))
             if cmd.get("bHistoryReset"):
                 # No separate vf.Stage.HistoryReset call (Remote Control runs one request per engine
                 # tick, so it landed a frame away from the seq stamp): the frame pump marks the cut on

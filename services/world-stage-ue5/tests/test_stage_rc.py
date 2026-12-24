@@ -382,3 +382,15 @@ def test_light_cues_go_out_in_phases_with_the_stamp_last(monkeypatch):
     before = len(fake.requests)
     assert main.run_light_cues(rc, None, lights, []) == [], "unchanged lights send nothing"
     assert len(fake.requests) == before
+
+
+def test_debug_camera_whitelist_and_reset():
+    rc = StageRemoteControl(MAP, opener=FakeRC({}))
+    assert rc.debug_camera_calls({}, "scene") == []
+    views = {"a":"scene", "b":"surface", "c":"hit", "d":"r.ScreenPercentage 50"}
+    for key, mode in (("a",3),("b",5),("c",0),("d",0),("missing",0)):
+        call, = rc.debug_camera_calls(views, key)
+        assert call["functionName"] == "ExecuteConsoleCommand"
+        assert call["parameters"] == {"WorldContextObject": LEVEL, "Command": f"r.Lumen.Visualize {mode}"}
+    with pytest.raises(StageRCError):
+        rc.console_call("r.Lumen.Visualize 5")
