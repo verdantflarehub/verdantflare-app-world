@@ -3,6 +3,7 @@ package analysis
 import (
 	"errors"
 	"math/big"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -29,4 +30,10 @@ func budgetError(err error) error {
 		return ErrBudgetExhausted
 	}
 	return err
+}
+
+// Empty limits are omitted in new frozen requests. Non-empty historical values
+// retain their exact decimal spelling because the persisted digest includes it.
+func validHistoricalLimit(value string) bool {
+	return value == "" || positiveAmount.MatchString(value) && strings.Trim(value, "0.") != ""
 }

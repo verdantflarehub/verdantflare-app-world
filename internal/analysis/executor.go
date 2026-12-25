@@ -28,7 +28,7 @@ type FrozenRequest struct {
 	OperationID string            `json:"idempotency_key"`
 	ModelID     string            `json:"model_id"`
 	AccountID   string            `json:"account_id,omitempty"`
-	BudgetLimit string            `json:"budget_limit"`
+	BudgetLimit string            `json:"budget_limit,omitempty"`
 	Step        Step              `json:"step"`
 	Prepared    Prepared          `json:"prepared"`
 	MediaSize   int64             `json:"media_size"`
@@ -58,7 +58,7 @@ func Freeze(taskID, model, account, budget string, step Step, prepared Prepared,
 
 func (f FrozenRequest) Validate() error {
 	if !validUUID(f.TaskID) || !f.validOperation() || !identifier.MatchString(f.ModelID) ||
-		f.AccountID != "" && !validUUID(f.AccountID) || !positiveAmount.MatchString(f.BudgetLimit) || strings.Trim(f.BudgetLimit, "0.") == "" ||
+		f.AccountID != "" && !validUUID(f.AccountID) || !validHistoricalLimit(f.BudgetLimit) ||
 		f.Step.Validate() != nil || f.Prepared.SourceHash != f.Step.SourceHash || !digestPattern.MatchString(f.Prepared.MediaHash) ||
 		f.Prepared.Range != f.Step.Input || f.MediaSize < 1 || f.MediaSize > 48<<20 || len(f.Payload) > 64<<10 {
 		return ErrInvalid

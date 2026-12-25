@@ -193,7 +193,7 @@ type PromptRequest struct {
 	OperationID string          `json:"idempotency_key"`
 	ModelID     string          `json:"model_id"`
 	AccountID   string          `json:"account_id,omitempty"`
-	BudgetLimit string          `json:"budget_limit"`
+	BudgetLimit string          `json:"budget_limit,omitempty"`
 	Batch       PromptBatch     `json:"batch"`
 	TextHash    string          `json:"source_text_sha256"`
 	Payload     json.RawMessage `json:"payload"`
@@ -237,7 +237,7 @@ func (f PromptRequest) Validate() error {
 	if f.Retry != nil && f.Retry.Diagnostic != "" && f.Retry.Diagnostic != "prompt-empty-negative-v1" && f.Retry.Diagnostic != "prompt-evidence-v1" {
 		return ErrInvalid
 	}
-	if (f.Encoding != "" && f.Encoding != "short-v1") || f.Encoding != "" && f.Batch.Version != 2 || !validUUID(f.TaskID) || f.TaskID != f.Batch.TaskID || !validBatchOperation(f.TaskID, f.Batch.Key, f.OperationID, f.Batch.Version, f.Retry) || !identifier.MatchString(f.ModelID) || f.AccountID != "" && !validUUID(f.AccountID) || !positiveAmount.MatchString(f.BudgetLimit) || strings.Trim(f.BudgetLimit, "0.") == "" || !digestPattern.MatchString(f.TextHash) {
+	if (f.Encoding != "" && f.Encoding != "short-v1") || f.Encoding != "" && f.Batch.Version != 2 || !validUUID(f.TaskID) || f.TaskID != f.Batch.TaskID || !validBatchOperation(f.TaskID, f.Batch.Key, f.OperationID, f.Batch.Version, f.Retry) || !identifier.MatchString(f.ModelID) || f.AccountID != "" && !validUUID(f.AccountID) || !validHistoricalLimit(f.BudgetLimit) || !digestPattern.MatchString(f.TextHash) {
 		return ErrInvalid
 	}
 	clean, err := strictjson.ReadValue(bytes.NewReader(f.Payload), 2<<20)

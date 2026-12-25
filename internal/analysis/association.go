@@ -398,7 +398,7 @@ type AssociationRequest struct {
 	OperationID string            `json:"idempotency_key"`
 	ModelID     string            `json:"model_id"`
 	AccountID   string            `json:"account_id,omitempty"`
-	BudgetLimit string            `json:"budget_limit"`
+	BudgetLimit string            `json:"budget_limit,omitempty"`
 	BundleHash  string            `json:"bundle_sha256"`
 	TextHash    string            `json:"source_text_sha256"`
 	Payload     json.RawMessage   `json:"payload"`
@@ -465,7 +465,7 @@ func FreezeAssociation(b Bundle, model, account, budget string) (AssociationRequ
 	return f, f.Validate()
 }
 func (f AssociationRequest) Validate() error {
-	if (f.Encoding != "" && f.Encoding != "short-v1") || !validUUID(f.TaskID) || !f.validOperation() || !identifier.MatchString(f.ModelID) || f.AccountID != "" && !validUUID(f.AccountID) || !positiveAmount.MatchString(f.BudgetLimit) || strings.Trim(f.BudgetLimit, "0.") == "" || !digestPattern.MatchString(f.BundleHash) || !digestPattern.MatchString(f.TextHash) {
+	if (f.Encoding != "" && f.Encoding != "short-v1") || !validUUID(f.TaskID) || !f.validOperation() || !identifier.MatchString(f.ModelID) || f.AccountID != "" && !validUUID(f.AccountID) || !validHistoricalLimit(f.BudgetLimit) || !digestPattern.MatchString(f.BundleHash) || !digestPattern.MatchString(f.TextHash) {
 		return ErrInvalid
 	}
 	clean, err := strictjson.ReadValue(bytes.NewReader(f.Payload), 2<<20)
