@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, toRef, watch } from 'vue'
 import { assetFileText, assetFileURL } from '../platform/asset-media'
 import { createReadClient } from '../platform/client'
 import { useHost } from '../platform/host'
 import { publicationIdentity } from '../platform/publication-client'
 import { closeSamplePreview, openSamplePreview } from '../platform/sample-preview'
-import { formatByteSize, inspectSceneAsset } from '../platform/scene-asset'
+import { createScenePreview, formatByteSize, inspectSceneAsset } from '../platform/scene-asset'
 import { controlledReviewPath } from '../platform/set-review'
 import {
   buildWorldViewerOpenTarget,
@@ -41,15 +41,17 @@ const viewer = ref<InstanceType<typeof StageL0Viewer> | null>(null)
 const roamView = ref({ id: '', label: '' })
 function showView(id: string, label: string) {
   roamView.value = { id, label }
+  const index = info.value.cameras.findIndex(camera => camera.id === id)
+  if (index >= 0) activeCamIdx.value = index
 }
-const heroMode = ref<'l0' | 'still'>('l0')
+const preview = reactive(createScenePreview())
+const heroMode = toRef(preview, 'mode')
 const viewerState = ref<ViewerLaunchOutcome | 'idle'>('idle')
 const viewerBusy = ref(false)
 const downloadingId = ref('')
 const actionError = ref('')
 
 let alive = true
-let hidden = false
 let revoked = false
 let generation = 0
 let metadataLoad: Promise<void> = Promise.resolve()
@@ -85,7 +87,7 @@ const activeImageUrl = computed(() => {
 })
 
 function valid(gen: number) {
-  return alive && !hidden && !revoked && gen === generation && !abortController.signal.aborted
+  return alive && !preview.hidden && !revoked && gen === generation && !abortController.signal.aborted
 }
 
 async function ensureImageUrl(file: AssetFile | undefined) {
@@ -104,7 +106,7 @@ async function ensureImageUrl(file: AssetFile | undefined) {
 }
 
 async function loadMetadata() {
-  if (!alive || hidden || revoked) return
+  if (!alive || preview.hidden || revoked) return
   abortController.abort()
   abortController = new AbortController()
   const gen = ++generation
@@ -119,7 +121,6 @@ async function loadMetadata() {
   viewerState.value = 'idle'
 
   const base = inspectSceneAsset(props.asset)
-  heroMode.value = base.has3DPreview ? 'l0' : 'still'
   const scope = { asset_id: props.asset.asset_id, asset_version_id: props.asset.asset_version_id }
 
   await Promise.allSettled([
@@ -184,6 +185,7 @@ async function loadL0FromAsset(): Promise<L0Backdrop> {
   const spzFile = info.value.sceneSpzFile
   if (!glbFile && !spzFile) throw new Error('当前场景版本未包含可端侧漫游的 scene.glb 或 scene.spz。')
   const files = info.value.roamFiles
+  const cameraIds = info.value.cameras.map(camera => camera.id)
   const gen = generation
   const fallback = async () => {
     if (!valid(gen)) throw Error('场景已关闭')
@@ -202,11 +204,12 @@ async function loadL0FromAsset(): Promise<L0Backdrop> {
       roam: async () => {
         if (!valid(gen)) throw Error('场景已关闭')
         if (files.length > 32) throw Error('漫游文件数量超限')
-        return Promise.all(files.map(async ({ file, path, role, size, sha256 }) => ({
+        const resolved = await Promise.all(files.map(async ({ file, path, role, size, sha256 }) => ({
           path, role, size, sha256,
           url: file && ['mesh_roam', 'mesh_roam_data', 'model'].includes(role)
             ? await resolveControlledDownloadUrl(file) : '',
         })))
+        return { files: resolved, cameraIds }
       },
     } : await fallback()),
     cameras: info.value.l0Cameras,
@@ -293,22 +296,24 @@ function fileSizeText(file: AssetFile): string {
 
 watch(
   () => [props.asset.asset_id, props.asset.asset_version_id],
-  () => { metadataLoad = loadMetadata() },
+  () => {
+    preview.open(inspectSceneAsset(props.asset).has3DPreview)
+    metadataLoad = loadMetadata()
+  },
   { immediate: true }
 )
 
 const stopLifecycle = appSDK.lifecycle.subscribe(event => {
   if (event === 'hidden' || event === 'dispose') {
-    hidden = true
-    heroMode.value = 'still'
+    preview.hidden = true
     generation++
     abortController.abort()
     closeSamplePreview(appSDK, previewOwner)
     viewerBusy.value = false
     downloadingId.value = ''
   }
-  if (event === 'active') {
-    hidden = false
+  if (event === 'active' && preview.hidden) {
+    preview.hidden = false
     if (!revoked) metadataLoad = loadMetadata()
   }
 })
@@ -431,7 +436,7 @@ onBeforeUnmount(() => {
 
           <div class="wf-hero-media">
             <StageL0Viewer
-              v-if="info.has3DPreview && heroMode === 'l0'"
+              v-if="info.has3DPreview && preview.mounted"
               :key="`${asset.asset_id}:${asset.asset_version_id}`"
               ref="viewer"
               @view="showView"

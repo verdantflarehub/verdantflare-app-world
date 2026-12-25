@@ -31,7 +31,20 @@ export interface Manifest {
   collision?: string
 }
 export type Entry = { path: string; role: string; size: number; sha256: string; url: string }
-export type RoamSource = () => Promise<Entry[]>
+type RoamPackage = { files: Entry[]; cameraIds: string[] }
+export type RoamSource = () => Promise<RoamPackage>
+
+export function walkStep(keys: ReadonlySet<string>, rotation: { y: number }, dt: number) {
+  const x = +keys.has('KeyD') - +keys.has('KeyA')
+  const z = +keys.has('KeyS') - +keys.has('KeyW')
+  const scale = dt / Math.max(1, Math.hypot(x, z))
+  const sin = Math.sin(rotation.y), cos = Math.cos(rotation.y)
+  return { x: (x * cos + z * sin) * scale, z: (z * cos - x * sin) * scale }
+}
+
+export function viewIndex(views: Manifest['views'], id?: string) {
+  return Math.max(0, views.findIndex(view => view.id === id))
+}
 const MiB = 1024 * 1024
 function check(ok: unknown, msg = '漫游文件格式有误'): asserts ok {
   if (!ok) throw Error(msg)
@@ -51,7 +64,7 @@ function fields(value: object, allowed: string) {
       Object.keys(value).every((k) => keys.includes(k)),
   )
 }
-export function validate(m: Manifest, limit: number) {
+export function validate(m: Manifest, limit: number, cameraIds?: readonly string[]) {
   check(m.schema_version === '1.0', '暂不支持这个漫游版本')
   const { lightmap: l, probes, mirrors, views, reflection: f, detail_uv: d, color: c } = m
   fields(m, 'schema_version model lightmap probes mirrors detail_uv color views collision reflection')
@@ -106,11 +119,12 @@ export function validate(m: Manifest, limit: number) {
   check(number(c.exposure_ev, 16) && /^#[0-9a-f]{6}$/i.test(c.background))
   check(
     Array.isArray(views) &&
-      int(views.length, 512) &&
+      int(views.length, 32) &&
       views.every(
         (v) =>
           label(v.id) &&
           label(v.label) &&
+          /\p{Script=Han}/u.test(v.label) &&
           vec(v.position) &&
           vec(v.target) &&
           number(v.fov_y, 150) &&
@@ -118,6 +132,9 @@ export function validate(m: Manifest, limit: number) {
       ) &&
       new Set(views.map((v) => v.id)).size === views.length,
   )
+  if (cameraIds) {
+    check(views.length === cameraIds.length && views.every((v, i) => v.id === cameraIds[i]), '漫游机位与场景不一致')
+  }
   for (const p of probes) {
     fields(p, 'path center box size format filter')
     check(p.filter === undefined || p.filter === 'PMREM')
@@ -175,7 +192,7 @@ export async function bounded(stream: ReadableStream<Uint8Array>, length: number
 }
 type Collider = [string, Vec, Vec]
 export async function decode(
-  files: Entry[],
+  { files, cameraIds }: RoamPackage,
   limit: number,
   signal: AbortSignal,
   report: (s: string) => void,
@@ -197,7 +214,7 @@ export async function decode(
   }
   const json = async (e: Entry, max: number) => JSON.parse(new TextDecoder().decode(await download(e, max)))
   const m: Manifest = await json(get('roam/roam.json', 'mesh_roam'), MiB)
-  validate(m, limit)
+  validate(m, limit, cameraIds)
   // Validate the complete dependency list before allocating the lightmap.
   const model = get('scene.glb', 'model')
   check(model.sha256 === m.model.sha256, '模型和漫游版本不一致')
@@ -277,7 +294,7 @@ export async function decode(
 }
 export type Decoded = Awaited<ReturnType<typeof decode>>
 export async function loadRoam(
-  files: Entry[],
+  source: RoamPackage,
   limit: number,
   signal: AbortSignal,
   report: (s: string) => void,
@@ -287,7 +304,7 @@ export async function loadRoam(
   try {
     worker = new Worker(new URL('./mesh-roam.worker.ts', import.meta.url), { type: 'module' })
   } catch {
-    return decode(files, limit, signal, report)
+    return decode(source, limit, signal, report)
   }
   const job = worker
   let stopped = false
@@ -309,14 +326,14 @@ export async function loadRoam(
         e.preventDefault()
         if (stopped) return
         stop()
-        decode(files, limit, signal, report).then(resolve, reject)
+        decode(source, limit, signal, report).then(resolve, reject)
       }
       job.onmessage = ({ data }) => {
         if (data.progress) report(data.progress)
         else if (data.error) reject(Error(data.error))
         else resolve(data.result)
       }
-      job.postMessage({ files, limit })
+      job.postMessage({ source, limit })
     })
   } finally {
     stop()

@@ -2,7 +2,7 @@ import { Reflector } from 'three/examples/jsm/objects/Reflector.js'
 import * as T from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 
-import { loadRoam, type RoamSource } from './mesh-roam'
+import { loadRoam, viewIndex, walkStep, type RoamSource } from './mesh-roam'
 
 export async function startRoam(
   canvas: HTMLCanvasElement,
@@ -75,6 +75,8 @@ export async function startRoam(
   own(lut)
   const lm = own(new T.DataTexture(rgba, width, height, T.RGBAFormat, T.HalfFloatType))
   lm.minFilter = lm.magFilter = T.LinearFilter
+  // On context loss the viewer falls back, so static buffers never need re-upload.
+  lm.onUpdate = () => { lm.image.data = null }
   lm.needsUpdate = true
   lut.minFilter = lut.magFilter = T.LinearFilter
   lut.generateMipmaps = false
@@ -103,6 +105,7 @@ export async function startRoam(
       return { value: own(pm.fromCubemap(tex)).texture }
     } finally {
       tex.dispose()
+      tex.images = []
     }
   })
   pm.dispose()
@@ -151,6 +154,12 @@ export async function startRoam(
       const empty = new T.BufferAttribute(new Float32Array(geo.attributes.position.count * 4), 4)
       geo.setAttribute('profile', empty)
       geo.setAttribute('planeN', empty)
+    }
+    // The mirror mask shares these buffers. Cache bounds before dropping CPU arrays.
+    if (!geo.boundingSphere) geo.computeBoundingSphere()
+    for (const attr of Object.values(geo.attributes) as (T.BufferAttribute | T.InterleavedBufferAttribute)[]) {
+      const buffer = attr instanceof T.InterleavedBufferAttribute ? attr.data : attr
+      buffer.onUpload(() => { buffer.array = buffer.array.slice(0, 0) })
     }
     if (m.map) m.map.anisotropy = 8
     o.material = new T.ShaderMaterial({
@@ -374,13 +383,7 @@ export async function startRoam(
     try {
       const dt = Math.min(0.05, (t - last) / 1000)
       last = t
-      const step = new T.Vector3(
-        +keys.has('KeyD') - +keys.has('KeyA'),
-        0,
-        +keys.has('KeyS') - +keys.has('KeyW'),
-      )
-        .applyQuaternion(cam.quaternion)
-        .multiplyScalar(dt)
+      const step = walkStep(keys, cam.rotation, dt)
       const pos = cam.position
       for (const axis of ['x', 'z'] as const) {
         if (!step[axis]) continue
@@ -409,11 +412,5 @@ export async function startRoam(
   draw()
   if (shaderFailed || gl.isContextLost() || gl.getError() !== gl.NO_ERROR) throw Error('显存不足或贴图不可用')
   frame = requestAnimationFrame(loop)
-  return (id?: string) =>
-    select(
-      Math.max(
-        0,
-        views.findIndex((v) => v.id === id),
-      ),
-    )
+  return (id?: string) => select(viewIndex(views, id))
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { formatByteSize, inspectSceneAsset, isSceneDetailAsset } from '../src/platform/scene-asset.ts'
+import { createScenePreview, formatByteSize, inspectSceneAsset, isSceneDetailAsset } from '../src/platform/scene-asset.ts'
 import { detectWorldSetPackage } from '../src/platform/set-viewer-entry.ts'
 import type { AssetOpen } from '../src/platform/world-model.ts'
 
@@ -172,4 +172,20 @@ test('inspectSceneAsset feeds the L0 view from set.json when the package carries
   assert.deepEqual(info.l0Cameras, [{ camera_id: 'living', position_m: [4.8, 1.65, 3.8], target_m: [6, 1.24, 1], fov_y_deg: 58.7, clip_near_m: 0.05 }])
   assert.deepEqual(info.l0Splat, { photoreal_splat: true, splat_transform: identity.flat(), splat_options: { maxPixelRadius: 2048 } })
   assert.deepEqual(inspectSceneAsset(asset, { setJson: JSON.stringify({ ...doc, schema_version: '1.1' }) }).l0Splat, {})
+})
+
+test('hiding unmounts the preview and reactivation preserves 3D or still selection', () => {
+  const preview = createScenePreview()
+  preview.open(true)
+  for (const mode of ['l0', 'still'] as const) {
+    preview.mode = mode
+    preview.hidden = true
+    assert.equal(preview.mounted, false)
+    preview.hidden = true
+    preview.hidden = false
+    assert.equal(preview.mode, mode)
+    assert.equal(preview.mounted, mode === 'l0')
+  }
+  preview.open(false)
+  assert.equal(preview.mounted, false)
 })

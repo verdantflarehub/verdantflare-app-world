@@ -1,8 +1,8 @@
 import { decode } from './mesh-roam'
-self.onmessage = async ({ data: { files, limit } }) => {
+self.onmessage = async ({ data: { source, limit } }) => {
   const controller = new AbortController()
   try {
-    const result = await decode(files, limit, controller.signal, (progress) => self.postMessage({ progress }))
+    const result = await decode(source, limit, controller.signal, (progress) => self.postMessage({ progress }))
     const { glb, lut, rgba, probes, detail } = result
     self.postMessage(
       { result },

@@ -5,6 +5,16 @@ import type { AssetFile, AssetOpen } from './world-model.ts'
 const IMAGE_EXT_RE = /\.(png|webp|jpe?g)$/i
 const NOTE_EXT_RE = /\.(md|txt)$/i
 
+// Visibility controls the lifetime of the canvas independently of the user's selected mode.
+export function createScenePreview() {
+  return {
+    hidden: false,
+    mode: 'still' as 'still' | 'l0',
+    get mounted() { return !this.hidden && this.mode === 'l0' },
+    open(has3D: boolean) { this.mode = has3D ? 'l0' : 'still' },
+  }
+}
+
 export interface SceneCameraEntry {
   id: string
   label: string

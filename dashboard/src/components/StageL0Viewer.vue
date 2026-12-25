@@ -243,7 +243,7 @@ defineExpose({ resetView: backToMainCamera, selectView: (id: string) => resetVie
 
 <template>
   <div ref="wrapEl" class="l0-viewer">
-    <canvas :key="Number(legacy)" :class="{ roaming }" ref="canvasEl" class="l0-canvas" aria-label="L0 端侧漫游三维视图（拖动旋转、右键平移、滚轮缩放）" />
+    <canvas :key="Number(legacy)" :class="{ roaming }" ref="canvasEl" class="l0-canvas" :aria-label="roaming ? '模型漫游（拖动环顾，WASD 行走，左右方括号切换机位）' : 'L0 端侧漫游三维视图（拖动旋转、右键平移、滚轮缩放）'" />
     <div v-if="phase !== 'ready'" class="l0-status" role="status">
       <strong>{{ phase === 'error' ? 'L0 预览不可用' : '正在载入 L0 端侧漫游' }}</strong>
       <span>{{ detail }}</span>

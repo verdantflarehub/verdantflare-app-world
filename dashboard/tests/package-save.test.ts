@@ -8,10 +8,12 @@ import type { AppSDK } from '../src/platform/types.ts'
 const id='01900000-0000-7000-8000-000000000001',revision='01900000-0000-7000-8000-000000000002',savedRevision='01900000-0000-7000-8000-000000000003'
 const ref={kind:'world_draft',draft_id:id,revision_id:revision,file_id:id,purpose:'learning_source'},content={store_id:id,artifact_id:id,version_id:id}
 const encode=(v:unknown)=>new TextEncoder().encode(JSON.stringify(v))
-async function fixture() {
+async function fixture(withMedia = false) {
   const document={schema_version:1,document_kind:'reference-learning',origin:'manual',sources:[],results:[],coverage:[],relations:[],uses:[]}
-  const entries=(['baseline','working','relations'] as const).map(role=>({key:role,role,editable:role==='working',path:role+'.json',mime:'application/json',source_ref:ref,size_bytes:0,sha256:''}))
+  const entries: LearningPackageManifest['entries']=(['baseline','working','relations'] as const).map(role=>({key:role,role,editable:role==='working',path:role+'.json',mime:'application/json',source_ref:ref,size_bytes:0,sha256:''}))
+  if (withMedia) entries.push({key:'picture',role:'reference',editable:false,path:'picture.png',mime:'image/png',source_ref:ref,size_bytes:0,sha256:''})
   const payloads=new Map([['baseline',encode(document)],['working',encode(document)],['relations',encode({schema_version:1,document_relations:[],entry_refs:Object.fromEntries(entries.map(e=>[e.key,ref]))})]])
+  if (withMedia) payloads.set('picture',new Uint8Array([137,80,78,71]))
   for(const e of entries){e.size_bytes=payloads.get(e.key)!.length;e.sha256=await bytesHash(payloads.get(e.key)!)}
   const manifest:LearningPackageManifest={schema_version:1,kind:'learning-package',package_id:id,created_at:'2026-11-16T00:00:00Z',scope:'complete',selected_result_keys:[],root_refs:[ref],entries,relation_file_path:'relations.json',missing_items:[]}
   const bytes=await encodeLearningPackage(manifest,payloads,'Test package')
@@ -40,6 +42,13 @@ async function fixture() {
   const client=()=>createPackageSave(sdk,storage,authorize,writer)
   return {bytes,faults,storage,client,requests,uploads,creates,commits,record:()=>record,checks:()=>checks}
 }
+test('World draft media imports use the Studio 0.5.317 prepare request', async () => {
+  const f = await fixture(true)
+  await f.client().start(f.bytes, 'Imported', [], [])
+  const media = f.uploads.find(entry => entry.mime === 'image/png')
+  assert.equal(media.mode, 'prepare')
+  assert.deepEqual(media.source, { kind: 'user_import', world_draft_id: id })
+})
 test('import commits a new learning revision, accepts service ordering and releases only after fixed readback',async()=>{
   const f=await fixture(),saved=await f.client().start(f.bytes,'Imported',['b','a'],[])
   assert.equal(saved.revision_id,savedRevision);assert.equal(f.creates.size,1);assert.equal(f.commits.size,1);assert.equal(f.uploads.length,3);assert.equal(f.record(),null)

@@ -104,7 +104,8 @@ export function createPackageSave(sdk: AppSDK, storage: RecoveryStore, authorize
           const sha256 = await bytesHash(file.bytes)
           let receipt = progress.uploaded[file.key]
           if (!receipt) {
-            receipt = await writer.write({ mode: file.bytes.length > 0 && /^(image|video|audio|model)\//i.test(file.mime) ? 'prepare_media' : 'prepare', write_id: file.write_id, source: { kind: 'user_import', world_draft_id: progress.base.draft_id }, mime: file.mime, size: file.bytes.length, sha256 }, file.bytes)
+            // Studio 含 02ce44f 的版本上线后恢复非空媒体的 prepare_media。
+            receipt = await writer.write({ mode: 'prepare', write_id: file.write_id, source: { kind: 'user_import', world_draft_id: progress.base.draft_id }, mime: file.mime, size: file.bytes.length, sha256 }, file.bytes)
             progress.uploaded[file.key] = receipt
             // Validation precedes saving each receipt, including injected writers.
             contentRef(receipt.content_ref)

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { deflateSync } from 'node:zlib'
-import { bounded, entries, validate, type Manifest } from '../src/platform/mesh-roam.ts'
+import { bounded, entries, validate, viewIndex, walkStep, type Manifest } from '../src/platform/mesh-roam.ts'
 import { detectWorldSetPackage } from '../src/platform/set-viewer-entry.ts'
 
 function sample(): Manifest {
@@ -103,4 +103,35 @@ test('entry discovery scopes the roam role to the matching package', () => {
   assert.equal(detectWorldSetPackage(files)?.meshRoamFile, files[2])
   files[2].path = 'sets/other/roam/roam.json'
   assert.equal(detectWorldSetPackage(files)?.meshRoamFile, undefined)
+})
+
+test('roam views follow the user camera list and reset to its first entry', () => {
+  const m = sample()
+  const ids = ['living', 'kitchen', ...Array.from({ length: 11 }, (_, i) => 'room' + i)]
+  m.views = ids.map((id, i) => ({ ...m.views[0], id, label: i ? '房间' + i : '客厅' }))
+  validate(m, 8192, ids)
+  assert.equal(m.views[viewIndex(m.views)].id, 'living')
+  assert.equal(viewIndex(m.views, 'kitchen'), 1)
+  assert.equal(viewIndex(m.views, 'unknown'), 0)
+  assert.throws(() => validate(m, 8192, [...ids].reverse()))
+  assert.throws(() => validate(m, 8192, ids.slice(1)))
+  m.views[0].label = 'approach'
+  assert.throws(() => validate(m, 8192, ids))
+  m.views = Array.from({ length: 32 }, (_, i) => ({ ...m.views[1], id: 'v' + i }))
+  validate(m, 8192)
+  m.views.push({ ...m.views[0], id: 'extra' })
+  assert.throws(() => validate(m, 8192))
+  assert.throws(() => validate({ ...m, views: [] }, 8192))
+})
+
+test('looking down and diagonal walking preserve horizontal speed and heading', () => {
+  const down = { x: -1.45, y: Math.PI / 2 }
+  const level = { ...down, x: 0 }
+  const front = walkStep(new Set(['KeyW']), down, 0.05)
+  assert.deepEqual(front, walkStep(new Set(['KeyW']), level, 0.05))
+  assert.equal(front.x, -0.05)
+  assert.ok(Math.abs(front.z) < 1e-12)
+  const diagonal = walkStep(new Set(['KeyW', 'KeyD']), down, 0.05)
+  assert.ok(Math.abs(Math.hypot(diagonal.x, diagonal.z) - 0.05) < 1e-12)
+  assert.ok(diagonal.x < 0 && diagonal.z < 0)
 })
