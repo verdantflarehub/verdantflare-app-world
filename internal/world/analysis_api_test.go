@@ -10,7 +10,7 @@ import (
 )
 
 func analyzeFixture() AnalyzeRequest {
-	return AnalyzeRequest{Mode: "submit", TaskID: newID(), Source: &AnalysisSource{newID(), newID(), newID()}, ModelID: "gemini-3.1-pro-preview", BudgetLimit: "10.00", BudgetPerCall: "0.20", PromptTargets: []analysis.PromptTarget{{Key: "h3", RequestedLabel: "H3", TaskType: "video", InputMode: "text-to-video", Guidance: "保留动作与时序，未知模型参数不猜测。"}}}
+	return AnalyzeRequest{Mode: "submit", TaskID: newID(), Source: &AnalysisSource{newID(), newID(), newID()}, ModelID: "gemini-3.1-pro-preview", PromptTargets: []analysis.PromptTarget{{Key: "h3", RequestedLabel: "H3", TaskType: "video", InputMode: "text-to-video", Guidance: "保留动作与时序，未知模型参数不猜测。"}}}
 }
 func TestAnalyzeRequestSchemaAndSemanticBoundaries(t *testing.T) {
 	for _, r := range []AnalyzeRequest{analyzeFixture(), {Mode: "capabilities"}, {Mode: "get", TaskID: newID()}, {Mode: "list", Limit: 50, BeforeTaskID: newID()}} {
@@ -19,12 +19,16 @@ func TestAnalyzeRequestSchemaAndSemanticBoundaries(t *testing.T) {
 			t.Fatal("valid request", string(raw), err)
 		}
 	}
-	for _, name := range []string{"zero", "total-small", "too-precise", "exponent", "escaped-dot", "duplicate-target", "project", "owner", "url", "source-missing", "unknown-mode", "invalid-model", "empty-targets", "unrelated-field", "duplicate-json"} {
+	for _, name := range []string{"old-positive", "old-null", "zero", "total-small", "too-precise", "exponent", "escaped-dot", "duplicate-target", "project", "owner", "url", "source-missing", "unknown-mode", "invalid-model", "empty-targets", "unrelated-field", "duplicate-json"} {
 		t.Run(name, func(t *testing.T) {
 			raw, _ := json.Marshal(analyzeFixture())
 			var v map[string]any
 			_ = json.Unmarshal(raw, &v)
 			switch name {
+			case "old-positive":
+				v["budget_limit"], v["budget_per_call"] = "10.00", "0.20"
+			case "old-null":
+				v["budget_limit"] = nil
 			case "zero":
 				v["budget_limit"] = "0.00000000"
 			case "total-small":
@@ -60,6 +64,8 @@ func TestAnalyzeRequestSchemaAndSemanticBoundaries(t *testing.T) {
 			}
 			if _, err := DecodeAnalyzeRequest(raw); !errors.Is(err, ErrInvalid) {
 				t.Fatal("unsafe request accepted", err)
+			} else if (name == "old-positive" || name == "old-null") && err != budgetParameterError("budget_limit") {
+				t.Fatal("missing unsupported field", err)
 			}
 		})
 	}

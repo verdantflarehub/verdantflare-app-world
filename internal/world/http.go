@@ -274,6 +274,11 @@ func httpError(w http.ResponseWriter, p Principal, err error) {
 	w.Header().Set("X-Request-Id", p.RequestID)
 	w.WriteHeader(status)
 	var details map[string]string
+	var unsupported budgetParameterError
+	if errors.As(err, &unsupported) {
+		code = "unsupported_parameter"
+		details = map[string]string{"path": string(unsupported), "reason": "Update the client and query world.budget separately before confirming execution."}
+	}
 	var contentErr *contentValidationError
 	if errors.As(err, &contentErr) {
 		details = map[string]string{"document_type": "project-content", "path": contentErr.Path, "reason": contentErr.Reason}

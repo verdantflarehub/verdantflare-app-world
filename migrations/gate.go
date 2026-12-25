@@ -82,6 +82,14 @@ var replaySQL string
 //go:embed 0032_reconstruct_jobs_route_d.sql
 var reconstructRouteDSQL string
 
+//go:embed 0033_analysis_optional_budget.sql
+var analysisOptionalBudgetSQL string
+
+func analysisOptionalBudgetDigest() string {
+	s := sha256.Sum256([]byte(analysisOptionalBudgetSQL))
+	return hex.EncodeToString(s[:])
+}
+
 func reconstructRouteDDigest() string {
 	s := sha256.Sum256([]byte(reconstructRouteDSQL))
 	return hex.EncodeToString(s[:])
@@ -287,6 +295,7 @@ var gateSteps = [...]struct {
 	{30, stageSQL, stageDigest()},
 	{31, replaySQL, replayDigest()},
 	{32, reconstructRouteDSQL, reconstructRouteDDigest()},
+	{33, analysisOptionalBudgetSQL, analysisOptionalBudgetDigest()},
 }
 
 const schemaVersion = 1 + len(gateSteps)

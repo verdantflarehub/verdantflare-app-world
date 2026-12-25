@@ -117,6 +117,24 @@ func readFailureDiagnostics(ctx context.Context, tasks diagnosticTaskReader, db 
 
 // Persist a typed receipt on terminal channel failure; never copy account/error
 // messages from the channel response. Existing immutable failures stay untouched.
+// A diagnostic receipt records the outcome, not the native analysis document.
+// Only a matching failed call may be looked up. The retry verifier still
+// authenticates the full result against the original frozen request.
+func needsNativeResult(data json.RawMessage, task, model, id string) bool {
+	if !validUUID(id) {
+		return false
+	}
+	if len(data) == 0 {
+		return true
+	}
+	var receipt struct {
+		Call
+		Analysis json.RawMessage `json:"analysis"`
+	}
+	return json.Unmarshal(data, &receipt) == nil && len(receipt.Analysis) == 0 &&
+		receipt.State == "failed" && receipt.matches(task, model, id)
+}
+
 func terminalCallReceipt(call Call) json.RawMessage {
 	call.ReasonCode = allowedDiagnosticCode(call.ReasonCode)
 	if call.Settlement.Amount == nil || !settlementAmount.MatchString(*call.Settlement.Amount) || (call.Settlement.Source != "provider_reported" && call.Settlement.Source != "price_table") {

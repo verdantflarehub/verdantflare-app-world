@@ -53,9 +53,7 @@ func TestAnalysisRetryPreservesHistoryBudgetOwnershipAndContinues(t *testing.T) 
 			svc, p, req, _ := admissionFixture(t)
 			req.BudgetLimit = budget
 			req.BudgetPerCall = "0.1"
-			if _, e := svc.WorldAnalyze(ctx, p, req); e != nil {
-				t.Fatal(e)
-			}
+			insertHistoricalAnalysis(t, svc, p, req)
 			store := analysis.PGStore{DB: svc.db}
 			w, e := store.Claim(ctx, true)
 			if e != nil {

@@ -97,6 +97,45 @@ func admissionFrozenTask(t *testing.T, svc *Service, p Principal, r AnalyzeReque
 	}
 	return task, requests
 }
+
+// Insert a pre-migration request directly. Public admission must not accept it.
+func insertHistoricalAnalysis(t *testing.T, svc *Service, p Principal, r AnalyzeRequest) {
+	t.Helper()
+	ctx := t.Context()
+	if _, err := svc.WorldAnalyze(ctx, p, r); !errors.Is(err, ErrInvalid) {
+		t.Fatal("legacy fields admitted", err)
+	}
+	_, v, err := svc.analysisSource(ctx, p, *r.Source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(r)
+	store := analysis.PGStore{DB: svc.db}
+	err = store.CreateSubmission(ctx, analysis.Submission{AssemblyVersion: "2", PipelineVersion: 2, OrganizationID: p.OrganizationID, OwnerID: p.SubjectID, TaskID: r.TaskID, DraftID: r.Source.DraftID, RevisionID: r.Source.RevisionID, FileID: r.Source.FileID, SourceHash: v.SHA256, Hash: analysisDocumentHash(raw), Request: raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHistoricalAnalysisReplayWithoutLimits(t *testing.T) {
+	svc, p, r, assets := admissionFixture(t)
+	r.BudgetLimit, r.BudgetPerCall = "10.00", "0.20"
+	insertHistoricalAnalysis(t, svc, p, r)
+	r.BudgetLimit, r.BudgetPerCall = "", ""
+	raw, err := svc.WorldAnalyze(t.Context(), p, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := raw.(AnalysisTaskView)
+	if v.TaskID != r.TaskID || v.Budget == nil || v.Budget.Limit != "10.00" || assets.downloads != 0 {
+		t.Fatal("legacy admission changed")
+	}
+	r.ModelID = "different-model"
+	if _, err = svc.WorldAnalyze(t.Context(), p, r); !errors.Is(err, ErrIdempotency) {
+		t.Fatal(err)
+	}
+}
+
 func TestAnalysisAdmissionDurableReplayOwnershipAndLease(t *testing.T) {
 	svc, p, r, a := admissionFixture(t)
 	ctx := t.Context()
@@ -106,7 +145,7 @@ func TestAnalysisAdmissionDurableReplayOwnershipAndLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := raw.(AnalysisTaskView)
-	if v.State != "pending" || v.Progress != nil || a.downloads != 0 {
+	if v.Budget != nil || v.State != "pending" || v.Progress != nil || a.downloads != 0 {
 		t.Fatal("admission blocked on preparation", v)
 	}
 	if _, err = store.Task(ctx, p.OrganizationID, p.SubjectID, r.TaskID); !errors.Is(err, analysis.ErrMissing) {
@@ -127,7 +166,7 @@ func TestAnalysisAdmissionDurableReplayOwnershipAndLease(t *testing.T) {
 		}
 	}
 	changed := r
-	changed.BudgetLimit = "12"
+	changed.ModelID = "different-model"
 	if _, err = restarted.WorldAnalyze(ctx, p, changed); !errors.Is(err, ErrIdempotency) {
 		t.Fatal("frozen request replaced", err)
 	}

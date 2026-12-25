@@ -29,11 +29,12 @@ func (s *Service) ConfigureAnalysis(cfg AnalysisRuntime) error {
 }
 
 type AnalyzeRequest struct {
-	RetryID       string                  `json:"retry_id,omitempty"`
-	Mode          string                  `json:"mode"`
-	TaskID        string                  `json:"task_id,omitempty"`
-	Source        *AnalysisSource         `json:"source,omitempty"`
-	ModelID       string                  `json:"model_id,omitempty"`
+	RetryID string          `json:"retry_id,omitempty"`
+	Mode    string          `json:"mode"`
+	TaskID  string          `json:"task_id,omitempty"`
+	Source  *AnalysisSource `json:"source,omitempty"`
+	ModelID string          `json:"model_id,omitempty"`
+	// Historical rows only. The public schema rejects these keys, including null.
 	BudgetLimit   string                  `json:"budget_limit,omitempty"`
 	BudgetPerCall string                  `json:"budget_per_call,omitempty"`
 	PromptTargets []analysis.PromptTarget `json:"prompt_targets,omitempty"`
@@ -54,7 +55,7 @@ type AnalysisTaskView struct {
 	Source             AnalysisSource               `json:"source"`
 	ModelID            string                       `json:"model_id"`
 	PromptTargets      []analysis.PromptTarget      `json:"prompt_targets"`
-	Budget             AnalysisBudget               `json:"budget"`
+	Budget             *AnalysisBudget              `json:"budget,omitempty"`
 	CreatedAt          time.Time                    `json:"created_at"`
 	Progress           *analysis.Progress           `json:"progress,omitempty"`
 	Learning           *AnalysisLearningSave        `json:"learning,omitempty"`
@@ -66,9 +67,29 @@ type AnalysisAvailability struct {
 	MaxMediaBytes int64    `json:"max_media_bytes"`
 }
 
+type budgetParameterError string
+
+func (e budgetParameterError) Error() string { return "unsupported_parameter: " + string(e) }
+func (e budgetParameterError) Unwrap() error { return ErrInvalid }
+
+func rejectedBudgetField(args map[string]any) error {
+	for _, key := range []string{"budget_limit", "budget_per_call", "total_budget", "budget_unit", "price_ceiling", "budget", "points", "quote_id"} {
+		if _, ok := args[key]; ok {
+			return budgetParameterError(key)
+		}
+	}
+	return nil
+}
+
 func DecodeAnalyzeRequest(data []byte) (AnalyzeRequest, error) {
 	var r AnalyzeRequest
 	if validateLearningJSON(data, "world-analyze-request") != nil || json.Unmarshal(data, &r) != nil {
+		var fields map[string]any
+		if json.Unmarshal(data, &fields) == nil {
+			if err := rejectedBudgetField(fields); err != nil {
+				return r, err
+			}
+		}
 		return r, ErrInvalid
 	}
 	return normalizeAnalyzeRequest(r)
@@ -78,11 +99,33 @@ func normalizeAnalyzeRequest(r AnalyzeRequest) (AnalyzeRequest, error) {
 	if err != nil || validateLearningJSON(data, "world-analyze-request") != nil {
 		return r, ErrInvalid
 	}
-	if r.Mode == "submit" && (len(r.PromptTargets) == 0 || analysis.ValidatePromptTargets(r.PromptTargets) != nil || analysis.ValidateBudget(r.BudgetLimit, r.BudgetPerCall) != nil) {
+	if r.Mode == "submit" && (len(r.PromptTargets) == 0 || analysis.ValidatePromptTargets(r.PromptTargets) != nil) {
 		return r, ErrInvalid
 	}
 	return r, nil
 }
+
+// Decode only immutable, owner-scoped records from the store. Preserve the
+// original encoding for digest verification, then validate the business data
+// against the current schema without accepting old limits from public calls.
+func storedAnalysisRequest(row analysis.Submission) (AnalyzeRequest, error) {
+	var frozen AnalyzeRequest
+	if json.Unmarshal(row.Request, &frozen) != nil || !analysisSubmissionMatches(row, frozen) {
+		return frozen, ErrNotReady
+	}
+	current := frozen
+	if frozen.BudgetLimit != "" || frozen.BudgetPerCall != "" {
+		if analysis.ValidateBudget(frozen.BudgetLimit, frozen.BudgetPerCall) != nil {
+			return frozen, ErrNotReady
+		}
+		current.BudgetLimit, current.BudgetPerCall = "", ""
+	}
+	if _, err := normalizeAnalyzeRequest(current); err != nil {
+		return frozen, ErrNotReady
+	}
+	return frozen, nil
+}
+
 func analysisAPIError(err error) error {
 	switch {
 	case errors.Is(err, analysis.ErrSourceTrashed):
@@ -185,7 +228,15 @@ func (s *Service) WorldAnalyze(ctx context.Context, p Principal, input AnalyzeRe
 		saved, e := store.Submission(ctx, p.OrganizationID, p.SubjectID, r.TaskID)
 		if e == nil {
 			if saved.Hash != hash {
-				return nil, ErrIdempotency
+				original, readErr := storedAnalysisRequest(saved)
+				if readErr != nil || original.BudgetLimit == "" {
+					return nil, ErrIdempotency
+				}
+				original.BudgetLimit, original.BudgetPerCall = "", ""
+				plain, _ := json.Marshal(original)
+				if analysisDocumentHash(plain) != hash {
+					return nil, ErrIdempotency
+				}
 			}
 			return s.analysisTaskView(ctx, p, r.TaskID, true)
 		}
@@ -229,11 +280,8 @@ func (s *Service) analysisTaskView(ctx context.Context, p Principal, id string, 
 	if err != nil {
 		return out, analysisAPIError(err)
 	}
-	r, err := DecodeAnalyzeRequest(row.Request)
+	r, err := storedAnalysisRequest(row)
 	if err != nil {
-		return out, ErrNotReady
-	}
-	if !analysisSubmissionMatches(row, r) {
 		return out, ErrNotReady
 	}
 	if _, _, err = draftOwner(ctx, s.db, p, row.DraftID); err != nil {
@@ -248,11 +296,14 @@ func (s *Service) analysisTaskView(ctx context.Context, p Principal, id string, 
 			return out, ErrNotReady
 		}
 	}
-	reserved, err := store.ReservedBudget(ctx, p.OrganizationID, p.SubjectID, id)
-	if err != nil {
-		return out, err
+	out = AnalysisTaskView{TaskID: id, Name: row.Name, State: row.State, ErrorCode: row.ErrorCode, Source: *r.Source, ModelID: r.ModelID, PromptTargets: r.PromptTargets, CreatedAt: row.CreatedAt}
+	if r.BudgetLimit != "" {
+		reserved, err := store.ReservedBudget(ctx, p.OrganizationID, p.SubjectID, id)
+		if err != nil {
+			return out, err
+		}
+		out.Budget = &AnalysisBudget{r.BudgetLimit, r.BudgetPerCall, reserved}
 	}
-	out = AnalysisTaskView{TaskID: id, Name: row.Name, State: row.State, ErrorCode: row.ErrorCode, Source: *r.Source, ModelID: r.ModelID, PromptTargets: r.PromptTargets, Budget: AnalysisBudget{r.BudgetLimit, r.BudgetPerCall, reserved}, CreatedAt: row.CreatedAt}
 	if _, e := store.Task(ctx, p.OrganizationID, p.SubjectID, id); e == nil {
 		progress, e := store.Progress(ctx, p.OrganizationID, p.SubjectID, id)
 		if e != nil {
@@ -297,10 +348,7 @@ func (s *Service) PrepareAnalysisSubmission(ctx context.Context, w analysis.Work
 	if err != nil {
 		return "", err
 	}
-	r, err := DecodeAnalyzeRequest(row.Request)
-	if err == nil && !analysisSubmissionMatches(row, r) {
-		err = ErrNotReady
-	}
+	r, err := storedAnalysisRequest(row)
 	if err == nil {
 		var v ContentVersion
 		_, v, err = s.analysisSource(ctx, p, *r.Source)

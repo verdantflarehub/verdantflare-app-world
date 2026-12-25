@@ -55,6 +55,32 @@ func TestFailureDiagnosticHistoryQueryIsolation(t *testing.T) {
 		}
 	}
 }
+func TestRetryLoadsOnlyMatchingNativeFailure(t *testing.T) {
+	call := completeCall()
+	call.State = "failed"
+	summary := terminalCallReceipt(call)
+	needs := func(raw json.RawMessage) bool { return needsNativeResult(raw, call.TaskID, call.ModelID, call.CallID) }
+	if !needs(summary) || !needs(nil) {
+		t.Fatal("cannot recover failed call")
+	}
+	if needsNativeResult(summary, call.TaskID, "other", call.CallID) || needsNativeResult(summary, "other", call.ModelID, call.CallID) {
+		t.Fatal("wrong binding accepted")
+	}
+	var full map[string]any
+	if err := json.Unmarshal(summary, &full); err != nil {
+		t.Fatal(err)
+	}
+	full["analysis"] = map[string]any{}
+	raw, _ := json.Marshal(full)
+	if needs(raw) {
+		t.Fatal("native document replaced")
+	}
+	call.State = "acceptance_unknown"
+	if needs(terminalCallReceipt(call)) {
+		t.Fatal("unknown call treated as failure")
+	}
+}
+
 func TestTerminalCallDiagnosticReceipt(t *testing.T) {
 	var call Call
 	if err := json.Unmarshal([]byte(`{"reason_code":"output_schema_mismatch","account_id":"secret","error":{"message":"secret"},"settlement":{"amount":null,"source":"unknown"}}`), &call); err != nil {

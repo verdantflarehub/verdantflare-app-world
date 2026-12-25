@@ -192,8 +192,8 @@ func (s PGStore) retryBatch(ctx context.Context, org, owner, task, id string, re
 	if state != "failed" {
 		return ErrInvalid
 	}
-	readNative := func(data json.RawMessage) (json.RawMessage, error) {
-		if code != "native_failed" || len(data) > 0 {
+	readNative := func(data json.RawMessage, model string) (json.RawMessage, error) {
+		if code != "native_failed" || !needsNativeResult(data, task, model, call) {
 			return data, nil
 		}
 		if len(readers) != 1 || readers[0] == nil {
@@ -209,7 +209,7 @@ func (s PGStore) retryBatch(ctx context.Context, org, owner, task, id string, re
 			return e
 		}
 		code, call, oldHash = old.ErrorCode, old.CallID, old.RequestHash
-		old.Result, e = readNative(old.Result)
+		old.Result, e = readNative(old.Result, old.Request.ModelID)
 		if e != nil {
 			return e
 		}
@@ -234,7 +234,7 @@ func (s PGStore) retryBatch(ctx context.Context, org, owner, task, id string, re
 			return e
 		}
 		code, call, oldHash = old.ErrorCode, old.CallID, old.RequestHash
-		old.Result, e = readNative(old.Result)
+		old.Result, e = readNative(old.Result, old.Request.ModelID)
 		if e != nil {
 			return e
 		}

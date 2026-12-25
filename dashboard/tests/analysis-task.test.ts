@@ -4,7 +4,7 @@ import { createAnalysisSubmission, analysisSourceAvailable, analysisFormatLabel,
 import { createDraftAPI } from '../src/platform/draft-client.ts'
 import type { AppSDK,Context,Json,Lifecycle } from '../src/platform/types.ts'
 const id=(n:number)=>'01900000-0000-7000-8000-'+n.toString(16).padStart(12,'0')
-const input={source:{draft_id:id(1),revision_id:id(2),file_id:id(3)},model_id:'gemini-3.1-pro-preview',budget_limit:'10.00',budget_per_call:'0.20',prompt_targets:promptTargets}
+const input={source:{draft_id:id(1),revision_id:id(2),file_id:id(3)},model_id:'gemini-3.1-pro-preview',prompt_targets:promptTargets}
 const request={...input,mode:'submit',task_id:id(4)}
 function fixture(){
  const values=new Map<string,string>(),events=new Set<(e:Lifecycle)=>void>(),contexts=new Set<(c:Context)=>void>(),requests:any[]=[]
@@ -13,7 +13,7 @@ function fixture(){
  const sdk:AppSDK={version:'1.1.0',context:{get:()=>context,subscribe:f=>{contexts.add(f);return()=>contexts.delete(f)}},theme:{get:()=>'dark',subscribe:()=>()=>{}},lifecycle:{subscribe:f=>{events.add(f);return()=>events.delete(f)}},navigation:{get:()=>({path:'/',revision:1}),subscribe:()=>()=>{},request:async()=>{}},capabilities:{call:async()=>{throw Error('no Artifact needed for submission')}},app:{request:async r=>{
   assert.equal(r.path,'/api/v1/world/analyze');assert.equal(r.method,'POST');const body=r.body as any;requests.push(structuredClone(body));assert.equal(body.project_id,undefined)
   assert.equal(values.size,1,'persist intent before POST')
-  let t=records.get(body.task_id);if(!t){t={task_id:body.task_id,name:'Original',request_state:'pending',source:body.source,model_id:body.model_id,prompt_targets:body.prompt_targets,created_at:'2026-10-20T00:00:00Z',budget:{limit:body.budget_limit,per_call:body.budget_per_call,reserved:'0'}};records.set(body.task_id,t)}
+  let t=records.get(body.task_id);if(!t){t={task_id:body.task_id,name:'Original',request_state:'pending',source:body.source,model_id:body.model_id,prompt_targets:body.prompt_targets,created_at:'2026-10-20T00:00:00Z'};records.set(body.task_id,t)}
   if(lose){lose=false;throw Error('response lost')}
   const result=structuredClone(t);if(mismatch)result.source.file_id=id(99)
   return {status:200,data:result as Json,requestId:'test'}
@@ -40,9 +40,9 @@ test('hidden and changed identity cannot start analysis or consume old callbacks
  f.emit('active');const write=api.analyzeRequest(request);f.emit('hidden');assert.equal(signal?.aborted,false);finish({status:200,data:{accepted:true},requestId:'r'});assert.deepEqual(await write,{accepted:true})
  f.emit('active');const old=api.analyzeRequest({mode:'get',task_id:id(4)});f.change();assert.equal(signal?.aborted,true);finish({status:200,data:{private:true},requestId:'r'});await assert.rejects(old);await assert.rejects(api.analyzeRequest(request),/SESSION_REVOKED/);api.dispose()
 })
-test('exact decimal budgets and narrow input reject spoofing and repeated target keys',()=>{
- assert.equal(readSubmit(request).budget_limit,'10.00')
- assert.equal(readSubmit({...request,budget_limit:'999999999.99999999',budget_per_call:'999999999.99999998'}).mode,'submit')
+test('submission rejects limits, spoofing and repeated target keys',()=>{
+ assert.equal(readSubmit(request).mode,'submit')
+ assert.throws(()=>readSubmit({...request,budget_limit:'10',budget_per_call:'1'}))
  for(const patch of [{budget_limit:'0'},{budget_per_call:'0'},{budget_limit:'0.19999999'},{budget_limit:'1e3'},{project_id:id(9)},{owner_id:id(8)},{model_id:'bad/model'},{source:{...input.source,url:'https://example.invalid'}},{prompt_targets:[promptTargets[0],promptTargets[0]]},{prompt_targets:[]}])assert.throws(()=>readSubmit({...request,...patch}))
  assert.throws(()=>readAvailability({enabled:true,models:[],input_mime_types:['video/mp4'],max_media_bytes:100}))
 })
@@ -76,4 +76,18 @@ test('source picker follows current audio capabilities and does not invent suppo
  assert.equal(analysisSourceAvailable('song.mp3',null),false)
  assert.equal(analysisSourceAvailable('song.mp3',{...audio,enabled:false}),false)
  assert.equal(analysisSourceAvailable('film.mp4',{...audio,input_mime_types:[...audio.input_mime_types,'video/mp4']}),true)
+})
+
+test('a receipt from the previous version is recovered by lookup only',async()=>{
+ const f=fixture(),submission=createAnalysisSubmission(f.sdk,f.storage)
+ f.lose()
+ await assert.rejects(submission.start(input),/response lost/)
+ const key=[...f.values.keys()][0]
+ const old=JSON.parse(f.values.get(key)!)
+ f.values.set(key,JSON.stringify({...old,budget_limit:'10',budget_per_call:'1'}))
+ const t=await submission.resume()
+ assert.equal(t.task_id,old.task_id)
+ assert.deepEqual(f.requests[1],{mode:'get',task_id:t.task_id})
+ assert.equal(f.records.size,1)
+ submission.dispose()
 })

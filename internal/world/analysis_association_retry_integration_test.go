@@ -24,9 +24,7 @@ func TestAnalysisAssociationRetryHistoryBudgetAndDownstream(t *testing.T) {
 				req.BudgetLimit = "1"
 			}
 			req.BudgetPerCall = "0.1"
-			if _, err := svc.WorldAnalyze(ctx, p, req); err != nil {
-				t.Fatal(err)
-			}
+			insertHistoricalAnalysis(t, svc, p, req)
 			store := analysis.PGStore{DB: svc.db}
 			w, err := store.Claim(ctx, true)
 			if err != nil {

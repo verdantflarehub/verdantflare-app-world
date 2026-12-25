@@ -150,7 +150,7 @@ func (s PGStore) Retry(ctx context.Context, org, owner, task, id string, readers
 	if r.State == "association_ready" {
 		return s.retryBatch(ctx, org, owner, task, id, readers...)
 	}
-	if r.State == "failed" && r.ErrorCode == "native_failed" && len(r.Result) == 0 {
+	if r.State == "failed" && r.ErrorCode == "native_failed" && needsNativeResult(r.Result, task, r.Request.ModelID, r.CallID) {
 		if len(readers) != 1 || readers[0] == nil {
 			return ErrUnavailable
 		}
