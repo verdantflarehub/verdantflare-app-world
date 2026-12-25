@@ -78,6 +78,16 @@ func (s *Service) HTTPHandler(serviceToken string, _ ...string) (http.Handler, e
 			path = "/internal/v1/world/" + strings.TrimPrefix(path, "/api/v1/world/")
 		}
 		switch path {
+		case "/internal/v1/world/authorize_draft_media":
+			if r.URL.Path != path {
+				httpError(w, p, ErrNotFound)
+				return
+			}
+			var request draftMediaRequest
+			if !decode(&request) {
+				return
+			}
+			result, err = s.authorizeDraftMedia(r.Context(), p, request)
 		case "/internal/v1/world/reconstruct":
 			var request reconstructRequest
 			if !decode(&request) {

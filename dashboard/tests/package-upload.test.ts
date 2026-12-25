@@ -59,3 +59,27 @@ test('hiding cancels a stalled receipt and leaves original intent reusable',asyn
   await started;f.lifecycle('hidden');await assert.rejects(attempt);assert.equal(cancelled,true)
   assert.deepEqual(f.requests,[f.intent]);client.dispose()
 })
+
+test('media hit or restored commit uses the fixed version without PUT',async()=>{
+  for (const state of ['hit','prepared','pending','ambiguous','wrongScope','wrongID','foreign']) {
+    const f=await fixture()
+    f.intent.mode='prepare_media'
+    f.intent.mime='image/png'
+    const version={...f.version,mime:f.intent.mime,created_by:id}
+    const hit={status:'hit',artifact_id:'vfa1_'+id,version}
+    if(state==='wrongScope')version.source={...f.intent.source,world_draft_id:session}
+    if(state==='wrongID')hit.artifact_id='vfa1_'+session
+    let puts=0
+    const reply=state==='prepared'||state==='foreign'?{status:'prepared',content_path:state==='foreign'?'https://foreign.invalid':f.upload.content_path}:
+      state==='pending'||state==='ambiguous'?{status:state}:hit
+    f.sdk.capabilities.call=(async()=>reply) as typeof f.sdk.capabilities.call
+    const client=createPackageUploader(f.sdk,(async(path,options)=>{
+      puts++;assert.equal(path,f.upload.content_path);assert.equal(options?.method,'PUT')
+      return new Response(JSON.stringify(hit))
+    }) as typeof fetch)
+    if(state==='prepared'||state==='hit')assert.equal((await client.write(f.intent,f.bytes)).content_ref.version_id,id)
+    else await assert.rejects(client.write(f.intent,f.bytes))
+    assert.equal(puts,state==='prepared'?1:0)
+    client.dispose()
+  }
+})

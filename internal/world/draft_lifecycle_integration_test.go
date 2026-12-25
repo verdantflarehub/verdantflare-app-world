@@ -3,8 +3,12 @@
 package world
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -35,6 +39,42 @@ func TestCollectionLifecycleRecoveryIsolationAndCAS(t *testing.T) {
 		t.Fatal(err)
 	}
 	original := raw.(DraftRevision)
+	token := strings.Repeat("w", 32)
+	h, err := svc.HTTPHandler(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorize := func(actor Principal, request draftMediaRequest, want int) {
+		t.Helper()
+		data, _ := json.Marshal(request)
+		req := httptest.NewRequest("POST", "/internal/v1/world/authorize_draft_media", bytes.NewReader(data))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-Organization-Id", actor.OrganizationID)
+		req.Header.Set("X-User-Id", actor.SubjectID)
+		req.Header.Set("X-Request-Id", actor.RequestID)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != want {
+			t.Fatal("draft media", request.Action, w.Code, w.Body)
+		}
+		var out draftMediaDecision
+		if want == 200 && (json.Unmarshal(w.Body.Bytes(), &out) != nil || !out.Allowed || out.DraftID != original.DraftID || out.Action != request.Action) {
+			t.Fatal("bad decision")
+		}
+	}
+	write := draftMediaRequest{Action: "write", DraftID: original.DraftID}
+	read := draftMediaRequest{Action: "read", DraftID: original.DraftID, RevisionID: original.RevisionID, Ref: &original.ManifestRef}
+	authorize(p, write, 200)
+	authorize(p, read, 200)
+	wrong := original.ManifestRef
+	wrong.VersionID = newID()
+	bad := read
+	bad.Ref = &wrong
+	authorize(p, bad, 403)
+	bad = write
+	bad.Ref = &wrong
+	authorize(p, bad, 400)
 	list := func(state string) DraftList {
 		t.Helper()
 		v, e := svc.WorldDraft(ctx, p, DraftRequest{Mode: "list", Purpose: "collection", LifecycleState: state})
@@ -50,11 +90,14 @@ func TestCollectionLifecycleRecoveryIsolationAndCAS(t *testing.T) {
 	request := DraftRequest{Mode: "trash", DraftID: original.DraftID, OperationID: newID(), ExpectedLifecycleVersion: &version}
 	guest := p
 	guest.SubjectID = testID(50)
+	authorize(guest, write, 403)
+	authorize(guest, read, 403)
 	if _, err = svc.WorldDraft(ctx, guest, request); !errors.Is(err, ErrForbidden) {
 		t.Fatal("other user changed collection", err)
 	}
 	guest = p
 	guest.OrganizationID = testID(51)
+	authorize(guest, write, 403)
 	if _, err = svc.WorldDraft(ctx, guest, request); !errors.Is(err, ErrForbidden) {
 		t.Fatal("other organization changed collection", err)
 	}
@@ -78,6 +121,8 @@ func TestCollectionLifecycleRecoveryIsolationAndCAS(t *testing.T) {
 	if len(trashed.Items) != 1 || trashed.Items[0].Lifecycle.Version != 2 || !trashed.Items[0].Lifecycle.CanRestore {
 		t.Fatal(trashed)
 	}
+	authorize(p, write, 403)
+	authorize(p, read, 403)
 	// Fixed source remains authorized and byte-identical after trashing.
 	got, err := svc.WorldDraft(ctx, p, DraftRequest{Mode: "get", DraftID: original.DraftID, RevisionID: original.RevisionID})
 	if err != nil {
@@ -97,6 +142,7 @@ func TestCollectionLifecycleRecoveryIsolationAndCAS(t *testing.T) {
 	if _, err = svc.WorldDraft(ctx, p, restore); err != nil {
 		t.Fatal(err)
 	}
+	authorize(p, write, 200)
 	got, err = svc.WorldDraft(ctx, p, request)
 	if err != nil || got.(DraftLifecycleResult).Lifecycle.Version != 2 {
 		t.Fatal("old receipt was not replayed", err)

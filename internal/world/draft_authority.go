@@ -150,3 +150,52 @@ func (s *Service) authorizeDraftRetention(ctx context.Context, p Principal, perm
 	}
 	return s.authorizeDependencyContent(ctx, p, c.Plan.Manifest.AssetRefs, v.ContentRef)
 }
+
+// A pinned historical manifest may survive trashing. Its presence alone
+// must not grant a new upload or a draft-scoped content transfer.
+type draftMediaRequest struct {
+	Action     string      `json:"action"`
+	DraftID    string      `json:"world_draft_id"`
+	RevisionID string      `json:"world_draft_revision_id,omitempty"`
+	Ref        *ContentRef `json:"content_ref,omitempty"`
+}
+type draftMediaDecision struct {
+	Allowed bool   `json:"allowed"`
+	DraftID string `json:"world_draft_id"`
+	Action  string `json:"action"`
+}
+
+func (s *Service) authorizeDraftMedia(ctx context.Context, p Principal, r draftMediaRequest) (draftMediaDecision, error) {
+	var deny draftMediaDecision
+	if !p.Valid() || !ValidID(r.DraftID) {
+		return deny, ErrInvalid
+	}
+	switch r.Action {
+	case "write":
+		if r.RevisionID != "" || r.Ref != nil {
+			return deny, ErrInvalid
+		}
+	case "read":
+		if !ValidID(r.RevisionID) || r.Ref == nil || !r.Ref.Valid() {
+			return deny, ErrInvalid
+		}
+	default:
+		return deny, ErrInvalid
+	}
+	if r.Action == "read" {
+		err := s.authorizeDraftRead(ctx, p, ContentVersion{OrganizationID: p.OrganizationID, ContentRef: *r.Ref}, Access{WorldDraftID: r.DraftID, WorldDraftRevisionID: r.RevisionID})
+		if err != nil {
+			return deny, err
+		}
+	} else if err := s.authorizeDraftWrite(ctx, p, Source{Kind: "user_import", WorldDraftID: r.DraftID}); err != nil {
+		return deny, err
+	}
+	life, _, err := readDraftLifecycle(ctx, s.db, p, r.DraftID, false)
+	if err != nil {
+		return deny, err
+	}
+	if life.State != "active" {
+		return deny, ErrForbidden
+	}
+	return draftMediaDecision{Allowed: true, DraftID: r.DraftID, Action: r.Action}, nil
+}
