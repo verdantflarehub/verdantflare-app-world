@@ -252,7 +252,13 @@ func validJobKey(key string) bool {
 	return len(key) > 0 && len(key) <= 256 && strings.TrimSpace(key) == key
 }
 func (r reconstructRequest) validate() error {
-	if !ValidID(r.Project) || !ValidID(r.Prior) || !validJobKey(r.Key) || len(r.Inputs) == 0 || len(r.Inputs) > MaxFiles {
+	if !validJobKey(r.Key) {
+		return ErrInvalid
+	}
+	return r.validateSource()
+}
+func (r reconstructRequest) validateSource() error {
+	if !ValidID(r.Project) || !ValidID(r.Prior) || len(r.Inputs) == 0 || len(r.Inputs) > MaxFiles {
 		return ErrInvalid
 	}
 	switch r.Route {
@@ -270,16 +276,16 @@ func (r reconstructRequest) validate() error {
 	return nil
 }
 
-func (s *Service) reconstruct(ctx context.Context, p Principal, r reconstructRequest) (any, error) {
-	if err := r.validate(); err != nil {
-		return nil, err
+func (s *Service) checkReconstructionSource(ctx context.Context, p Principal, r reconstructRequest) error {
+	if err := r.validateSource(); err != nil {
+		return err
 	}
 	source, err := s.projects.Open(ctx, p, r.Project, r.Prior)
 	if err != nil {
-		return nil, visibleProjectError(err)
+		return visibleProjectError(err)
 	}
 	if !source.writable {
-		return nil, ErrNotFound
+		return ErrNotFound
 	}
 	files := map[string]bool{}
 	for _, f := range source.Manifest.Files {
@@ -287,8 +293,18 @@ func (s *Service) reconstruct(ctx context.Context, p Principal, r reconstructReq
 	}
 	for _, id := range r.Inputs {
 		if !files[id] {
-			return nil, ErrNotFound
+			return ErrNotFound
 		}
+	}
+	return nil
+}
+
+func (s *Service) reconstruct(ctx context.Context, p Principal, r reconstructRequest) (any, error) {
+	if !validJobKey(r.Key) {
+		return nil, ErrInvalid
+	}
+	if err := s.checkReconstructionSource(ctx, p, r); err != nil {
+		return nil, err
 	}
 	data, err := json.Marshal(r)
 	if err != nil {

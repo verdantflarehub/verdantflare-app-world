@@ -157,6 +157,13 @@ func (s *Service) HTTPHandler(serviceToken string, _ ...string) (http.Handler, e
 				return
 			}
 			result, err = s.ReviewStatus(r.Context(), p, request)
+		case "/internal/v1/world/budget":
+			request, decodeErr := decodeBudget(data)
+			if decodeErr != nil {
+				httpError(w, p, decodeErr)
+				return
+			}
+			result, err = s.worldBudget(r.Context(), p, request)
 		case "/internal/v1/world/analyze":
 			request, decodeErr := DecodeAnalyzeRequest(data)
 			if decodeErr != nil {
@@ -274,6 +281,11 @@ func httpError(w http.ResponseWriter, p Principal, err error) {
 	w.Header().Set("X-Request-Id", p.RequestID)
 	w.WriteHeader(status)
 	var details map[string]string
+	var quoteErr quoteError
+	if errors.As(err, &quoteErr) {
+		code = quoteErr.code
+		details = map[string]string{"path": quoteErr.path}
+	}
 	var unsupported budgetParameterError
 	if errors.As(err, &unsupported) {
 		code = "unsupported_parameter"

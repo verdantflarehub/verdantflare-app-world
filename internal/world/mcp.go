@@ -91,7 +91,20 @@ func MCPTools() []MCPTool {
 			out = append(out, tool)
 		}
 	}
-	return out
+	return append(out, worldBudgetTool(all))
+}
+
+// Register once on app-world. The independent stage and reconstruction
+// server retains its own execution tools without a duplicate tool name.
+func worldBudgetTool(targets []MCPTool) MCPTool {
+	names := make([]string, 0, len(targets))
+	for _, target := range targets {
+		names = append(names, target.Name)
+	}
+	return MCPTool{Name: "world.budget", Description: "Read-only estimate for a World operation. Supply business arguments without execution keys or price limits. Unknown charges are null.", InputSchema: map[string]any{
+		"type": "object", "additionalProperties": false, "required": []string{"tool", "arguments"},
+		"properties": map[string]any{"tool": map[string]any{"type": "string", "enum": names}, "arguments": map[string]any{"type": "object"}},
+	}}
 }
 
 // ReconstructMCPTools returns the five 3D reconstruction job tools owned by
