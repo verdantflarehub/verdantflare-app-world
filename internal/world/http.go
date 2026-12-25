@@ -60,6 +60,10 @@ func (s *Service) HTTPHandler(serviceToken string, _ ...string) (http.Handler, e
 				return
 			}
 		}
+		if r.URL.Path == "/internal/v1/world/authorize_transfer" {
+			s.serveTransfer(w, r, p)
+			return
+		}
 		data, err := io.ReadAll(io.LimitReader(r.Body, MaxManifestBytes+1))
 		if err != nil || len(data) > MaxManifestBytes {
 			httpError(w, p, ErrInvalid)

@@ -67,6 +67,8 @@ func TestCollectionLifecycleRecoveryIsolationAndCAS(t *testing.T) {
 	read := draftMediaRequest{Action: "read", DraftID: original.DraftID, RevisionID: original.RevisionID, Ref: &original.ManifestRef}
 	authorize(p, write, 200)
 	authorize(p, read, 200)
+	transfer := transferRequest{"read", transferTarget{Kind: "world_draft", Draft: original.DraftID, Revision: original.RevisionID}, original.ManifestRef}
+	checkTransfer(t, svc, p, transfer, 200)
 	wrong := original.ManifestRef
 	wrong.VersionID = newID()
 	bad := read
@@ -92,6 +94,7 @@ func TestCollectionLifecycleRecoveryIsolationAndCAS(t *testing.T) {
 	guest.SubjectID = testID(50)
 	authorize(guest, write, 403)
 	authorize(guest, read, 403)
+	checkTransfer(t, svc, guest, transfer, 403)
 	if _, err = svc.WorldDraft(ctx, guest, request); !errors.Is(err, ErrForbidden) {
 		t.Fatal("other user changed collection", err)
 	}
@@ -123,6 +126,7 @@ func TestCollectionLifecycleRecoveryIsolationAndCAS(t *testing.T) {
 	}
 	authorize(p, write, 403)
 	authorize(p, read, 403)
+	checkTransfer(t, svc, p, transfer, 403)
 	// Fixed source remains authorized and byte-identical after trashing.
 	got, err := svc.WorldDraft(ctx, p, DraftRequest{Mode: "get", DraftID: original.DraftID, RevisionID: original.RevisionID})
 	if err != nil {
