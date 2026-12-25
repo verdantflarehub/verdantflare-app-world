@@ -328,10 +328,13 @@ func TestAssociationFrozenTextDispatchDoesNotRetryOrCreateProject(t *testing.T) 
 		if json.Unmarshal(body, &request) != nil {
 			t.Fatal("invalid body")
 		}
+		if _, ok := request["budget_limit"]; ok {
+			t.Fatal("obsolete limit forwarded")
+		}
 		if _, ok := request["project_id"]; ok {
 			t.Fatal("implicit project")
 		}
-		if request["account_id"] != f.AccountID || request["idempotency_key"] != f.OperationID || request["model_id"] != f.ModelID || request["budget_limit"] != f.BudgetLimit {
+		if request["account_id"] != f.AccountID || request["idempotency_key"] != f.OperationID || request["model_id"] != f.ModelID {
 			t.Fatal("execution identity changed")
 		}
 		var payload associationPayload

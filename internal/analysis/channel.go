@@ -114,7 +114,7 @@ func (c *GoogleChannel) Submit(ctx context.Context, org string, f FrozenRequest,
 		return Call{}, ErrInvalid
 	}
 	payload["media"] = map[string]any{"mime_type": f.Prepared.MIME, "sha256": f.Prepared.MediaHash, "data": base64.StdEncoding.EncodeToString(media)}
-	request := map[string]any{"idempotency_key": f.OperationID, "task_id": f.TaskID, "model_id": f.ModelID, "capability": "analysis", "payload": payload, "budget_limit": f.BudgetLimit}
+	request := map[string]any{"idempotency_key": f.OperationID, "task_id": f.TaskID, "model_id": f.ModelID, "capability": "analysis", "payload": payload}
 	if f.AccountID != "" {
 		request["account_id"] = f.AccountID
 	}
@@ -131,7 +131,7 @@ func (c *GoogleChannel) SubmitAssociation(ctx context.Context, org string, f Ass
 	if f.Validate() != nil {
 		return Call{}, ErrInvalid
 	}
-	request := map[string]any{"idempotency_key": f.OperationID, "task_id": f.TaskID, "model_id": f.ModelID, "capability": "analysis", "payload": f.Payload, "budget_limit": f.BudgetLimit}
+	request := map[string]any{"idempotency_key": f.OperationID, "task_id": f.TaskID, "model_id": f.ModelID, "capability": "analysis", "payload": f.Payload}
 	if f.AccountID != "" {
 		request["account_id"] = f.AccountID
 	}
@@ -148,7 +148,7 @@ func (c *GoogleChannel) SubmitPrompts(ctx context.Context, org string, f PromptR
 	if f.Validate() != nil {
 		return Call{}, ErrInvalid
 	}
-	request := map[string]any{"idempotency_key": f.OperationID, "task_id": f.TaskID, "model_id": f.ModelID, "capability": "analysis", "payload": f.Payload, "budget_limit": f.BudgetLimit}
+	request := map[string]any{"idempotency_key": f.OperationID, "task_id": f.TaskID, "model_id": f.ModelID, "capability": "analysis", "payload": f.Payload}
 	if f.AccountID != "" {
 		request["account_id"] = f.AccountID
 	}
@@ -165,7 +165,7 @@ func (c *GoogleChannel) SubmitResults(ctx context.Context, org string, f ResultR
 	if f.Validate() != nil {
 		return Call{}, ErrInvalid
 	}
-	request := map[string]any{"idempotency_key": f.OperationID, "task_id": f.TaskID, "model_id": f.ModelID, "capability": "analysis", "payload": f.Payload, "budget_limit": f.BudgetLimit}
+	request := map[string]any{"idempotency_key": f.OperationID, "task_id": f.TaskID, "model_id": f.ModelID, "capability": "analysis", "payload": f.Payload}
 	if f.AccountID != "" {
 		request["account_id"] = f.AccountID
 	}

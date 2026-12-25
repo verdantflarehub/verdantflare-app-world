@@ -33,8 +33,11 @@ func TestGoogleChannelPreservesIdentityAndDisablesRedirectAndProxy(t *testing.T)
 			if json.NewDecoder(req.Body).Decode(&body) != nil {
 				t.Fatal("bad body")
 			}
-			if body["capability"] != "analysis" || body["idempotency_key"] != r.Request.OperationID || body["task_id"] != execTask || body["budget_limit"] != "1.00" {
+			if body["capability"] != "analysis" || body["idempotency_key"] != r.Request.OperationID || body["task_id"] != execTask {
 				t.Fatal("frozen request changed")
+			}
+			if _, present := body["budget_limit"]; present {
+				t.Fatal("legacy limit forwarded")
 			}
 			payload := body["payload"].(map[string]any)
 			if payload["media"].(map[string]any)["sha256"] != r.Request.Prepared.MediaHash {
@@ -148,5 +151,79 @@ func TestGoogleAnalysisCapabilitiesUsesLiveVerifiedModels(t *testing.T) {
 				t.Fatal("discovery retried")
 			}
 		})
+	}
+}
+
+func TestObservationQuoteOnlySendsModelAndStepCount(t *testing.T) {
+	c, err := NewGoogleChannel("https://channel.internal", strings.Repeat("x", 32), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := Source{DurationMS: 61000, HasAudio: true, SHA256: strings.Repeat("a", 64)}
+	calls := 0
+	reply := "{\"unit\":\"USD\",\"count\":4,\"amount\":null,\"reason\":\"rate_unknown\"}"
+	c.http.Transport = analysisTransport(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if req.URL.Path != "/v1/budget" || req.Method != "POST" || req.Header.Get("X-Caller-Id") != "world-analysis" || req.Header.Get("X-Organization-Id") != execOrg {
+			t.Fatal("unexpected request")
+		}
+		var body map[string]any
+		if json.NewDecoder(req.Body).Decode(&body) != nil || len(body) != 3 || body["count"] != float64(4) || body["capability"] != "analysis" || body["model_id"] != "gemini" {
+			t.Fatal("unexpected quote parameters")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(reply))}, nil
+	})
+	q, err := c.QuoteObservations(t.Context(), execOrg, "gemini", source)
+	if err != nil || q.AmountUSD != nil || q.Visual != 2 || q.Audio != 2 || q.Reason != "rate_unknown" {
+		t.Fatal(q, err)
+	}
+	reply = "{\"unit\":\"USD\",\"count\":4,\"amount\":\"0\"}"
+	q, err = c.QuoteObservations(t.Context(), execOrg, "gemini", source)
+	if err != nil || q.AmountUSD == nil || *q.AmountUSD != "0" {
+		t.Fatal(q, err)
+	}
+	reply = "{\"unit\":\"USD\",\"count\":3,\"amount\":\"1\"}"
+	if _, err = c.QuoteObservations(t.Context(), execOrg, "gemini", source); !errors.Is(err, ErrUnavailable) {
+		t.Fatal(err)
+	}
+	source.DurationMS = 900000
+	q, err = c.QuoteObservations(t.Context(), execOrg, "gemini", source)
+	if err != nil || q.AmountUSD != nil || q.Visual != 20 || q.Audio != 15 || calls != 3 {
+		t.Fatal(q, err, calls)
+	}
+}
+
+func TestAnalysisSubmissionsDoNotForwardHistoricalLimits(t *testing.T) {
+	_, _, a, p, r := learningFixture(t)
+	c, err := NewGoogleChannel("https://channel.internal", strings.Repeat("x", 32), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	c.http.Transport = analysisTransport(func(req *http.Request) (*http.Response, error) {
+		calls++
+		var body map[string]any
+		if req.URL.Path != "/v1/calls" || json.NewDecoder(req.Body).Decode(&body) != nil {
+			t.Fatal("unexpected request")
+		}
+		for _, key := range []string{"budget_limit", "total_budget", "budget_per_call", "price_ceiling"} {
+			if _, present := body[key]; present {
+				t.Fatal(key)
+			}
+		}
+		data, _ := json.Marshal(completeCall())
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(data)))}, nil
+	})
+	if _, err = c.SubmitAssociation(t.Context(), execOrg, a.Request); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.SubmitPrompts(t.Context(), execOrg, p[0].Request); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.SubmitResults(t.Context(), execOrg, r[0].Request); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 3 {
+		t.Fatal(calls)
 	}
 }
