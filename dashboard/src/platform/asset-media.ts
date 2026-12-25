@@ -10,7 +10,8 @@ const queue: Array<() => void> = []
 let running = 0
 const LIMIT = 6
 
-function slot<T>(work: () => Promise<T>): Promise<T> {
+/** The host allows 16 calls in flight per dashboard, so every artifact read shares this queue. */
+export function slot<T>(work: () => Promise<T>): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const run = () => { running++; work().then(resolve, reject).finally(() => { running--; queue.shift()?.() }) }
     if (running < LIMIT) run(); else queue.push(run)

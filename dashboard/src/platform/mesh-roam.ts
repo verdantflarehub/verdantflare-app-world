@@ -300,10 +300,16 @@ export async function loadRoam(
   report: (s: string) => void,
 ): Promise<Decoded> {
   signal.throwIfAborted()
+  // The host serves dashboard files with a sandbox CSP that also governs a worker loaded by URL and
+  // blocks its downloads. An inlined blob worker inherits the page policy, and needs absolute URLs.
+  source = { ...source, files: source.files.map((f) => ({ ...f, url: f.url && new URL(f.url, location.href).href })) }
   let worker: Worker | undefined
   try {
-    worker = new Worker(new URL('./mesh-roam.worker.ts', import.meta.url), { type: 'module' })
+    const { default: RoamWorker } = await import('./mesh-roam.worker?worker&inline')
+    signal.throwIfAborted()
+    worker = new RoamWorker()
   } catch {
+    signal.throwIfAborted()
     return decode(source, limit, signal, report)
   }
   const job = worker
@@ -322,15 +328,19 @@ export async function loadRoam(
         },
         { once: true },
       )
-      job.onerror = (e) => {
-        e.preventDefault()
+      const onPage = () => {
         if (stopped) return
         stop()
         decode(source, limit, signal, report).then(resolve, reject)
       }
+      job.onerror = (e) => {
+        e.preventDefault()
+        onPage()
+      }
       job.onmessage = ({ data }) => {
         if (data.progress) report(data.progress)
-        else if (data.error) reject(Error(data.error))
+        // Our own checks speak Chinese; anything else is a worker environment problem worth a retry here.
+        else if (data.error) /\p{Script=Han}/u.test(data.error) ? reject(Error(data.error)) : onPage()
         else resolve(data.result)
       }
       job.postMessage({ source, limit })

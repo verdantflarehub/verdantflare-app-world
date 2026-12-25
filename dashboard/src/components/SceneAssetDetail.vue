@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, toRef, watch } from 'vue'
-import { assetFileText, assetFileURL } from '../platform/asset-media'
+import { assetFileText, assetFileURL, slot } from '../platform/asset-media'
 import { createReadClient } from '../platform/client'
 import { useHost } from '../platform/host'
 import { publicationIdentity } from '../platform/publication-client'
@@ -166,15 +166,12 @@ function selectCamera(index: number) {
 }
 
 async function resolveControlledDownloadUrl(file: AssetFile): Promise<string> {
-  const res = (await appSDK.capabilities.call(
-    'artifact.read',
-    {
-      mode: 'download',
-      content_ref: file.content_ref,
-      access: { asset_id: props.asset.asset_id, asset_version_id: props.asset.asset_version_id },
-    },
-    { signal: abortController.signal }
-  )) as { content_path?: unknown }
+  const access = { asset_id: props.asset.asset_id, asset_version_id: props.asset.asset_version_id }
+  const { signal } = abortController
+  const res = (await slot(async () => {
+    signal.throwIfAborted()
+    return appSDK.capabilities.call('artifact.read', { mode: 'download', content_ref: file.content_ref, access }, { signal })
+  })) as { content_path?: unknown }
   return controlledReviewPath(res?.content_path)
 }
 
