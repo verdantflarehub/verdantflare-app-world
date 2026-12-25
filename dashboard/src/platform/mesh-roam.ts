@@ -1,0 +1,324 @@
+type Vec = [number, number, number]
+type Box = [Vec, Vec]
+type Pair = [number, number]
+export interface Manifest {
+  schema_version: string
+  model: { path: string; sha256: string }
+  lightmap: {
+    size: Pair
+    files: string[]
+    rows_per_file: number
+    tex_coord: number
+    format: string
+    encoding: string
+  }
+  probes: { path: string; center: Vec; box: Box; size: number; format: string; filter?: string }[]
+  reflection: {
+    inner_box: Box
+    fade_z: Pair
+    fade_x: Pair
+    exit_x: Pair
+    blend_x: Pair
+    glass: string
+    opacity: number
+    backing: string
+    tint: Vec
+  }
+  mirrors: { center: Vec; normal: Vec; size: Pair }[]
+  detail_uv?: { path: string; vertices: number; material: string; borders: number[][] }
+  color: { lut: string; background: string; exposure_ev: number }
+  views: { id: string; label: string; position: Vec; target: Vec; fov_y: number }[]
+  collision?: string
+}
+export type Entry = { path: string; role: string; size: number; sha256: string; url: string }
+export type RoamSource = () => Promise<Entry[]>
+const MiB = 1024 * 1024
+function check(ok: unknown, msg = '漫游文件格式有误'): asserts ok {
+  if (!ok) throw Error(msg)
+}
+const number = (x: number, max = 10000) => Number.isFinite(x) && Math.abs(x) <= max
+const int = (x: number, max: number) => Number.isInteger(x) && x > 0 && x <= max
+const vec = (v: number[], n = 3) => Array.isArray(v) && v.length === n && v.every((x) => number(x))
+const box = (v: Box) =>
+  Array.isArray(v) && v.length === 2 && v.every((x) => vec(x)) && v[0].every((x, i) => x < v[1][i])
+const label = (x: string) => typeof x === 'string' && /^[\p{L}\p{N} ·_.()-]{1,96}$/u.test(x)
+function fields(value: object, allowed: string) {
+  const keys = allowed.split(' ')
+  check(
+    value &&
+      typeof value === 'object' &&
+      !Array.isArray(value) &&
+      Object.keys(value).every((k) => keys.includes(k)),
+  )
+}
+export function validate(m: Manifest, limit: number) {
+  check(m.schema_version === '1.0', '暂不支持这个漫游版本')
+  const { lightmap: l, probes, mirrors, views, reflection: f, detail_uv: d, color: c } = m
+  fields(m, 'schema_version model lightmap probes mirrors detail_uv color views collision reflection')
+  fields(m.model, 'path sha256')
+  fields(l, 'size files rows_per_file tex_coord format encoding')
+  fields(c, 'lut background exposure_ev')
+  fields(f, 'inner_box fade_z fade_x exit_x blend_x glass opacity backing tint')
+  if (d !== undefined) fields(d, 'path vertices material borders')
+  check(m.model.path === '../scene.glb' && /^[a-f0-9]{64}$/.test(m.model.sha256))
+  check(l.tex_coord === 1 && l.format === 'rgb16f-le' && l.encoding === 'zlib-row-rgb-v1')
+  check(vec(l.size, 2) && l.size.every((x) => int(x, 8192)) && int(l.rows_per_file, l.size[1]))
+  check(Math.max(...l.size, 2304) <= limit, '显卡支持的贴图尺寸太小')
+  check(
+    Array.isArray(l.files) &&
+      l.files.length <= 32 &&
+      l.files.length === Math.ceil(l.size[1] / l.rows_per_file),
+  )
+  check(
+    Array.isArray(probes) &&
+      probes.length === 2 &&
+      probes.every((p) => p.size === 256 && p.format === 'rgba16f-le-zlib' && vec(p.center) && box(p.box)),
+  )
+  check(box(f.inner_box) && [f.fade_z, f.fade_x, f.exit_x, f.blend_x].every((v) => vec(v, 2) && v[0] < v[1]))
+  check(
+    label(f.glass) &&
+      label(f.backing) &&
+      vec(f.tint) &&
+      f.tint.every((x) => x >= 0 && x <= 1) &&
+      number(f.opacity, 1) &&
+      f.opacity >= 0,
+  )
+  check(
+    Array.isArray(mirrors) &&
+      mirrors.length <= 7 &&
+      mirrors.every(
+        (t) =>
+          vec(t.center) &&
+          vec(t.normal) &&
+          Math.abs(Math.hypot(...t.normal) - 1) < 0.001 &&
+          vec(t.size, 2) &&
+          t.size.every((x) => x > 0 && x <= 100),
+      ),
+  )
+  if (d !== undefined)
+    check(
+      int(d.vertices, 1000000) &&
+        label(d.material) &&
+        Array.isArray(d.borders) &&
+        d.borders.length === 2 &&
+        d.borders.every((v) => vec(v, 4) && v.every((x, i) => !i || x > v[i - 1])),
+    )
+  check(number(c.exposure_ev, 16) && /^#[0-9a-f]{6}$/i.test(c.background))
+  check(
+    Array.isArray(views) &&
+      int(views.length, 512) &&
+      views.every(
+        (v) =>
+          label(v.id) &&
+          label(v.label) &&
+          vec(v.position) &&
+          vec(v.target) &&
+          number(v.fov_y, 150) &&
+          v.fov_y >= 5,
+      ) &&
+      new Set(views.map((v) => v.id)).size === views.length,
+  )
+  for (const p of probes) {
+    fields(p, 'path center box size format filter')
+    check(p.filter === undefined || p.filter === 'PMREM')
+  }
+  for (const t of mirrors) fields(t, 'center normal size')
+  for (const v of views) fields(v, 'id label position target fov_y')
+  const names = [...l.files, ...probes.map((p) => p.path), ...(d ? [d.path] : [])]
+  check(
+    names.every((n) => typeof n === 'string' && /^[\w-]{1,80}\.z$/.test(n)) &&
+      typeof c.lut === 'string' &&
+      /^[\w-]{1,80}\.png$/.test(c.lut),
+  )
+  if (m.collision !== undefined) check(m.collision === 'collision.json')
+  check(new Set(names.map((n) => n.toLowerCase())).size === names.length)
+}
+export function entries(files: Entry[]) {
+  check(
+    int(files.length, 32) &&
+      files.every(
+        (f) =>
+          typeof f.path === 'string' &&
+          /^[a-z0-9_.-]+(?:\/[a-z0-9_.-]+)*$/i.test(f.path) &&
+          !f.path.split('/').some((part) => part === '.' || part === '..') &&
+          int(f.size, f.path === 'scene.glb' ? 48 * MiB : 160 * MiB) &&
+          /^[a-f0-9]{64}$/.test(f.sha256),
+      ),
+  )
+  check(
+    files.reduce((s, f) => s + f.size, 0) <= 160 * MiB &&
+      new Set(files.map((f) => f.path.toLowerCase())).size === files.length,
+  )
+  return (path: string, role: string) => {
+    const e = files.find((x) => x.path === path && x.role === role)
+    check(e?.url, '缺少漫游文件')
+    return e
+  }
+}
+export async function bounded(stream: ReadableStream<Uint8Array>, length: number) {
+  const reader = stream.getReader(),
+    result = new Uint8Array(length)
+  let at = 0
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      check(at + value.length <= length, '文件解码超出限制')
+      result.set(value, at)
+      at += value.length
+    }
+    check(at === length, '文件不完整')
+    return result
+  } finally {
+    void reader.cancel().catch(() => {})
+  }
+}
+type Collider = [string, Vec, Vec]
+export async function decode(
+  files: Entry[],
+  limit: number,
+  signal: AbortSignal,
+  report: (s: string) => void,
+) {
+  const get = entries(files)
+  let count = 0
+  async function download(e: Entry, max = 48 * MiB) {
+    check(e.size <= max)
+    const res = await fetch(e.url, { signal, credentials: 'same-origin', redirect: 'error' })
+    check(res.ok && res.body, '漫游文件下载失败')
+    const data = await bounded(res.body, e.size)
+    const hash = await crypto.subtle.digest('SHA-256', data)
+    check(
+      Array.from(new Uint8Array(hash), (n) => n.toString(16).padStart(2, '0')).join('') === e.sha256,
+      '漫游文件校验失败',
+    )
+    report('已核对 ' + ++count + ' 个漫游文件')
+    return data
+  }
+  const json = async (e: Entry, max: number) => JSON.parse(new TextDecoder().decode(await download(e, max)))
+  const m: Manifest = await json(get('roam/roam.json', 'mesh_roam'), MiB)
+  validate(m, limit)
+  // Validate the complete dependency list before allocating the lightmap.
+  const model = get('scene.glb', 'model')
+  check(model.sha256 === m.model.sha256, '模型和漫游版本不一致')
+  const asset = (name: string) => get('roam/' + name, 'mesh_roam_data')
+  for (const name of [...m.lightmap.files, m.color.lut, ...m.probes.map((p) => p.path)]) asset(name)
+  if (m.detail_uv) asset(m.detail_uv.path)
+  async function inflate(name: string, n: number) {
+    const data = await download(asset(name))
+    return bounded(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate')), n)
+  }
+  const l = m.lightmap,
+    [width, height] = l.size
+  async function lighting() {
+    // zlib-row-rgb-v1: inflate little-endian uint16 triples (a,b,c), top row first.
+    // Reset RGB each row, add (a+b,b,c+b) modulo 65536 and reinterpret as half floats.
+    const rgba = new Uint16Array(width * height * 4)
+    // Keep at most two strips in flight. Each strip writes its own output rows.
+    async function strip(k: number) {
+      const name = l.files[k]
+      let j = k * l.rows_per_file * width * 4
+      const rows = Math.min(l.rows_per_file, height - k * l.rows_per_file)
+      const d = new Uint16Array((await inflate(name, rows * width * 6)).buffer)
+      for (let i = 0; i < d.length;) {
+        signal.throwIfAborted()
+        let r = 0,
+          g = 0,
+          b = 0
+        for (let x = 0; x < width; x++, i += 3) {
+          const green = d[i + 1]
+          r += d[i] + green
+          g += green
+          b += d[i + 2] + green
+          rgba[j++] = r
+          rgba[j++] = g
+          rgba[j++] = b
+          rgba[j++] = 15360
+        }
+        if (typeof document !== 'undefined' && j % (width * 128) === 0)
+          await new Promise((resolve) => setTimeout(resolve, 0))
+      }
+    }
+    for (let k = 0; k < l.files.length; k += 2) {
+      await Promise.all([strip(k), k + 1 < l.files.length ? strip(k + 1) : undefined])
+    }
+    return rgba
+  }
+  let walls: Collider[] = [],
+    radius = 0
+  if (m.collision) {
+    const c = await json(asset(m.collision), 4 * MiB)
+    check(
+      Array.isArray(c.static) &&
+        Array.isArray(c.doors_ready) &&
+        number(c.half_width, 2) &&
+        c.half_width > 0 &&
+        number(c.height, 5) &&
+        c.height > 0,
+    )
+    walls = c.static.concat(c.doors_ready)
+    radius = c.half_width
+    check(
+      walls.length <= 20000 &&
+        walls.every((v) => Array.isArray(v) && vec(v[1]) && vec(v[2]) && v[1].every((x, i) => x <= v[2][i])),
+    )
+    walls = walls.filter(([, lo, hi]) => hi[1] > 0.001 && lo[1] < c.height)
+  }
+  const [glb, lut, probes, detail, rgba] = await Promise.all([
+    download(model),
+    download(asset(m.color.lut), MiB),
+    Promise.all(m.probes.map((p) => inflate(p.path, 6 * p.size * p.size * 8))),
+    m.detail_uv ? inflate(m.detail_uv.path, m.detail_uv.vertices * 32) : undefined,
+    lighting(),
+  ])
+  const png = new DataView(lut.buffer)
+  check(png.getUint32(16) === 2304 && png.getUint32(20) === 48)
+  return { m, glb, lut, probes, detail, rgba, walls, radius }
+}
+export type Decoded = Awaited<ReturnType<typeof decode>>
+export async function loadRoam(
+  files: Entry[],
+  limit: number,
+  signal: AbortSignal,
+  report: (s: string) => void,
+): Promise<Decoded> {
+  signal.throwIfAborted()
+  let worker: Worker | undefined
+  try {
+    worker = new Worker(new URL('./mesh-roam.worker.ts', import.meta.url), { type: 'module' })
+  } catch {
+    return decode(files, limit, signal, report)
+  }
+  const job = worker
+  let stopped = false
+  const stop = () => {
+    if (!stopped) job.terminate()
+    stopped = true
+  }
+  try {
+    return await new Promise<Decoded>((resolve, reject) => {
+      signal.addEventListener(
+        'abort',
+        () => {
+          stop()
+          reject(signal.reason)
+        },
+        { once: true },
+      )
+      job.onerror = (e) => {
+        e.preventDefault()
+        if (stopped) return
+        stop()
+        decode(files, limit, signal, report).then(resolve, reject)
+      }
+      job.onmessage = ({ data }) => {
+        if (data.progress) report(data.progress)
+        else if (data.error) reject(Error(data.error))
+        else resolve(data.result)
+      }
+      job.postMessage({ files, limit })
+    })
+  } finally {
+    stop()
+  }
+}

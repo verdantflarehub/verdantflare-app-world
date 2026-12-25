@@ -31,6 +31,7 @@ export interface SceneAssetInspection {
   rigJsonFile?: AssetFile
   lineageJsonFile?: AssetFile
   noteFile?: AssetFile
+  roamFiles?: (Omit<import('./mesh-roam').Entry, 'url'> & { file?: AssetFile })[]
   sceneGlbFile?: AssetFile
   sceneSpzFile?: AssetFile
   downloadTargetFile?: AssetFile
@@ -109,7 +110,7 @@ export function inspectSceneAsset(
   const noteFile = files.find(f => NOTE_EXT_RE.test(cleanPath(f.path)))
   const sceneGlbFile = files.find(f => /\.glb$/i.test(cleanPath(f.path)))
   const sceneSpzFile = files.find(f => /\.spz$/i.test(cleanPath(f.path)) || f.role === 'splat' || f.role === 'world_splat')
-  const imageFiles = files.filter(f => IMAGE_EXT_RE.test(cleanPath(f.path)))
+  const imageFiles = files.filter(f => f.role !== 'mesh_roam_data' && IMAGE_EXT_RE.test(cleanPath(f.path)))
 
   const setDoc = parseJson(opts?.setJson)
   const rigDoc = parseJson(opts?.rigJson)
@@ -138,6 +139,14 @@ export function inspectSceneAsset(
   }
 
   const has3DPreview = !!sceneGlbFile || !!sceneSpzFile
+  const roamFiles = setDoc?.schema_version === '1.2' && Array.isArray(setDoc.files)
+    && setDoc.files.some(f => f?.role === 'mesh_roam' && f.path === 'roam/roam.json')
+    ? setDoc.files.slice(0, 33).map(item => {
+        const { path, role, size, sha256 } = item || {}
+        const full = prefix ? prefix + '/' + path : path
+        const matches = files.filter(f => f.path === full)
+        return { path, role, size, sha256, file: matches.length === 1 ? matches[0] : undefined }
+      }) : undefined
   const hasSetPackage = has3DPreview || !!setJsonFile || !!rigJsonFile
   const schemaVer = typeof setDoc?.schema_version === 'string' ? setDoc.schema_version : ''
   const packageLabel = hasSetPackage
@@ -210,6 +219,7 @@ export function inspectSceneAsset(
       const focalLabel = [proj, lens].filter(Boolean).join(' · ') || '标准机位'
       const refRel = typeof c?.reference_image === 'string' ? cleanPath(c.reference_image) : ''
       const img =
+        (roamFiles && typeof c?.thumbnail === 'string' && byPath.get(prefix ? prefix + '/' + c.thumbnail : c.thumbnail)) ||
         (refRel && (byPath.get(refRel) || (prefix ? byPath.get(`${prefix}/${refRel}`) : undefined))) ||
         imageFiles.find(f => {
           const base = cleanPath(f.path).split('/').pop() || ''
@@ -332,6 +342,7 @@ export function inspectSceneAsset(
     rigJsonFile,
     lineageJsonFile,
     noteFile,
+    roamFiles,
     sceneGlbFile,
     sceneSpzFile,
     downloadTargetFile: sceneGlbFile || sceneSpzFile || setJsonFile || rigJsonFile,

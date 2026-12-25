@@ -2,7 +2,7 @@
 // L0 client-side walkthrough: renders the set revision's backdrop/scene.glb and the far-field
 // scene.spz (Spark Gaussian splats) in the browser with zero server GPU, starting from the rig's
 // main camera. three.js and Spark are loaded on demand so they stay out of the main bundle.
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 export interface L0BackdropCamera {
   camera_id: string
@@ -17,6 +17,8 @@ export interface L0BackdropCamera {
   clip_far_m?: number
 }
 export interface L0Backdrop {
+  roam?: import('../platform/mesh-roam').RoamSource
+  fallback?: () => Promise<Pick<L0Backdrop, 'scene_glb_url' | 'scene_spz_url'>>
   scene_glb_url: string
   scene_spz_url?: string
   cameras: L0BackdropCamera[]
@@ -27,7 +29,7 @@ export interface L0Backdrop {
 }
 
 const props = defineProps<{ load: () => Promise<L0Backdrop>; cameraId?: string }>()
-const emit = defineEmits<{ (e: 'ready', info: { glb: boolean; spz: boolean }): void }>()
+const emit = defineEmits<{ (e: 'ready', info: { glb: boolean; spz: boolean }): void; (e: 'view', id: string, label: string): void }>()
 
 const canvasEl = ref<HTMLCanvasElement | null>(null)
 const wrapEl = ref<HTMLElement | null>(null)
@@ -44,24 +46,60 @@ let cleanup: (() => void) | null = null
 let resetView: ((cameraId?: string) => void) | null = null
 
 function pct(v: number) { return Math.round(v * 100) }
-function backToMainCamera() { resetView?.(props.cameraId) }
+function backToMainCamera() { resetView?.(roaming.value ? undefined : props.cameraId) }
 watch(() => props.cameraId, id => resetView?.(id))
 
-onMounted(async () => {
+const legacy = ref(false)
+const roaming = ref(false)
+onMounted(() => start())
+async function start(previous?: L0Backdrop, reason = '') {
   try {
-    const backdrop = await props.load()
+    const backdrop = previous ?? await props.load()
+    if (disposed) return
+    if (!previous && backdrop.roam && canvasEl.value) {
+      const controller = new AbortController()
+      cleanup = () => controller.abort()
+      hasGlb.value = false
+      roaming.value = true
+      const fallback = (cause: unknown) => {
+        if (disposed || controller.signal.aborted) return
+        controller.abort()
+        resetView = null
+        emit('view', '', '')
+        legacy.value = true
+        roaming.value = false
+        phase.value = 'loading'
+        const message = cause instanceof Error && /[一-龥]/.test(cause.message) ? cause.message : '模型漫游暂时无法加载'
+        detail.value = message + '，正在切换显示方式…'
+        void nextTick(() => start(backdrop, message))
+      }
+      try {
+        const { startRoam } = await import('../platform/mesh-roam-render')
+        if (disposed) return
+        resetView = await startRoam(canvasEl.value, backdrop.roam, controller.signal,
+          text => { if (!controller.signal.aborted) detail.value = text }, fallback,
+          (id, label) => emit('view', id, label))
+        if (controller.signal.aborted) return
+        phase.value = 'ready'
+        detail.value = ''
+        emit('ready', { glb: true, spz: false })
+      } catch (cause) { fallback(cause) }
+      return
+    }
+    if (previous && backdrop.fallback) Object.assign(backdrop, await backdrop.fallback())
+    if (!backdrop.scene_glb_url && !backdrop.scene_spz_url) throw Error(reason + '，请重新打开场景重试')
     if (disposed) return
     detail.value = '正在加载端侧渲染器…'
     const THREE = await import('three')
     const { GLTFLoader } = await import('three/examples/jsm/loaders/GLTFLoader.js')
     const { OrbitControls } = await import('three/examples/jsm/controls/OrbitControls.js')
-    const spark = await import('@sparkjsdev/spark')
+    const spark = backdrop.scene_spz_url ? await import('@sparkjsdev/spark').catch(() => null) : null
     if (disposed || !canvasEl.value || !wrapEl.value) return
 
     const renderer = new THREE.WebGLRenderer({ canvas: canvasEl.value, antialias: true, powerPreference: 'high-performance' })
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
     renderer.outputColorSpace = THREE.SRGBColorSpace
-    const photoreal = !!backdrop.photoreal_splat && !!backdrop.scene_spz_url
+    const photoreal = !!spark && (!!previous || !!backdrop.photoreal_splat) && !!backdrop.scene_spz_url
     renderer.toneMapping = photoreal ? THREE.NoToneMapping : THREE.ACESFilmicToneMapping
     const scene = new THREE.Scene()
     scene.background = new THREE.Color(0x0d1210)
@@ -104,8 +142,8 @@ onMounted(async () => {
     }
     resetView(props.cameraId)
 
-    const sparkRenderer = new spark.SparkRenderer({ ...(photoreal ? backdrop.splat_options : {}), renderer })
-    scene.add(sparkRenderer)
+    const sparkRenderer = spark && new spark.SparkRenderer({ ...(photoreal ? backdrop.splat_options : {}), renderer })
+    if (sparkRenderer) scene.add(sparkRenderer)
 
     const resize = () => {
       const w = wrapEl.value?.clientWidth || 1, h = wrapEl.value?.clientHeight || 1
@@ -135,8 +173,8 @@ onMounted(async () => {
     hasGlb.value = !photoreal
     if (photoreal) detail.value = '正在下载 scene.spz…'
     else if (backdrop.scene_glb_url) loads.push(loadGlb())
-    let splat: InstanceType<typeof spark.SplatMesh> | null = null
-    if (backdrop.scene_spz_url) {
+    let splat: import('@sparkjsdev/spark').SplatMesh | null = null
+    if (backdrop.scene_spz_url && spark) {
       hasSpz.value = true
       splat = new spark.SplatMesh({ url: backdrop.scene_spz_url, fileType: spark.SplatFileType.SPZ })
       const transform = backdrop.splat_transform
@@ -146,7 +184,14 @@ onMounted(async () => {
       scene.add(splat)
       const splatLoad = splat.initialized.then(() => { spzOk = true; progress.value = { ...progress.value, spz: 1 } })
       loads.push(photoreal && backdrop.scene_glb_url
-        ? splatLoad.catch(async cause => { await loadGlb(); throw cause })
+        ? splatLoad.catch(async cause => {
+            if (!disposed) {
+              if (splat) scene.remove(splat)
+              renderer.toneMapping = THREE.ACESFilmicToneMapping
+              await loadGlb()
+            }
+            throw cause
+          })
         : splatLoad)
     }
 
@@ -163,6 +208,7 @@ onMounted(async () => {
       resizeObs?.disconnect()
       controls.dispose()
       splat?.dispose?.()
+      sparkRenderer?.dispose()
       scene.traverse(obj => {
         const mesh = obj as unknown as { geometry?: { dispose(): void }; material?: { dispose(): void } | { dispose(): void }[] }
         mesh.geometry?.dispose()
@@ -170,6 +216,7 @@ onMounted(async () => {
         mats.forEach(m => m.dispose())
       })
       renderer.dispose()
+      renderer.forceContextLoss()
     }
 
     const results = await Promise.allSettled(loads)
@@ -177,26 +224,26 @@ onMounted(async () => {
     const failed = results.filter(r => r.status === 'rejected')
     if (!glbOk && !spzOk) throw (failed[0] as PromiseRejectedResult | undefined)?.reason || new Error('片场包加载失败')
     phase.value = 'ready'
-    detail.value = failed.length ? '部分片场文件未能加载，已显示可用内容。' : ''
+    detail.value = reason ? reason + '，已切换到' + (spzOk ? '实景预览' : '普通模型') : failed.length ? '部分片场文件未能加载，已显示可用内容。' : ''
     emit('ready', { glb: glbOk, spz: spzOk })
   } catch (cause) {
     if (disposed) return
     phase.value = 'error'
     detail.value = cause instanceof Error ? cause.message : 'L0 端侧预览加载失败。'
   }
-})
+}
 
 onBeforeUnmount(() => {
   disposed = true
   cleanup?.()
 })
 
-defineExpose({ resetView: backToMainCamera })
+defineExpose({ resetView: backToMainCamera, selectView: (id: string) => resetView?.(id) })
 </script>
 
 <template>
   <div ref="wrapEl" class="l0-viewer">
-    <canvas ref="canvasEl" class="l0-canvas" aria-label="L0 端侧漫游三维视图（拖动旋转、右键平移、滚轮缩放）" />
+    <canvas :key="Number(legacy)" :class="{ roaming }" ref="canvasEl" class="l0-canvas" aria-label="L0 端侧漫游三维视图（拖动旋转、右键平移、滚轮缩放）" />
     <div v-if="phase !== 'ready'" class="l0-status" role="status">
       <strong>{{ phase === 'error' ? 'L0 预览不可用' : '正在载入 L0 端侧漫游' }}</strong>
       <span>{{ detail }}</span>
@@ -210,6 +257,7 @@ defineExpose({ resetView: backToMainCamera })
 <style scoped>
 .l0-viewer { position: absolute; inset: 0; }
 .l0-canvas { width: 100%; height: 100%; display: block; touch-action: none; }
+.roaming { object-fit: contain; }
 .l0-status { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); display: flex; flex-direction: column; gap: 6px; align-items: center; padding: 14px 18px; border-radius: 8px; background: rgba(8, 12, 10, 0.82); font-size: 13px; text-align: center; max-width: 80%; }
 .l0-status-soft { top: auto; bottom: 48px; transform: translateX(-50%); }
 .l0-reset { position: absolute; right: 12px; bottom: 12px; padding: 6px 12px; border-radius: 6px; border: 1px solid rgba(255, 255, 255, 0.3); background: rgba(10, 14, 12, 0.78); color: inherit; cursor: pointer; font-size: 12px; }

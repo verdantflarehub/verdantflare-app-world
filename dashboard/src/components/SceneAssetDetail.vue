@@ -37,6 +37,11 @@ const rawLineageJson = ref<string | null>(null)
 const rawNoteText = ref<string | null>(null)
 const imageUrls = ref<Record<string, string>>({})
 const activeCamIdx = ref(0)
+const viewer = ref<InstanceType<typeof StageL0Viewer> | null>(null)
+const roamView = ref({ id: '', label: '' })
+function showView(id: string, label: string) {
+  roamView.value = { id, label }
+}
 const heroMode = ref<'l0' | 'still'>('l0')
 const viewerState = ref<ViewerLaunchOutcome | 'idle'>('idle')
 const viewerBusy = ref(false)
@@ -109,6 +114,7 @@ async function loadMetadata() {
   rawNoteText.value = null
   imageUrls.value = {}
   activeCamIdx.value = 0
+  showView('', '')
   actionError.value = ''
   viewerState.value = 'idle'
 
@@ -147,6 +153,7 @@ async function loadMetadata() {
 }
 
 function selectCamera(index: number) {
+  if (index === activeCamIdx.value && info.value.roamFiles) viewer.value?.selectView(info.value.cameras[index].id)
   activeCamIdx.value = index
   const cam = info.value.cameras[index]
   if (cam?.imageFile) {
@@ -176,13 +183,32 @@ async function loadL0FromAsset(): Promise<L0Backdrop> {
   const glbFile = info.value.sceneGlbFile
   const spzFile = info.value.sceneSpzFile
   if (!glbFile && !spzFile) throw new Error('当前场景版本未包含可端侧漫游的 scene.glb 或 scene.spz。')
-  const [glbUrl, spzUrl] = await Promise.all([
-    glbFile ? resolveControlledDownloadUrl(glbFile) : Promise.resolve(''),
-    spzFile ? resolveControlledDownloadUrl(spzFile) : Promise.resolve(undefined),
-  ])
+  const files = info.value.roamFiles
+  const gen = generation
+  const fallback = async () => {
+    if (!valid(gen)) throw Error('场景已关闭')
+    const [glb, spz] = await Promise.allSettled([
+      glbFile ? resolveControlledDownloadUrl(glbFile) : Promise.resolve(''),
+      spzFile ? resolveControlledDownloadUrl(spzFile) : Promise.resolve(undefined),
+    ])
+    return {
+      scene_glb_url: glb.status === 'fulfilled' ? glb.value : '',
+      scene_spz_url: spz.status === 'fulfilled' ? spz.value : undefined,
+    }
+  }
   return {
-    scene_glb_url: glbUrl,
-    scene_spz_url: spzUrl,
+    ...(files ? {
+      scene_glb_url: '', fallback,
+      roam: async () => {
+        if (!valid(gen)) throw Error('场景已关闭')
+        if (files.length > 32) throw Error('漫游文件数量超限')
+        return Promise.all(files.map(async ({ file, path, role, size, sha256 }) => ({
+          path, role, size, sha256,
+          url: file && ['mesh_roam', 'mesh_roam_data', 'model'].includes(role)
+            ? await resolveControlledDownloadUrl(file) : '',
+        })))
+      },
+    } : await fallback()),
     cameras: info.value.l0Cameras,
     ...info.value.l0Splat,
   }
@@ -274,6 +300,7 @@ watch(
 const stopLifecycle = appSDK.lifecycle.subscribe(event => {
   if (event === 'hidden' || event === 'dispose') {
     hidden = true
+    heroMode.value = 'still'
     generation++
     abortController.abort()
     closeSamplePreview(appSDK, previewOwner)
@@ -289,6 +316,7 @@ const stopLifecycle = appSDK.lifecycle.subscribe(event => {
 const stopContext = appSDK.context.subscribe(ctx => {
   if (publicationIdentity(ctx) === identity) return
   revoked = true
+  heroMode.value = 'still'
   generation++
   abortController.abort()
   closeSamplePreview(appSDK, previewOwner)
@@ -379,7 +407,7 @@ onBeforeUnmount(() => {
                   :aria-selected="heroMode === 'l0'"
                   @click="heroMode = 'l0'"
                 >
-                  L0 SparkJS 端侧漫游 · $0
+                  {{ info.roamFiles ? '模型漫游' : 'L0 SparkJS 端侧漫游 · $0' }}
                 </button>
                 <button
                   type="button"
@@ -390,8 +418,9 @@ onBeforeUnmount(() => {
                   主机位基准静帧
                 </button>
               </div>
-              <span v-else-if="info.has3DPreview" class="wf-optical-badge">L0 SparkJS 端侧漫游 · $0</span>
-              <span v-if="activeCamera" class="wf-optical-badge">
+              <span v-else-if="info.has3DPreview" class="wf-optical-badge">{{ info.roamFiles ? '模型漫游' : 'L0 SparkJS 端侧漫游 · $0' }}</span>
+              <span v-if="heroMode === 'l0' && roamView.label" class="wf-optical-badge">{{ roamView.label }}</span>
+              <span v-else-if="activeCamera" class="wf-optical-badge">
                 {{ activeCamera.id }} · {{ activeCamera.label }} · {{ activeCamera.focalLabel }}
               </span>
             </div>
@@ -404,6 +433,8 @@ onBeforeUnmount(() => {
             <StageL0Viewer
               v-if="info.has3DPreview && heroMode === 'l0'"
               :key="`${asset.asset_id}:${asset.asset_version_id}`"
+              ref="viewer"
+              @view="showView"
               :load="loadL0FromAsset"
               :camera-id="activeCamera?.id"
             />
@@ -425,7 +456,7 @@ onBeforeUnmount(() => {
             <span>
               {{
                 info.has3DPreview && heroMode === 'l0'
-                  ? 'L0 WebGL2 / SparkJS 双层漫游 · 服务端 GPU 占用 0 MiB ($0/min)'
+                  ? (roamView.id ? '拖动环顾，WASD 行走，左右方括号切换机位' : '可在本机查看三维场景')
                   : info.hasSetPackage
                     ? '固定片场包基准渲染参考 · 与三维几何同轴对齐'
                     : '场景空间与美术参考 · 放大走宿主全局灯箱'
@@ -449,8 +480,8 @@ onBeforeUnmount(() => {
             :key="cam.id"
             type="button"
             class="wf-cam-thumb"
-            :class="{ active: idx === activeCamIdx }"
-            :aria-pressed="idx === activeCamIdx"
+            :class="{ active: heroMode === 'l0' && roamView.id ? cam.id === roamView.id : idx === activeCamIdx }"
+            :aria-pressed="heroMode === 'l0' && roamView.id ? cam.id === roamView.id : idx === activeCamIdx"
             @click="selectCamera(idx)"
           >
             <span class="wf-cam-thumb-art">

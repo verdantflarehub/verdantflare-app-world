@@ -17,6 +17,7 @@ export interface WorldManifestFile {
 export interface DetectedWorldSetPackage {
   setId: string
   setJsonFile: WorldManifestFile
+  meshRoamFile?: WorldManifestFile
   sceneGlbFile?: WorldManifestFile
   sceneSpzFile?: WorldManifestFile
 }
@@ -35,6 +36,10 @@ export function detectWorldSetPackage(
     }
   }
 
+  function roam(prefix: string) {
+    const meshRoamFile = byPath.get(prefix + 'roam/roam.json')
+    return meshRoamFile?.role === 'mesh_roam' ? { meshRoamFile } : {}
+  }
   for (const [pathStr, file] of byPath.entries()) {
     const m = /^sets\/([^/]+)\/set\.json$/.exec(pathStr)
     if (m) {
@@ -43,6 +48,7 @@ export function detectWorldSetPackage(
       const spz = byPath.get(`sets/${setId}/scene.spz`) || byPath.get(`sets/${setId}/backdrop/scene.spz`)
       if (glb && SET_ID_RE.test(setId)) {
         return {
+          ...roam(`sets/${setId}/`),
           setId,
           setJsonFile: file,
           sceneGlbFile: glb,
@@ -57,6 +63,7 @@ export function detectWorldSetPackage(
   const rootSpz = byPath.get('scene.spz') || byPath.get('backdrop/scene.spz')
   if (rootSet && (rootGlb || rootSpz)) {
     return {
+      ...roam(''),
       setId: 'default',
       setJsonFile: rootSet,
       ...(rootGlb ? { sceneGlbFile: rootGlb } : {}),
@@ -67,6 +74,7 @@ export function detectWorldSetPackage(
   const byRole = files.find(f => f.role === 'set_package')
   if (byRole) {
     return {
+      ...roam(''),
       setId: 'default',
       setJsonFile: byRole,
       ...(rootGlb ? { sceneGlbFile: rootGlb } : {}),
