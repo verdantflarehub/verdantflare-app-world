@@ -180,10 +180,11 @@ export async function startRoam(
         probeB,
         ...uniforms,
       },
-      vertexShader: `attribute vec2 lightuv;attribute vec4 profile,planeN;varying vec4 rail,pn;varying vec2 vUv,b;varying vec3 N,P;void main(){rail=profile;pn=planeN;vUv=uv;b=lightuv;N=mat3(modelMatrix)*normal;P=(modelMatrix*vec4(position,1.)).xyz;gl_Position=projectionMatrix*viewMatrix*vec4(P,1.);}`,
+      // Centroid keeps antialiased edge samples inside their lightmap chart; otherwise edges show dark dots.
+      vertexShader: `attribute vec2 lightuv;attribute vec4 profile,planeN;varying vec4 rail,pn;varying vec2 vUv;centroid varying vec2 b;varying vec3 N,P;void main(){rail=profile;pn=planeN;vUv=uv;b=lightuv;N=mat3(modelMatrix)*normal;P=(modelMatrix*vec4(position,1.)).xyz;gl_Position=projectionMatrix*viewMatrix*vec4(P,1.);}`,
       fragmentShader: `varying vec4 rail,pn;uniform sampler2D img,lm,lut;uniform samplerCube probe,probeB;
  vec4 textureCubeUV(samplerCube t,vec3 d,float a){return textureLod(t,vec3(-d.x,d.yz),5.*a*(2.-a));}
- uniform vec3 base,em;uniform float metal,rough,alpha;uniform bool useMap;uniform vec3 centerA,centerB,loA,hiA,loB,hiB,innerLo,innerHi;uniform vec2 fadeX,fadeZ,exitX,blendX;uniform vec4 borderA,borderB;uniform float exposure;varying vec2 vUv,b;varying vec3 N,P;
+ uniform vec3 base,em;uniform float metal,rough,alpha;uniform bool useMap;uniform vec3 centerA,centerB,loA,hiA,loB,hiB,innerLo,innerHi;uniform vec2 fadeX,fadeZ,exitX,blendX;uniform vec4 borderA,borderB;uniform float exposure;varying vec2 vUv;centroid varying vec2 b;varying vec3 N,P;
  vec3 corrected(vec3 d,vec3 p,vec3 origin,vec3 outerLo,vec3 outerHi){
  float k=smoothstep(fadeZ.x,fadeZ.y,p.z)*smoothstep(fadeX.x,fadeX.y,p.x)*(1.-smoothstep(exitX.x,exitX.y,p.x));
  vec3 lo=mix(outerLo,innerLo,k);
