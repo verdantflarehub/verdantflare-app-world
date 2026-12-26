@@ -72,7 +72,7 @@ func (s OperatorSpec) EffectiveTools() []ToolSpec {
 		return s.Tools
 	}
 	if strings.TrimSpace(s.Tool.Name) != "" {
-		return []ToolSpec{s.Tool}
+		return []ToolSpec{s.Tool, budgetSpec(s.Tool)}
 	}
 	return nil
 }
@@ -157,7 +157,7 @@ func WorldMirrorSpec() OperatorSpec {
 func World3DGSSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "world-3dgs",
-		AppVersion:  "0.1.6",
+		AppVersion:  "0.1.15",
 		DisplayName: "Cycles Dual-UV + 3DGS",
 		Subtitle:    "OptiX Cycles 双套 UV 网格与迭代 3DGS 双层片场重建算子应用（路线 B）。",
 		GPUCount:    1,
@@ -189,7 +189,7 @@ func WorldDLSS5Spec() OperatorSpec {
 func WorldCaptureSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "world-capture",
-		AppVersion:  "0.1.10",
+		AppVersion:  "0.1.21",
 		DisplayName: "World Capture Real-Capture",
 		Subtitle:    "实拍照片与视频 GLOMAP + 3DGS + 网格底稿重建算子应用（路线 D · 实验）。",
 		GPUCount:    1,
@@ -451,18 +451,10 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		})
 	case "tools/list":
 		tools := []map[string]any{}
-		if strings.TrimSpace(s.Spec.Tool.Name) != "" {
-			tools = append(tools, map[string]any{
-				"name":        s.Spec.Tool.Name,
-				"description": s.Spec.Tool.Description,
-				"inputSchema": s.Spec.Tool.InputSchema,
-			})
+		for _, t := range s.Spec.EffectiveTools() {
+			tools = append(tools, map[string]any{"name": t.Name, "description": t.Description, "inputSchema": t.InputSchema})
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"jsonrpc": "2.0",
-			"id":      rpc.ID,
-			"result":  map[string]any{"tools": tools},
-		})
+		writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"tools": tools}})
 	case "tools/call":
 		userID := strings.TrimSpace(r.Header.Get("X-User-Id"))
 		orgID := strings.TrimSpace(r.Header.Get("X-Organization-Id"))
@@ -470,15 +462,25 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusForbidden, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32001, "message": "PERMISSION_DENIED"}})
 			return
 		}
-		if s.IsStopped != nil && s.IsStopped(r.Context()) {
-			writeJSON(w, http.StatusConflict, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32002, "message": "APP_STOPPED"}})
-			return
-		}
 		var call struct {
 			Name      string         `json:"name"`
 			Arguments map[string]any `json:"arguments"`
 		}
-		if err := json.Unmarshal(rpc.Params, &call); err != nil || strings.TrimSpace(s.Spec.Tool.Name) == "" || call.Name != s.Spec.Tool.Name {
+		err := json.Unmarshal(rpc.Params, &call)
+		if err == nil && s.Spec.Tool.Name != "" && (call.Name == s.Spec.Tool.Name || call.Name == budgetSpec(s.Spec.Tool).Name) {
+			if rejectControls(w, rpc.ID, call.Arguments) {
+				return
+			}
+			if call.Name != s.Spec.Tool.Name {
+				s.quote(w, r, rpc.ID, call.Arguments)
+				return
+			}
+		}
+		if s.IsStopped != nil && s.IsStopped(r.Context()) {
+			writeJSON(w, http.StatusConflict, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32002, "message": "APP_STOPPED"}})
+			return
+		}
+		if err != nil || strings.TrimSpace(s.Spec.Tool.Name) == "" || call.Name != s.Spec.Tool.Name {
 			writeJSON(w, http.StatusNotFound, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32601, "message": "unknown tool"}})
 			return
 		}
