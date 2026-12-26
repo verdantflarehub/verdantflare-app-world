@@ -141,7 +141,7 @@ func worldInputSchema() map[string]any {
 func WorldMirrorSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "world-mirror",
-		AppVersion:  "0.1.8",
+		AppVersion:  "0.1.9",
 		DisplayName: "HY-WorldMirror 2.0",
 		Subtitle:    "多视角场景快速三维高斯重建算子应用（路线 A）。",
 		GPUCount:    1,
@@ -157,7 +157,7 @@ func WorldMirrorSpec() OperatorSpec {
 func World3DGSSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "world-3dgs",
-		AppVersion:  "0.1.15",
+		AppVersion:  "0.1.16",
 		DisplayName: "Cycles Dual-UV + 3DGS",
 		Subtitle:    "OptiX Cycles 双套 UV 网格与迭代 3DGS 双层片场重建算子应用（路线 B）。",
 		GPUCount:    1,
@@ -173,7 +173,7 @@ func World3DGSSpec() OperatorSpec {
 func WorldDLSS5Spec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "world-dlss5",
-		AppVersion:  "0.1.6",
+		AppVersion:  "0.1.7",
 		DisplayName: "DLSS 5 Sim2Real",
 		Subtitle:    "停帧与六机位鸟瞰图神经渲染增强算子应用（路线 C）。",
 		GPUCount:    1,
@@ -189,7 +189,7 @@ func WorldDLSS5Spec() OperatorSpec {
 func WorldCaptureSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "world-capture",
-		AppVersion:  "0.1.21",
+		AppVersion:  "0.1.22",
 		DisplayName: "World Capture Real-Capture",
 		Subtitle:    "实拍照片与视频 GLOMAP + 3DGS + 网格底稿重建算子应用（路线 D · 实验）。",
 		GPUCount:    1,

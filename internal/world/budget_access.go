@@ -48,6 +48,18 @@ func (s *Service) quoteAccess(ctx context.Context, p Principal, r budgetRequest,
 		}
 	}
 	switch r.Tool {
+	case "world.get":
+		// assetRole above must precede version lookup to avoid disclosing
+		// whether another caller's version exists.
+		asset := id("asset_id")
+		manifest, ref, err := assetVersion(ctx, s.db, p.OrganizationID, asset, id("asset_version_id"))
+		if err != nil {
+			return err
+		}
+		if !ref.Valid() || manifest.AssetID != asset || !tokenPattern.MatchString(manifest.AssetType) {
+			return ErrNotReady
+		}
+		q.Basis["asset_type"] = manifest.AssetType
 	case "world.register":
 		if src := id("source_project_id"); src != "" {
 			_, err := s.projects.Open(ctx, p, src, id("source_revision_id"))

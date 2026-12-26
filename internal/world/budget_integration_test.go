@@ -96,3 +96,63 @@ func TestBudgetExistingSourceSubtotal(t *testing.T) {
 		t.Fatal("unauthorized estimate or download", err)
 	}
 }
+
+// Use a service with no content client so any attempt to load the manifest
+// or a domain document fails the test.
+func TestBudgetFixedAssetAccess(t *testing.T) {
+	svc, p, _, _ := admissionFixture(t)
+	svc.content = nil
+	ctx := t.Context()
+	db := svc.db
+	id, version, commit := newID(), newID(), newID()
+	org, actor := p.OrganizationID, p.SubjectID
+	if _, err := db.Exec(ctx, `INSERT INTO studio.world_assets(asset_id,organization_id,owner_id,asset_type,name,subjects) VALUES($1,$2,$3,'costume-reference','private','[]')`, id, org, actor); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, `INSERT INTO studio.world_asset_grants VALUES($1,$2,$3,'owner')`, org, id, actor); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, `INSERT INTO studio.world_commits(organization_id,asset_id,commit_id,created_by,request_sha256,version_id,plan) VALUES($1,$2,$3,$4,repeat('0',64),$5,'{}')`, org, id, commit, actor, version); err != nil {
+		t.Fatal(err)
+	}
+	manifest := AssetManifest{AssetID: id, Name: "private", AssetType: "costume-reference"}
+	ref := ContentRef{StoreID: newID(), ArtifactID: newID(), VersionID: newID()}
+	if _, err := db.Exec(ctx, `INSERT INTO studio.world_asset_versions(version_id,organization_id,asset_id,source_project_id,source_revision_id,source_manifest_ref,manifest_ref,manifest_json,created_by,commit_id) VALUES($1,$2,$3,$4,$5,'{}',$6,$7,$8,$9)`, version, org, id, newID(), newID(), ref, manifest, actor, commit); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, `UPDATE studio.world_assets SET head_version_id=$1 WHERE asset_id=$2`, version, id); err != nil {
+		t.Fatal(err)
+	}
+	quote := func(caller Principal, ver string, want error) {
+		t.Helper()
+		q, err := svc.worldBudget(ctx, caller, budgetRequest{"world.get", map[string]any{"asset_id": id, "asset_version_id": ver}})
+		if !errors.Is(err, want) {
+			t.Errorf("got %v want %v", err, want)
+			return
+		}
+		if err != nil {
+			if q.Basis != nil {
+				t.Error("denial disclosed asset")
+			}
+			return
+		}
+		if len(q.Basis) != 2 || q.Basis["count"] != 1 || q.Basis["asset_type"] != "costume-reference" || q.Status != "free" || len(q.Items) != 0 || q.Points != nil {
+			t.Error("invalid fixed asset quote", q)
+		}
+	}
+	quote(p, version, nil)
+	quote(p, version, nil)
+	quote(p, newID(), ErrNotFound)
+	other := p
+	other.SubjectID = newID()
+	quote(other, version, ErrForbidden)
+	quote(other, newID(), ErrForbidden)
+	if _, err := db.Exec(ctx, `INSERT INTO studio.world_asset_grants VALUES($1,$2,$1,'reader')`, org, id); err != nil {
+		t.Fatal(err)
+	}
+	quote(other, version, nil)
+	if _, err := db.Exec(ctx, `DELETE FROM studio.world_asset_grants WHERE organization_id=$1 AND asset_id=$2 AND subject_id=$1`, org, id); err != nil {
+		t.Fatal(err)
+	}
+	quote(other, version, ErrForbidden)
+}
