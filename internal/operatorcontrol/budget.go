@@ -123,7 +123,6 @@ func (s *Server) quote(w http.ResponseWriter, r *http.Request, id any, env map[s
 	// Use only caller-provided specifications. No ledger, media or worker access.
 	basis := map[string]any{"count": 1}
 	source, _, _ := strings.Cut(spec.Name, ".")
-	var unit any
 
 	ids := args["input_file_ids"].([]any)
 	if len(ids) == 0 {
@@ -137,8 +136,13 @@ func (s *Server) quote(w http.ResponseWriter, r *http.Request, id any, env map[s
 		}
 	}
 	basis["input_count"] = len(ids)
-	unit = "gpu_minutes"
+	reason := "Reconstruction runtime depends on the input media and selected route."
+	if spec.Name == "worlddlss5.enhance" {
+		// A file may contain many frames. The MCP request has no frame metadata.
+		basis["frame_count"] = nil
+		reason = "Frame count and GPU throughput are unavailable from input file IDs."
+	}
 
 	writeBudgetResult(w, 200, id, map[string]any{"tool": spec.Name, "estimated_at": time.Now().UTC().Format(time.RFC3339Nano), "basis": basis,
-		"status": "unknown", "items": []map[string]any{{"source": source, "unit": unit, "amount": nil}}, "reason": "rate_unknown", "points": nil}, false)
+		"status": "unknown", "items": []map[string]any{{"source": source, "unit": "gpu_minutes", "amount": nil}}, "reason": reason, "points": nil}, false)
 }

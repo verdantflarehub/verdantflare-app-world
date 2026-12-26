@@ -26,6 +26,34 @@ func TestOperatorBudget(t *testing.T) {
 				if w.Code != want || !strings.Contains(w.Body.String(), fragment) || strings.Contains(w.Body.String(), "private") {
 					t.Fatalf("%d %s", w.Code, w.Body.String())
 				}
+				if method == "tools/call" && want == 200 {
+					var rpc struct {
+						Result struct {
+							Basis          map[string]any
+							Status, Reason string
+							Points         json.RawMessage
+							Items          []struct {
+								Source, Unit string
+								Amount       json.RawMessage
+							}
+						}
+					}
+					if err := json.Unmarshal(w.Body.Bytes(), &rpc); err != nil {
+						t.Fatal(err)
+					}
+					q := rpc.Result
+					if q.Status != "unknown" || string(q.Points) != "null" || len(q.Items) != 1 || q.Items[0].Source != strings.TrimSuffix(name, ".budget") || q.Items[0].Unit != "gpu_minutes" || string(q.Items[0].Amount) != "null" {
+						t.Fatal(w.Body.String())
+					}
+					frames, has := q.Basis["frame_count"]
+					if has != (spec.AppID == "world-dlss5") || frames != nil || (has && !strings.Contains(q.Reason, "Frame count")) {
+						t.Fatal(w.Body.String())
+					}
+				}
+			}
+			prefix := strings.ReplaceAll(spec.AppID, "-", "")
+			if name != prefix+".budget" {
+				t.Fatal(name)
 			}
 			call("tools/list", "", "p", nil, 200, name)
 			args := map[string]any{"project_id": "p"}
@@ -34,8 +62,6 @@ func TestOperatorBudget(t *testing.T) {
 				case "project_id":
 				case "input_file_ids":
 					args[k] = []string{"private", "second"}
-				case "audio_asset_id", "score_asset_id":
-					args[k] = "vfa1_01990000-0000-7000-8000-000000000001"
 				default:
 					args[k] = "private"
 				}
@@ -43,6 +69,18 @@ func TestOperatorBudget(t *testing.T) {
 			env := map[string]any{"tool": spec.Tool.Name, "arguments": args}
 			call("tools/call", name, "p", env, 200, `"input_count":2`)
 			call("tools/call", name, "other", env, 403, "PERMISSION_DENIED")
+			for _, ids := range [][]string{nil, {}, {" "}} {
+				args["input_file_ids"] = ids
+				call("tools/call", name, "p", env, 400, "invalid_argument")
+			}
+			args["input_file_ids"] = []string{"private"}
+			call("tools/call", name, "p", env, 200, "\"input_count\":1")
+			if spec.AppID == "world-dlss5" {
+				call("tools/call", name, "p", env, 200, "\"frame_count\":null")
+				args["frame_count"] = 123
+				call("tools/call", name, "p", env, 400, "invalid_argument")
+				delete(args, "frame_count")
+			}
 			args["budget_limit"] = nil
 			call("tools/call", name, "p", env, 400, "unsupported_parameter")
 			call("tools/call", spec.Tool.Name, "p", args, 400, "unsupported_parameter")
