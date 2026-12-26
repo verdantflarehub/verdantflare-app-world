@@ -15,7 +15,10 @@ export interface AppSDK {
     subscribe(listener: (route: Readonly<{ path: string; revision: number }>) => void): Unsubscribe
     request(input: { path: string; target: 'app' | 'appcenter' }): Promise<void>
   }
-  readonly capabilities: { call(name: string, input: Json, options?: { signal?: AbortSignal }): Promise<Json> }
+  readonly capabilities: {
+    readonly draftMediaMode?: 'prepare_media'
+    call(name: string, input: Json, options?: { signal?: AbortSignal }): Promise<Json>
+  }
   readonly app: { request(input: { path: string; method: 'POST'; body: Json }, options?: { signal?: AbortSignal }): Promise<{ status: number; data: Json; requestId: string }> }
 }
 export interface DashboardHost {

@@ -22,6 +22,7 @@ export interface RecoveryStore {
 }
 interface Prepared { files: { key: string; path: string; mime: string; bytes: Uint8Array; file_id: string; write_id: string }[]; source_refs: Row[]; document_file_id: string; document: CollectionDocument }
 const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value))
+const mediaEntry = (file: Prepared['files'][number]) => file.bytes.length > 0 && /^(image|video|audio|model)\//i.test(file.mime)
 const equal = (a: unknown, b: unknown) => packageCanonical(a) === packageCanonical(b)
 function sameManifest(a: DraftManifest, b: DraftManifest) {
   const normalize = (m: DraftManifest) => Object.fromEntries(Object.entries(m).map(([k, v]) => [k, Array.isArray(v) ? [...v].sort((x, y) => packageCanonical(x) < packageCanonical(y) ? -1 : packageCanonical(x) > packageCanonical(y) ? 1 : 0) : v]))
@@ -82,6 +83,7 @@ export function createPackageSave(sdk: AppSDK, storage: RecoveryStore, authorize
       const recovery = await storage.read()
       if (!recovery) throw Error('没有待恢复的导入。')
       const { intent } = recovery
+      if (intent.version !== 1 && intent.version !== 2) fail()
       if (![intent.create_id, intent.commit_id, intent.package_id].every(isID) || intent.create_id === intent.commit_id) fail()
       const inspection = await inspectLearningPackage(recovery.package_bytes)
       if (inspection.package_sha256 !== intent.package_sha256 || inspection.manifest.package_id !== intent.package_id) fail()
@@ -93,6 +95,10 @@ export function createPackageSave(sdk: AppSDK, storage: RecoveryStore, authorize
       if (progress.base) readDraft(progress.base, undefined, undefined, 'learning')
       if (progress.saved) readDraft(progress.saved, progress.base?.draft_id, undefined, 'learning')
       if (!progress.saved) {
+        if (intent.version === 2 && sdk.capabilities?.draftMediaMode !== 'prepare_media' &&
+          prepared.files.some(file => mediaEntry(file) && !progress.uploaded?.[file.key])) {
+          throw new DraftError('CAPABILITY_UNAVAILABLE')
+        }
         await authorize(prepared.source_refs, prepared.document); api.live()
         if (!progress.base) {
           const base = readDraft(await api.request({ mode: 'create', commit_id: intent.create_id, purpose: 'learning', name: plan.name, subjects: plan.subjects }), undefined, undefined, 'learning')
@@ -104,8 +110,8 @@ export function createPackageSave(sdk: AppSDK, storage: RecoveryStore, authorize
           const sha256 = await bytesHash(file.bytes)
           let receipt = progress.uploaded[file.key]
           if (!receipt) {
-            // Studio 含 02ce44f 的版本上线后恢复非空媒体的 prepare_media。
-            receipt = await writer.write({ mode: 'prepare', write_id: file.write_id, source: { kind: 'user_import', world_draft_id: progress.base.draft_id }, mime: file.mime, size: file.bytes.length, sha256 }, file.bytes)
+            const mode = intent.version === 2 && mediaEntry(file) ? 'prepare_media' : 'prepare'
+            receipt = await writer.write({ mode, write_id: file.write_id, source: { kind: 'user_import', world_draft_id: progress.base.draft_id }, mime: file.mime, size: file.bytes.length, sha256 }, file.bytes)
             progress.uploaded[file.key] = receipt
             // Validation precedes saving each receipt, including injected writers.
             contentRef(receipt.content_ref)
@@ -153,9 +159,11 @@ export function createPackageSave(sdk: AppSDK, storage: RecoveryStore, authorize
       if (await storage.read()) throw Error('请先恢复已有导入。')
       const raw = new Uint8Array(bytes), inspection = await inspectLearningPackage(raw)
       const plan: SavePlan = { name: name.trim(), subjects: structuredClone(subjects).sort(), choices: structuredClone(choices), files: inspection.manifest.entries.map(e => ({ key: e.key, file_id: operationID(), write_id: operationID() })) }
-      prepare(inspection, plan)
+      const prepared = prepare(inspection, plan)
+      // Choose once, before creating a draft. A retry must keep both mode and write ID.
+      const version = sdk.capabilities?.draftMediaMode === 'prepare_media' && prepared.files.some(mediaEntry) ? 2 : 1
       api.live()
-      await storage.start({ version: 1, package_id: inspection.manifest.package_id, package_sha256: inspection.package_sha256, create_id: operationID(), commit_id: operationID(), plan }, raw)
+      await storage.start({ version, package_id: inspection.manifest.package_id, package_sha256: inspection.package_sha256, create_id: operationID(), commit_id: operationID(), plan }, raw)
     } finally { busy = false }
     return resume()
   }

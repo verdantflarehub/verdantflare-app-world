@@ -3,7 +3,8 @@ import { bytesHash } from './package-upload.ts'
 import { isID } from './world-model.ts'
 
 export interface PackageRecoveryIntent {
-  version: 1
+  // v1 always uses prepare. Older clients must not replay v2 media as v1.
+  version: 1 | 2
   package_id: string
   package_sha256: string
   create_id: string
@@ -21,7 +22,7 @@ interface StoredRecovery extends Omit<PackageRecovery, 'package_bytes'> { princi
 const fail = (): never => { throw new DraftError('STORAGE_UNAVAILABLE') }
 const conflict = (): never => { throw Error('恢复记录已变化，请重新读取原操作。') }
 function validIntent(v: PackageRecoveryIntent) {
-  if (v.version !== 1 || ![v.package_id, v.create_id, v.commit_id].every(isID) || !/^[a-f0-9]{64}$/.test(v.package_sha256) || !v.plan || typeof v.plan !== 'object' || Array.isArray(v.plan)) fail()
+  if ((v.version !== 1 && v.version !== 2) || ![v.package_id, v.create_id, v.commit_id].every(isID) || !/^[a-f0-9]{64}$/.test(v.package_sha256) || !v.plan || typeof v.plan !== 'object' || Array.isArray(v.plan)) fail()
 }
 
 /** Blob and immutable intent are committed atomically before any remote write.

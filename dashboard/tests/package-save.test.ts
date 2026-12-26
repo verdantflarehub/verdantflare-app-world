@@ -39,8 +39,8 @@ async function fixture(withMedia = false) {
   }}} as unknown as AppSDK
   const writer={dispose(){},write:async(intent:any,raw:Uint8Array)=>{assert(record);uploads.push(structuredClone(intent));assert.equal(intent.sha256,await bytesHash(raw));if(faults.upload){faults.upload=false;throw Error('upload response lost')}return {content_ref:content,mime:intent.mime,size:intent.size,sha256:intent.sha256}}}
   const authorize=async()=>{checks++;if(faults.authorize)throw Error('denied')}
-  const client=()=>createPackageSave(sdk,storage,authorize,writer)
-  return {bytes,faults,storage,client,requests,uploads,creates,commits,record:()=>record,checks:()=>checks}
+  const client=(modern=false)=>createPackageSave(modern ? {...sdk, capabilities:{draftMediaMode:'prepare_media',call:async()=>null}} : sdk,storage,authorize,writer)
+  return {bytes,faults,storage,client,requests,uploads,creates,commits,writer,record:()=>record,checks:()=>checks}
 }
 test('World draft media imports use the Studio 0.5.317 prepare request', async () => {
   const f = await fixture(true)
@@ -49,6 +49,48 @@ test('World draft media imports use the Studio 0.5.317 prepare request', async (
   assert.equal(media.mode, 'prepare')
   assert.deepEqual(media.source, { kind: 'user_import', world_draft_id: id })
 })
+test('new imports pin media mode before upload and never downgrade a lost response', async () => {
+  const f = await fixture(true)
+  const write = f.writer.write
+  f.writer.write = async (intent, raw) => {
+    if (intent.mime === 'image/png' && !f.uploads.some(item => item.mime === intent.mime)) f.faults.upload = true
+    return write(intent, raw)
+  }
+  await assert.rejects(f.client(true).start(f.bytes, 'Imported', [], []), /upload response lost/)
+  const before = structuredClone(f.record())
+  assert.equal(before?.intent.version, 2)
+  assert.equal(f.uploads.at(-1).mode, 'prepare_media')
+  assert(f.uploads.slice(0, -1).every(item => item.mode === 'prepare'))
+  const counts = [f.requests.length, f.uploads.length, f.checks()]
+  await assert.rejects(f.client().resume(), {code:'CAPABILITY_UNAVAILABLE'})
+  assert.deepEqual(f.record(), before)
+  assert.deepEqual([f.requests.length, f.uploads.length, f.checks()], counts)
+  await f.client(true).resume()
+  const media = f.uploads.filter(item => item.mime === 'image/png')
+  assert.equal(media.length, 2)
+  assert.deepEqual(media[1], media[0])
+  assert.equal(f.creates.size, 1)
+  assert.equal(f.commits.size, 1)
+  assert.equal(f.record(), null)
+})
+
+test('a legacy import keeps prepare across upgrade and a saved v2 draft can be read after rollback', async () => {
+  const old = await fixture(true)
+  old.faults.upload = true
+  await assert.rejects(old.client().start(old.bytes, 'Imported', [], []), /upload response lost/)
+  assert.equal(old.record()?.intent.version, 1)
+  await old.client(true).resume()
+  assert(old.uploads.every(item => item.mode === 'prepare'))
+  const fresh = await fixture(true)
+  fresh.faults.readback = true
+  await assert.rejects(fresh.client(true).start(fresh.bytes, 'Imported', [], []))
+  assert(fresh.record()?.progress.saved)
+  const before = fresh.uploads.length
+  await fresh.client().resume()
+  assert.equal(fresh.uploads.length, before)
+  assert.equal(fresh.record(), null)
+})
+
 test('import commits a new learning revision, accepts service ordering and releases only after fixed readback',async()=>{
   const f=await fixture(),saved=await f.client().start(f.bytes,'Imported',['b','a'],[])
   assert.equal(saved.revision_id,savedRevision);assert.equal(f.creates.size,1);assert.equal(f.commits.size,1);assert.equal(f.uploads.length,3);assert.equal(f.record(),null)

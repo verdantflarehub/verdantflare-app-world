@@ -35,6 +35,7 @@ function message(e: unknown) {
   const code = e && typeof e === 'object' && 'code' in e ? String(e.code) : ''
   if (code === 'PACKAGE_LIMIT') return '文件超过本次容量上限，请保留原件并调整参考文件选择。'
   if (code === 'STORAGE_UNAVAILABLE') return '浏览器无法保存恢复记录，已停止新写入。请保留原包。'
+  if (code === 'CAPABILITY_UNAVAILABLE') return '当前 Studio 暂不支持本次导入所需的能力。请在支持该能力的版本中恢复原操作。'
   if (code === 'SESSION_REVOKED') return '会话已变化，请重新打开数字世界；原操作恢复记录仍保留。'
   if (code === 'DASHBOARD_HIDDEN') return '读取已暂停，返回页面后可继续原操作。'
   if (code === 'REVISION_CONFLICT' || code === 'TERMINAL_FAILURE') return '保存已被拒绝或版本发生冲突。原操作与已上传文件仍保留，可核对失败状态后返回编辑。'
