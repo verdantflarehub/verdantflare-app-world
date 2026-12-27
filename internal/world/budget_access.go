@@ -250,14 +250,25 @@ func (s *Service) quoteKnownSource(ctx context.Context, p Principal, r AnalyzeRe
 	if err != nil || cost.Visual+cost.Audio != len(task.Plan.Steps) {
 		return nil
 	}
-	q.Basis["visual_steps"], q.Basis["audio_steps"] = cost.Visual, cost.Audio
-	if cost.AmountUSD != nil {
-		// The item is the total in this unit. Keep it null even when the
-		// observation subtotal is known, rather than summing unknown batches.
-		q.Basis["observation_subtotal"] = quoteItem{"google", "USD", cost.AmountUSD}
-		q.Status = "partial"
-		reason := "Only observations are priced. Association, prompt and result batches remain unknown."
-		q.Reason = &reason
-	}
+	q.applyObservationQuote(cost)
 	return nil
+}
+
+func (q *worldQuote) applyObservationQuote(cost analysis.ObservationQuote) {
+	q.Basis["visual_steps"], q.Basis["audio_steps"] = cost.Visual, cost.Audio
+	if cost.AmountUSD == nil {
+		// Never relay arbitrary channel diagnostics or mistake an unknown for zero.
+		switch cost.Reason {
+		case "rate_unknown", "price_table_expired", "estimate_unavailable":
+			reason := cost.Reason + ": Google observation cost is unknown. Association, prompt and result batches remain unknown."
+			q.Reason = &reason
+		}
+		return
+	}
+	// The item is the total in this unit. Keep it null even when the
+	// observation subtotal is known, rather than summing unknown batches.
+	q.Basis["observation_subtotal"] = quoteItem{"google", "USD", cost.AmountUSD}
+	q.Status = "partial"
+	reason := "Only observations are priced. Association, prompt and result batches remain unknown."
+	q.Reason = &reason
 }
