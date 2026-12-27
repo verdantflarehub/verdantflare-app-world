@@ -74,6 +74,9 @@ func (c *GoogleChannel) request(ctx context.Context, org, method, path string, b
 		return nil, ErrUnavailable
 	}
 	defer res.Body.Close()
+	if path == budgetPath && (res.StatusCode == http.StatusForbidden || res.StatusCode == http.StatusUnauthorized) {
+		return nil, ErrQuoteForbidden
+	}
 	data, err := strictjson.ReadValue(io.LimitReader(res.Body, (8<<20)+1), 8<<20)
 	if err != nil {
 		return nil, ErrUnavailable

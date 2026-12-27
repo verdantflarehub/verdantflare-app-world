@@ -259,3 +259,34 @@ func TestAnalysisSubmissionsDoNotForwardHistoricalLimits(t *testing.T) {
 		t.Fatal(calls)
 	}
 }
+
+func TestObservationQuoteDenialStopsAtFailedPhase(t *testing.T) {
+	c, err := NewGoogleChannel("https://channel.internal", strings.Repeat("x", 32), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := Source{DurationMS: 61000, HasAudio: true, SHA256: strings.Repeat("a", 64)}
+	for _, status := range []int{401, 403, 503} {
+		for _, phase := range []int{1, 2} {
+			calls := 0
+			c.http.Transport = analysisTransport(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if req.URL.Path != "/v1/budget" || calls > phase {
+					t.Fatal("unexpected channel request")
+				}
+				if calls == phase {
+					return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader("private"))}, nil
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"source":"google","models":[{"model_id":"gemini","operation":"world.analyze","unit":"USD"}]}`))}, nil
+			})
+			_, err := c.QuoteObservations(t.Context(), execOrg, "gemini", src)
+			want := ErrQuoteForbidden
+			if status == 503 {
+				want = ErrUnavailable
+			}
+			if !errors.Is(err, want) || calls != phase {
+				t.Fatalf("status %d phase %d calls %d error %v", status, phase, calls, err)
+			}
+		}
+	}
+}

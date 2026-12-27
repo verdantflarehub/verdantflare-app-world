@@ -247,6 +247,9 @@ func (s *Service) quoteKnownSource(ctx context.Context, p Principal, r AnalyzeRe
 		return nil
 	}
 	cost, err := reader.QuoteObservations(ctx, p.OrganizationID, r.ModelID, source)
+	if errors.Is(err, analysis.ErrQuoteForbidden) {
+		return ErrForbidden
+	}
 	if err != nil || cost.Visual+cost.Audio != len(task.Plan.Steps) {
 		return nil
 	}

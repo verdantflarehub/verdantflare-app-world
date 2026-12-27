@@ -3,8 +3,13 @@ package analysis
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 )
+
+const budgetPath = "/v1/budget"
+
+var ErrQuoteForbidden = errors.New("observation quote access denied")
 
 // ObservationQuote excludes source identifiers, media and downstream batches.
 // Association, typed results and prompts depend on observations not yet available.
@@ -44,9 +49,8 @@ func (c *GoogleChannel) QuoteObservations(ctx context.Context, org, model string
 	defer cancel()
 	// The analysis token has its own catalog. Never price a model exposed only
 	// to Image or Video, or reuse an earlier organization's result.
-	const path = "/v1/budget"
 	const op = "world.analyze"
-	data, err := c.request(ctx, org, "POST", path, []byte(`{"action":"list","operation":"world.analyze"}`))
+	data, err := c.request(ctx, org, "POST", budgetPath, []byte(`{"action":"list","operation":"world.analyze"}`))
 	if err != nil {
 		return out, err
 	}
@@ -79,7 +83,7 @@ func (c *GoogleChannel) QuoteObservations(ctx context.Context, org, model string
 	if err != nil {
 		return out, ErrInvalid
 	}
-	data, err = c.request(ctx, org, "POST", path, body)
+	data, err = c.request(ctx, org, "POST", budgetPath, body)
 	if err != nil {
 		return out, err
 	}
