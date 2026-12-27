@@ -72,7 +72,7 @@ func (s OperatorSpec) EffectiveTools() []ToolSpec {
 		return s.Tools
 	}
 	if strings.TrimSpace(s.Tool.Name) != "" {
-		return []ToolSpec{s.Tool, budgetSpec(s.Tool)}
+		return []ToolSpec{s.Tool}
 	}
 	return nil
 }
@@ -141,7 +141,7 @@ func worldInputSchema() map[string]any {
 func WorldMirrorSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "world-mirror",
-		AppVersion:  "0.2.5",
+		AppVersion:  "0.2.7",
 		DisplayName: "HY-WorldMirror 2.0",
 		Subtitle:    "多视角场景快速三维高斯重建算子应用（路线 A）。",
 		GPUCount:    1,
@@ -157,7 +157,7 @@ func WorldMirrorSpec() OperatorSpec {
 func World3DGSSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "world-3dgs",
-		AppVersion:  "0.2.5",
+		AppVersion:  "0.2.7",
 		DisplayName: "Cycles Dual-UV + 3DGS",
 		Subtitle:    "OptiX Cycles 双套 UV 网格与迭代 3DGS 双层片场重建算子应用（路线 B）。",
 		GPUCount:    1,
@@ -173,7 +173,7 @@ func World3DGSSpec() OperatorSpec {
 func WorldDLSS5Spec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "world-dlss5",
-		AppVersion:  "0.2.7",
+		AppVersion:  "0.2.9",
 		DisplayName: "DLSS 5 Sim2Real",
 		Subtitle:    "停帧与六机位鸟瞰图神经渲染增强算子应用（路线 C）。",
 		GPUCount:    1,
@@ -189,7 +189,7 @@ func WorldDLSS5Spec() OperatorSpec {
 func WorldCaptureSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "world-capture",
-		AppVersion:  "0.1.24",
+		AppVersion:  "0.1.26",
 		DisplayName: "World Capture Real-Capture",
 		Subtitle:    "实拍照片与视频 GLOMAP + 3DGS + 网格底稿重建算子应用（路线 D · 实验）。",
 		GPUCount:    1,
@@ -378,10 +378,6 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/api/v1/tasks" && r.Method == http.MethodPost {
-		if s.IsStopped != nil && s.IsStopped(r.Context()) {
-			writeErr(w, http.StatusConflict, "APP_STOPPED", "application is stopped")
-			return
-		}
 		var req struct {
 			ProjectID      string         `json:"projectId"`
 			IdempotencyKey string         `json:"idempotencyKey"`
@@ -399,7 +395,11 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		if field != "" {
 			const code = "unsupported_parameter"
-			writeJSON(w, http.StatusBadRequest, map[string]any{"code": code, "errorCode": code, "field": field, "message": "Remove this field and query the operator budget tool."})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"code": code, "errorCode": code, "field": field, "message": "Remove this field and query world.budget."})
+			return
+		}
+		if s.IsStopped != nil && s.IsStopped(r.Context()) {
+			writeErr(w, http.StatusConflict, "APP_STOPPED", "application is stopped")
 			return
 		}
 		if projectID == "" {
@@ -478,21 +478,15 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			Arguments map[string]any `json:"arguments"`
 		}
 		err := json.Unmarshal(rpc.Params, &call)
-		if err == nil && s.Spec.Tool.Name != "" && (call.Name == s.Spec.Tool.Name || call.Name == budgetSpec(s.Spec.Tool).Name) {
-			if rejectControls(w, rpc.ID, call.Arguments) {
-				return
-			}
-			if call.Name != s.Spec.Tool.Name {
-				s.quote(w, r, rpc.ID, call.Arguments)
-				return
-			}
+		if err != nil || strings.TrimSpace(s.Spec.Tool.Name) == "" || call.Name != s.Spec.Tool.Name {
+			writeJSON(w, http.StatusNotFound, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32601, "message": "unknown tool"}})
+			return
+		}
+		if rejectControls(w, rpc.ID, call.Arguments) {
+			return
 		}
 		if s.IsStopped != nil && s.IsStopped(r.Context()) {
 			writeJSON(w, http.StatusConflict, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32002, "message": "APP_STOPPED"}})
-			return
-		}
-		if err != nil || strings.TrimSpace(s.Spec.Tool.Name) == "" || call.Name != s.Spec.Tool.Name {
-			writeJSON(w, http.StatusNotFound, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32601, "message": "unknown tool"}})
 			return
 		}
 		for _, reqField := range s.Spec.Tool.RequiredFields {
