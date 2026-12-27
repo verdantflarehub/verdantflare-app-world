@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/verdantflarehub/verdantflare-app-world/internal/analysis"
+	"github.com/verdantflarehub/verdantflare-app-world/internal/mcprpc"
 )
 
 type AnalysisCapabilityReader interface {
@@ -73,10 +74,8 @@ func (e budgetParameterError) Error() string { return "unsupported_parameter: " 
 func (e budgetParameterError) Unwrap() error { return ErrInvalid }
 
 func rejectedBudgetField(args map[string]any) error {
-	for _, key := range []string{"budget_limit", "budget_per_call", "total_budget", "budget_unit", "price_ceiling", "budget", "points", "quote_id"} {
-		if _, ok := args[key]; ok {
-			return budgetParameterError(key)
-		}
+	if key := mcprpc.BudgetField(args); key != "" {
+		return budgetParameterError(key)
 	}
 	return nil
 }

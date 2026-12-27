@@ -29,7 +29,7 @@ func TestBudgetTargets(t *testing.T) {
 	if _, err := DecodeAnalyzeRequest(mustQuoteJSON(args)); err == nil {
 		t.Fatal("execution key removed")
 	}
-	for _, key := range []string{"budget_limit", "budget_per_call", "price_ceiling", "points", "total_budget"} {
+	for _, key := range []string{"budget_limit", "budget_unit", "budget_per_call", "price_ceiling", "total_budget", "points", "platform_points", "budget", "quote_id", "approval", "approved", "approval_id", "budget_approved"} {
 		args[key] = nil
 		if _, err := estimateWorld(budgetRequest{"world.analyze", args}); err != budgetParameterError(key) {
 			t.Fatal(key, err)

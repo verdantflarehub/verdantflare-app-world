@@ -745,7 +745,7 @@ func (s *Server) MCPHandler() http.Handler {
 			}
 			mcprpc.Result(w, req, map[string]any{"tools": tools})
 		case "tools/call":
-			name, _, args, err := req.Call()
+			name, fields, args, err := req.Call()
 			if err != nil {
 				mcprpc.Reject(w, r, req, http.StatusBadRequest, -32602, "Invalid tool parameters")
 				return
@@ -753,6 +753,9 @@ func (s *Server) MCPHandler() http.Handler {
 			targetPath, ok := routes[name]
 			if !ok {
 				mcprpc.Reject(w, r, req, http.StatusNotFound, -32601, "Unknown tool")
+				return
+			}
+			if mcprpc.RejectBudgetFields(w, req, name, fields) {
 				return
 			}
 			inner := r.Clone(r.Context())

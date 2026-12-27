@@ -81,7 +81,7 @@ func TestOperatorBudget(t *testing.T) {
 				call("tools/call", name, "p", env, 400, "invalid_argument")
 				delete(args, "frame_count")
 			}
-			for _, key := range []string{"budget_limit", "budget_unit", "budget_per_call", "price_ceiling", "total_budget", "points", "platform_points", "budget", "quote_id", "approval", "approved", "budget_approved"} {
+			for _, key := range []string{"budget_limit", "budget_unit", "budget_per_call", "price_ceiling", "total_budget", "points", "platform_points", "budget", "quote_id", "approval", "approved", "approval_id", "budget_approved"} {
 				args[key] = nil
 				call("tools/call", name, "p", env, 400, "unsupported_parameter")
 				call("tools/call", spec.Tool.Name, "p", args, 400, "unsupported_parameter")
