@@ -381,7 +381,8 @@ func runServe(ctx context.Context) error {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
-	bizHandler, err := srv.BusinessHandler(health)
+	localRoutes := localExecutionRoutes(sched, [4]*HTTPWorldMirrorClient{mirror, cyclesClient, dlssClient, captureClient}, stage != nil, replayExec != nil)
+	bizHandler, err := srv.BusinessHandler(privateHealth(health, serviceToken, localRoutes))
 	if err != nil {
 		return err
 	}

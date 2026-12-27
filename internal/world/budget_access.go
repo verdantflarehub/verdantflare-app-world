@@ -24,6 +24,7 @@ func (s *Service) worldBudget(ctx context.Context, p Principal, r budgetRequest)
 	if err = s.quoteAccess(ctx, p, r, &q); err != nil {
 		return worldQuote{}, err
 	}
+	s.applyLocalGPU(ctx, r, &q)
 	return q, nil
 }
 func (s *Service) quoteAccess(ctx context.Context, p Principal, r budgetRequest, q *worldQuote) error {
