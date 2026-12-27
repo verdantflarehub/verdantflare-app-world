@@ -161,6 +161,8 @@ func TestObservationQuoteOnlySendsModelAndStepCount(t *testing.T) {
 	}
 	source := Source{DurationMS: 61000, HasAudio: true, SHA256: strings.Repeat("a", 64)}
 	calls := 0
+	const active = `{"source":"google","models":[{"model_id":"gemini","operation":"world.analyze","unit":"USD"}]}`
+	catalog := active
 	const prefix = `{"source":"google","model_id":"gemini","operation":"world.analyze","unit":"USD","count":4,`
 	reply := prefix + `"status":"unknown","amount":null,"reason":"rate_unknown"}`
 	c.http.Transport = analysisTransport(func(req *http.Request) (*http.Response, error) {
@@ -169,7 +171,16 @@ func TestObservationQuoteOnlySendsModelAndStepCount(t *testing.T) {
 			t.Fatal("unexpected request")
 		}
 		var body map[string]any
-		if json.NewDecoder(req.Body).Decode(&body) != nil || len(body) != 5 || body["count"] != float64(4) || body["action"] != "quote" || body["operation"] != "world.analyze" || body["model_id"] != "gemini" {
+		if json.NewDecoder(req.Body).Decode(&body) != nil {
+			t.Fatal("bad body")
+		}
+		if body["action"] == "list" {
+			if len(body) != 2 || body["operation"] != "world.analyze" {
+				t.Fatal("unexpected catalog parameters")
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(catalog))}, nil
+		}
+		if len(body) != 5 || body["count"] != float64(4) || body["action"] != "quote" || body["operation"] != "world.analyze" || body["model_id"] != "gemini" {
 			t.Fatal("unexpected quote parameters")
 		}
 		if spec, ok := body["spec"].(map[string]any); !ok || len(spec) != 0 {
@@ -193,9 +204,23 @@ func TestObservationQuoteOnlySendsModelAndStepCount(t *testing.T) {
 			t.Fatal(field, err)
 		}
 	}
+	if calls != 16 {
+		t.Fatal(calls)
+	}
+	for _, field := range []string{"google", "world.analyze", "USD"} {
+		catalog = strings.Replace(active, field, field+"0", 1)
+		if _, err = c.QuoteObservations(t.Context(), execOrg, "gemini", source); !errors.Is(err, ErrUnavailable) {
+			t.Fatal(field, err)
+		}
+	}
+	catalog = `{"source":"google","models":[]}`
+	q, err = c.QuoteObservations(t.Context(), execOrg, "gemini", source)
+	if err != nil || q.AmountUSD != nil || q.Reason != "estimate_unavailable" || calls != 20 {
+		t.Fatal(q, err, calls)
+	}
 	source.DurationMS = 900000
 	q, err = c.QuoteObservations(t.Context(), execOrg, "gemini", source)
-	if err != nil || q.AmountUSD != nil || q.Visual != 20 || q.Audio != 15 || calls != 8 {
+	if err != nil || q.AmountUSD != nil || q.Visual != 20 || q.Audio != 15 || calls != 20 {
 		t.Fatal(q, err, calls)
 	}
 }

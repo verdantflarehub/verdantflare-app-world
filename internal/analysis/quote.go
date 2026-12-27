@@ -40,13 +40,46 @@ func (c *GoogleChannel) QuoteObservations(ctx context.Context, org, model string
 		out.Reason = "estimate_unavailable"
 		return out, nil
 	}
-	body, err := json.Marshal(map[string]any{"model_id": model, "action": "quote", "operation": "world.analyze", "count": count, "spec": struct{}{}})
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	// The analysis token has its own catalog. Never price a model exposed only
+	// to Image or Video, or reuse an earlier organization's result.
+	const path = "/v1/budget"
+	const op = "world.analyze"
+	data, err := c.request(ctx, org, "POST", path, []byte(`{"action":"list","operation":"world.analyze"}`))
+	if err != nil {
+		return out, err
+	}
+	var catalog struct {
+		Source string
+		Models []struct {
+			ModelID   string `json:"model_id"`
+			Operation string
+			Unit      string
+		}
+	}
+	if json.Unmarshal(data, &catalog) != nil || catalog.Source != "google" || catalog.Models == nil {
+		return out, ErrUnavailable
+	}
+	found := false
+	for _, row := range catalog.Models {
+		if row.ModelID != model {
+			continue
+		}
+		if found || row.Operation != op || row.Unit != "USD" {
+			return out, ErrUnavailable
+		}
+		found = true
+	}
+	if !found {
+		out.Reason = "estimate_unavailable"
+		return out, nil
+	}
+	body, err := json.Marshal(map[string]any{"model_id": model, "action": "quote", "operation": op, "count": count, "spec": struct{}{}})
 	if err != nil {
 		return out, ErrInvalid
 	}
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	data, err := c.request(ctx, org, "POST", "/v1/budget", body)
+	data, err = c.request(ctx, org, "POST", path, body)
 	if err != nil {
 		return out, err
 	}
@@ -61,7 +94,7 @@ func (c *GoogleChannel) QuoteObservations(ctx context.Context, org, model string
 		Reason    json.RawMessage
 		Items     json.RawMessage
 	}
-	if json.Unmarshal(data, &reply) != nil || reply.Source != "google" || reply.Operation != "world.analyze" ||
+	if json.Unmarshal(data, &reply) != nil || reply.Source != "google" || reply.Operation != op ||
 		reply.ModelID != model || reply.Unit != "USD" || reply.Count != count || reply.Items != nil {
 		return out, ErrUnavailable
 	}
