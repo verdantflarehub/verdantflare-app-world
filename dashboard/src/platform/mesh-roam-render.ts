@@ -2,7 +2,8 @@ import { Reflector } from 'three/examples/jsm/objects/Reflector.js'
 import * as T from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 
-import { loadRoam, viewIndex, walkStep, type RoamSource } from './mesh-roam'
+import { checkPanorama, loadRoam, preferredQuality, verifiedBytes, viewIndex, walkStep,
+  type ExteriorControl, type Quality, type RoamSource } from './mesh-roam'
 
 export async function startRoam(
   canvas: HTMLCanvasElement,
@@ -11,6 +12,7 @@ export async function startRoam(
   report: (text: string) => void,
   fail: (cause: unknown) => void,
   onView: (id: string, label: string) => void,
+  onExterior?: (state: ExteriorControl) => void,
 ) {
   const r = new T.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' })
   const resources = new Set<{ dispose(): void }>()
@@ -38,8 +40,9 @@ export async function startRoam(
     shaderFailed = true
   }
   if (!gl.getExtension('EXT_color_buffer_float')) throw Error('显卡不支持高精度光照')
+  const { exteriorURL, ...pkg } = await source()
   const {
-    m: manifest,
+    m: manifest, step: lightStep,
     rgba,
     glb,
     lut: png,
@@ -47,7 +50,7 @@ export async function startRoam(
     detail,
     walls,
     radius,
-  } = await loadRoam(await source(), r.capabilities.maxTextureSize, signal, report)
+  } = await loadRoam(pkg, r.capabilities.maxTextureSize, signal, report)
   signal.throwIfAborted()
   report('正在绘制房间…')
   const {
@@ -73,7 +76,7 @@ export async function startRoam(
   ])
   signal.throwIfAborted()
   own(lut)
-  const lm = own(new T.DataTexture(rgba, width, height, T.RGBAFormat, T.HalfFloatType))
+  const lm = own(new T.DataTexture(rgba, width / lightStep, height / lightStep, T.RGBAFormat, T.HalfFloatType))
   lm.minFilter = lm.magFilter = T.LinearFilter
   // On context loss the viewer falls back, so static buffers never need re-upload.
   lm.onUpdate = () => { lm.image.data = null }
@@ -129,6 +132,8 @@ export async function startRoam(
     exposure: 2 ** manifest.color.exposure_ev,
   }
   const uniforms = Object.fromEntries(Object.entries(params).map(([key, value]) => [key, { value }]))
+  const panes: T.IUniform<number>[] = []
+  const windows = new Set(manifest.exterior?.windows.map(pair => pair.join(':')))
   scene.add(g.scene)
   g.scene.traverse((o) => {
     if (!(o instanceof T.Mesh)) return
@@ -222,6 +227,10 @@ export async function startRoam(
  col=agx(col*exposure);}
  gl_FragColor=vec4(col,alpha);}`,
     })
+    const ref = g.parser.associations.get(o) as { meshes?: number; primitives?: number } | undefined
+    if (m.name === f.glass && ref && windows.has(ref.meshes + ':' + ref.primitives)) {
+      panes.push(o.material.uniforms.alpha)
+    }
   })
   type Mirror = Reflector & { mask: T.Mesh; facing: T.Vector3 }
   const mirrors: Mirror[] = []
@@ -413,5 +422,90 @@ export async function startRoam(
   draw()
   if (shaderFailed || gl.isContextLost() || gl.getError() !== gl.NO_ERROR) throw Error('显存不足或贴图不可用')
   frame = requestAnimationFrame(loop)
+  const sky = manifest.exterior
+  if (sky && r.capabilities.maxTextureSize >= 4096) {
+    const pano = { value: null as T.Texture | null }
+    const dome = new T.Mesh(own(new T.SphereGeometry(60, 128, 64)), own(new T.ShaderMaterial({
+      side: T.BackSide, depthWrite: false, uniforms: { pano },
+      vertexShader: `varying vec3 direction;
+        void main(){
+          direction=position;
+          gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);
+          gl_Position.z=gl_Position.w;
+        }`,
+      fragmentShader: `uniform sampler2D pano;
+        varying vec3 direction;
+        void main(){
+          vec3 v=normalize(direction);
+          vec2 uv=vec2(.5+atan(v.x,-v.z)/6.2831853,.5-asin(clamp(v.y,-1.,1.))/3.14159265);
+          // Take the shortest horizontal derivative across longitude 180.
+          vec2 dx=dFdx(uv),dy=dFdy(uv);
+          dx.x-=floor(dx.x+.5); dy.x-=floor(dy.x+.5);
+          vec3 c=textureGrad(pano,uv,dx,dy).rgb;
+          gl_FragColor=vec4(min(pow(c,vec3(.62)),vec3(.96)),1.);
+        }`,
+    })))
+    dome.position.set(...sky.center)
+    dome.frustumCulled = false
+    dome.visible = false
+    scene.add(dome)
+    const high = r.capabilities.maxTextureSize >= 8192
+    let busy = false
+    let currentLevel: Quality | undefined
+    const show = (level: ExteriorControl['level']) => onExterior?.({ level, high, select: switchSky })
+    function clearSky() {
+      dome.visible = false
+      for (const pane of panes) pane.value = f.opacity
+      pano.value?.dispose()
+      pano.value = null
+      currentLevel = undefined
+    }
+    signal.addEventListener('abort', clearSky, { once: true })
+    async function switchSky(level: Quality) {
+      if (!sky || busy || signal.aborted || level === currentLevel || (!high && level === '8K')) return
+      busy = true
+      show('加载中')
+      // Release the old mip chain before allocating a different tier.
+      clearSky()
+      for (const tier of level === '8K' ? ['8K', '4K'] as const : ['4K'] as const) {
+        let texture: T.Texture | undefined
+        try {
+          const path = 'roam/' + (tier === '8K' ? sky.high : sky.low)
+          const entry = pkg.files.find(file => file.path === path && file.role === 'mesh_roam_data')
+          if (!entry || entry.size > 48 * 1024 * 1024) continue
+          const url = exteriorURL ? await exteriorURL(path) : entry.url
+          if (!url) continue
+          const bytes = await verifiedBytes({ ...entry, url }, signal)
+          const width = tier === '8K' ? 8192 : 4096
+          checkPanorama(bytes, width)
+          const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }))
+          try {
+            signal.throwIfAborted()
+            if (bitmap.width !== width || bitmap.height !== width / 2) continue
+            texture = new T.Texture(bitmap)
+            texture.flipY = false
+            texture.wrapS = T.RepeatWrapping
+            texture.needsUpdate = true
+            r.initTexture(texture)
+            if (gl.getError() !== gl.NO_ERROR) throw Error('外景纹理不可用')
+            pano.value = texture
+            dome.visible = true
+            for (const pane of panes) pane.value = sky.opacity
+            currentLevel = tier
+            break
+          } finally {
+            bitmap.close()
+          }
+        } catch {
+          texture?.dispose()
+          if (signal.aborted) return
+        }
+      }
+      busy = false
+      if (!signal.aborted) show(currentLevel ?? '无外景')
+    }
+    const memory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory
+    void switchSky(preferredQuality(r.capabilities.maxTextureSize, memory))
+  }
   return (id?: string) => select(viewIndex(views, id))
 }

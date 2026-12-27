@@ -203,10 +203,18 @@ async function loadL0FromAsset(): Promise<L0Backdrop> {
         if (files.length > 32) throw Error('漫游文件数量超限')
         const resolved = await Promise.all(files.map(async ({ file, path, role, size, sha256 }) => ({
           path, role, size, sha256,
-          url: file && ['mesh_roam', 'mesh_roam_data', 'model'].includes(role)
+          url: file && !/\.jpg$/i.test(path) && (['mesh_roam', 'mesh_roam_data', 'model'].includes(role) ||
+            (role === 'collision' && !files.some(item => item.path === 'roam/collision.json')))
             ? await resolveControlledDownloadUrl(file) : '',
         })))
-        return { files: resolved, cameraIds }
+        return {
+          files: resolved, cameraIds,
+          exteriorURL: async (path: string) => {
+            const entry = files.find(item => item.role === 'mesh_roam_data' && item.path === path)
+            if (!valid(gen) || !entry?.file) throw Error('外景文件不可用')
+            return resolveControlledDownloadUrl(entry.file)
+          },
+        }
       },
     } : await fallback()),
     cameras: info.value.l0Cameras,

@@ -1,9 +1,10 @@
 {
   "name": "@verdantflare/app-world-dashboard",
   "private": true,
-  "version": "0.1.121",
+  "version": "0.1.122",
   "type": "module",
   "scripts": {
+    "validate:roam": "node scripts/validate-mesh-roam.mjs",
     "typecheck": "vue-tsc --noEmit",
     "test": "node --experimental-transform-types --test tests/*.test.ts",
     "build": "vite build --configLoader runner && node scripts/prepare-dashboard.mjs world"

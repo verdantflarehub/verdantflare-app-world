@@ -29,10 +29,27 @@ export interface Manifest {
   color: { lut: string; background: string; exposure_ev: number }
   views: { id: string; label: string; position: Vec; target: Vec; fov_y: number }[]
   collision?: string
+  exterior?: {
+    center: Vec
+    low: string
+    high: string
+    windows: [number, number][] // glTF mesh and primitive indices
+    opacity: number
+  }
 }
 export type Entry = { path: string; role: string; size: number; sha256: string; url: string }
 type RoamPackage = { files: Entry[]; cameraIds: string[] }
-export type RoamSource = () => Promise<RoamPackage>
+export type RoamSource = () => Promise<RoamPackage & { exteriorURL?: (path: string) => Promise<string> }>
+export type Quality = '4K' | '8K'
+export interface ExteriorControl {
+  level: Quality | '无外景' | '加载中'
+  high: boolean
+  select: (level: Quality) => void
+}
+
+export function preferredQuality(limit: number, memoryGiB?: number): Quality {
+  return limit >= 8192 && (memoryGiB ?? 0) >= 8 ? '8K' : '4K'
+}
 
 export function walkStep(keys: ReadonlySet<string>, rotation: { y: number }, dt: number) {
   const x = +keys.has('KeyD') - +keys.has('KeyA')
@@ -67,7 +84,7 @@ function fields(value: object, allowed: string) {
 export function validate(m: Manifest, limit: number, cameraIds?: readonly string[]) {
   check(m.schema_version === '1.0', '暂不支持这个漫游版本')
   const { lightmap: l, probes, mirrors, views, reflection: f, detail_uv: d, color: c } = m
-  fields(m, 'schema_version model lightmap probes mirrors detail_uv color views collision reflection')
+  fields(m, 'schema_version model lightmap probes mirrors detail_uv color views collision reflection exterior')
   fields(m.model, 'path sha256')
   fields(l, 'size files rows_per_file tex_coord format encoding')
   fields(c, 'lut background exposure_ev')
@@ -76,7 +93,8 @@ export function validate(m: Manifest, limit: number, cameraIds?: readonly string
   check(m.model.path === '../scene.glb' && /^[a-f0-9]{64}$/.test(m.model.sha256))
   check(l.tex_coord === 1 && l.format === 'rgb16f-le' && l.encoding === 'zlib-row-rgb-v1')
   check(vec(l.size, 2) && l.size.every((x) => int(x, 8192)) && int(l.rows_per_file, l.size[1]))
-  check(Math.max(...l.size, 2304) <= limit, '显卡支持的贴图尺寸太小')
+  check(Math.max(...l.size, 2304) <= limit ||
+    (m.exterior && limit >= 4096 && l.size.every(n => n % 2 === 0)), '显卡支持的贴图尺寸太小')
   check(
     Array.isArray(l.files) &&
       l.files.length <= 32 &&
@@ -147,7 +165,17 @@ export function validate(m: Manifest, limit: number, cameraIds?: readonly string
       typeof c.lut === 'string' &&
       /^[\w-]{1,80}\.png$/.test(c.lut),
   )
-  if (m.collision !== undefined) check(m.collision === 'collision.json')
+  if (m.collision !== undefined) check(m.collision === 'collision.json' || m.collision === '../collision.json')
+  if (m.exterior !== undefined) {
+    const e = m.exterior
+    fields(e, 'center low high windows opacity')
+    check(vec(e.center) && number(e.opacity, 1) && e.opacity >= 0 && e.opacity <= f.opacity)
+    check([e.low, e.high].every(n => typeof n === 'string' && /^[\w-]{1,80}\.jpg$/.test(n)))
+    check(e.low.toLowerCase() !== e.high.toLowerCase())
+    check(Array.isArray(e.windows) && int(e.windows.length, 4096) &&
+      e.windows.every(pair => vec(pair, 2) && pair.every(i => Number.isInteger(i) && i >= 0)) &&
+      new Set(e.windows.map(pair => pair.join(':'))).size === e.windows.length)
+  }
   check(new Set(names.map((n) => n.toLowerCase())).size === names.length)
 }
 export function entries(files: Entry[]) {
@@ -190,6 +218,36 @@ export async function bounded(stream: ReadableStream<Uint8Array>, length: number
     void reader.cancel().catch(() => {})
   }
 }
+// Bound image allocation before handing untrusted compressed bytes to the browser.
+export function checkPanorama(bytes: Uint8Array, width: number) {
+  const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  check(bytes.length >= 4 && data.getUint16(0) === 0xffd8)
+  let i = 2
+  while (i + 4 <= bytes.length && bytes[i] === 0xff) {
+    const marker = bytes[i + 1]
+    const length = data.getUint16(i + 2)
+    check(length >= 2 && i + length + 2 <= bytes.length)
+    if (marker === 0xc0 || marker === 0xc2) {
+      check(length >= 8 && data.getUint16(i + 5) === width / 2 && data.getUint16(i + 7) === width)
+      return
+    }
+    if (marker === 0xda) break
+    i += length + 2
+  }
+  throw Error('外景图片无效')
+}
+
+export async function verifiedBytes(e: Entry, signal: AbortSignal) {
+  const res = await fetch(e.url, { signal, credentials: 'same-origin', redirect: 'error' })
+  check(res.ok && res.body, '漫游文件下载失败')
+  const data = await bounded(res.body, e.size)
+  const hash = await crypto.subtle.digest('SHA-256', data)
+  check(
+    Array.from(new Uint8Array(hash), (n) => n.toString(16).padStart(2, '0')).join('') === e.sha256,
+    '漫游文件校验失败',
+  )
+  return data
+}
 type Collider = [string, Vec, Vec]
 export async function decode(
   { files, cameraIds }: RoamPackage,
@@ -201,14 +259,7 @@ export async function decode(
   let count = 0
   async function download(e: Entry, max = 48 * MiB) {
     check(e.size <= max)
-    const res = await fetch(e.url, { signal, credentials: 'same-origin', redirect: 'error' })
-    check(res.ok && res.body, '漫游文件下载失败')
-    const data = await bounded(res.body, e.size)
-    const hash = await crypto.subtle.digest('SHA-256', data)
-    check(
-      Array.from(new Uint8Array(hash), (n) => n.toString(16).padStart(2, '0')).join('') === e.sha256,
-      '漫游文件校验失败',
-    )
+    const data = await verifiedBytes(e, signal)
     report('已核对 ' + ++count + ' 个漫游文件')
     return data
   }
@@ -227,14 +278,16 @@ export async function decode(
   }
   const l = m.lightmap,
     [width, height] = l.size
+  // On 4K-only devices retain every second texel without allocating an 8K GPU texture.
+  const step = Math.max(width, height) > limit ? 2 : 1
   async function lighting() {
     // zlib-row-rgb-v1: inflate little-endian uint16 triples (a,b,c), top row first.
     // Reset RGB each row, add (a+b,b,c+b) modulo 65536 and reinterpret as half floats.
-    const rgba = new Uint16Array(width * height * 4)
+    const rgba = new Uint16Array(width * height * 4 / (step * step))
     // Keep at most two strips in flight. Each strip writes its own output rows.
     async function strip(k: number) {
       const name = l.files[k]
-      let j = k * l.rows_per_file * width * 4
+      let row = k * l.rows_per_file
       const rows = Math.min(l.rows_per_file, height - k * l.rows_per_file)
       const d = new Uint16Array((await inflate(name, rows * width * 6)).buffer)
       for (let i = 0; i < d.length;) {
@@ -242,17 +295,20 @@ export async function decode(
         let r = 0,
           g = 0,
           b = 0
+        let j = Math.floor(row / step) * (width / step) * 4
         for (let x = 0; x < width; x++, i += 3) {
           const green = d[i + 1]
           r += d[i] + green
           g += green
           b += d[i + 2] + green
+          if (row % step || x % step) continue
           rgba[j++] = r
           rgba[j++] = g
           rgba[j++] = b
           rgba[j++] = 15360
         }
-        if (typeof document !== 'undefined' && j % (width * 128) === 0)
+        row++
+        if (typeof document !== 'undefined' && row % 128 === 0)
           await new Promise((resolve) => setTimeout(resolve, 0))
       }
     }
@@ -264,7 +320,7 @@ export async function decode(
   let walls: Collider[] = [],
     radius = 0
   if (m.collision) {
-    const c = await json(asset(m.collision), 4 * MiB)
+    const c = await json(m.collision === '../collision.json' ? get('collision.json', 'collision') : asset(m.collision), 4 * MiB)
     check(
       Array.isArray(c.static) &&
         Array.isArray(c.doors_ready) &&
@@ -290,7 +346,7 @@ export async function decode(
   ])
   const png = new DataView(lut.buffer)
   check(png.getUint32(16) === 2304 && png.getUint32(20) === 48)
-  return { m, glb, lut, probes, detail, rgba, walls, radius }
+  return { m, glb, lut, probes, detail, rgba, walls, radius, step }
 }
 export type Decoded = Awaited<ReturnType<typeof decode>>
 export async function loadRoam(

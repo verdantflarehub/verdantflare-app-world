@@ -51,6 +51,7 @@ watch(() => props.cameraId, id => resetView?.(id))
 
 const legacy = ref(false)
 const roaming = ref(false)
+const exterior = ref<import('../platform/mesh-roam').ExteriorControl>()
 onMounted(() => start())
 async function start(previous?: L0Backdrop, reason = '') {
   try {
@@ -67,6 +68,7 @@ async function start(previous?: L0Backdrop, reason = '') {
         resetView = null
         emit('view', '', '')
         legacy.value = true
+        exterior.value = undefined
         roaming.value = false
         phase.value = 'loading'
         const message = cause instanceof Error && /[一-龥]/.test(cause.message) ? cause.message : '模型漫游暂时无法加载'
@@ -78,7 +80,7 @@ async function start(previous?: L0Backdrop, reason = '') {
         if (disposed) return
         resetView = await startRoam(canvasEl.value, backdrop.roam, controller.signal,
           text => { if (!controller.signal.aborted) detail.value = text }, fallback,
-          (id, label) => emit('view', id, label))
+          (id, label) => emit('view', id, label), state => { exterior.value = state })
         if (controller.signal.aborted) return
         phase.value = 'ready'
         detail.value = ''
@@ -250,6 +252,12 @@ defineExpose({ resetView: backToMainCamera, selectView: (id: string) => resetVie
       <span v-if="phase === 'loading'"><template v-if="hasGlb">scene.glb {{ pct(progress.glb) }}%</template><template v-if="hasGlb && hasSpz"> · scene.spz {{ pct(progress.spz) }}%</template></span>
     </div>
     <div v-else-if="detail" class="l0-status l0-status-soft" role="status">{{ detail }}</div>
+    <div v-if="phase === 'ready' && exterior" class="l0-sky" role="group" aria-label="窗外画质">
+      <span aria-live="polite">{{ exterior.level === '无外景' ? '无外景' : exterior.level === '加载中' ? '外景加载中' : '窗外' }}</span>
+      <button v-for="level in (['4K', '8K'] as const)" :key="level" type="button"
+        :disabled="exterior.level === '加载中' || (level === '8K' && !exterior.high)"
+        :aria-pressed="level === exterior.level" @click="exterior.select(level)">{{ level }}</button>
+    </div>
     <button v-if="phase === 'ready'" type="button" class="l0-reset" @click="backToMainCamera">回到主机位</button>
   </div>
 </template>
@@ -260,5 +268,10 @@ defineExpose({ resetView: backToMainCamera, selectView: (id: string) => resetVie
 .roaming { object-fit: contain; }
 .l0-status { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); display: flex; flex-direction: column; gap: 6px; align-items: center; padding: 14px 18px; border-radius: 8px; background: rgba(8, 12, 10, 0.82); font-size: 13px; text-align: center; max-width: 80%; }
 .l0-status-soft { top: auto; bottom: 48px; transform: translateX(-50%); }
+.l0-sky { position: absolute; right: 12px; top: 12px; z-index: 5; display: flex; align-items: center; gap: 4px; padding: 3px 4px 3px 10px; background: #101814d9; color: white; border-radius: 7px; font-size: 12px; }
+.l0-sky button { padding: 5px 8px; border-radius: 4px; color: inherit; background: transparent; border: none; cursor: pointer; }
+.l0-sky button[aria-pressed=true] { color: #11231b; background: #bef0d7; }
+.l0-sky button:disabled { opacity: .55; cursor: default; }
+.l0-sky + .l0-reset { bottom: 66px; }
 .l0-reset { position: absolute; right: 12px; bottom: 12px; padding: 6px 12px; border-radius: 6px; border: 1px solid rgba(255, 255, 255, 0.3); background: rgba(10, 14, 12, 0.78); color: inherit; cursor: pointer; font-size: 12px; }
 </style>

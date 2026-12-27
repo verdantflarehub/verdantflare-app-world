@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { deflateSync } from 'node:zlib'
-import { bounded, entries, validate, viewIndex, walkStep, type Manifest } from '../src/platform/mesh-roam.ts'
+import { bounded, checkPanorama, entries, preferredQuality, validate, viewIndex, walkStep, type Manifest } from '../src/platform/mesh-roam.ts'
 import { detectWorldSetPackage } from '../src/platform/set-viewer-entry.ts'
 
 function sample(): Manifest {
@@ -134,4 +134,39 @@ test('looking down and diagonal walking preserve horizontal speed and heading', 
   const diagonal = walkStep(new Set(['KeyW', 'KeyD']), down, 0.05)
   assert.ok(Math.abs(Math.hypot(diagonal.x, diagonal.z) - 0.05) < 1e-12)
   assert.ok(diagonal.x < 0 && diagonal.z < 0)
+})
+
+test('optional panorama tiers have distinct package-local paths and explicit glTF window IDs', () => {
+  const m = sample()
+  m.exterior = { low: 'sky-4.jpg', high: 'sky-8.jpg', center: [0, 1.5, -2], windows: [[0, 1]], opacity: .025 }
+  m.collision = '../collision.json'
+  validate(m, 8192)
+  validate(m, 4096)
+  assert.throws(() => validate(m, 2048))
+  for (const patch of [
+    { high: 'SKY-4.jpg' }, { low: '../a.jpg' }, { low: 'https://host/a.jpg' }, { low: 'a.png' },
+    { center: [1, 2, Infinity] }, { windows: [] }, { windows: [[0, 1], [0, 1]] },
+    { windows: [[0, -1]] }, { windows: [[.5, 1]] }, { windows: [[1]] }, { opacity: .6 }, { code: 'x' },
+  ]) {
+    assert.throws(() => validate({ ...m, exterior: { ...m.exterior, ...patch } } as Manifest, 8192))
+  }
+  assert.throws(() => validate({ ...m, collision: '../../collision.json' }, 8192))
+})
+
+test('prefer 4K with a small texture limit or unknown memory budget', () => {
+  assert.equal(preferredQuality(4096, 8), '4K')
+  assert.equal(preferredQuality(8192), '4K')
+  assert.equal(preferredQuality(16384, 4), '4K')
+  assert.equal(preferredQuality(8192, 8), '8K')
+})
+
+test('reject malformed and oversized panoramas before bitmap allocation', () => {
+  const header = Uint8Array.of(255, 216, 255, 224, 0, 2, 255, 192, 0, 8, 8, 8, 0, 16, 0, 0)
+  checkPanorama(header, 4096)
+  header[7] = 194
+  checkPanorama(header, 4096)
+  assert.throws(() => checkPanorama(header, 8192))
+  assert.throws(() => checkPanorama(header.subarray(0, 13), 4096))
+  header[5] = 0
+  assert.throws(() => checkPanorama(header, 4096))
 })
