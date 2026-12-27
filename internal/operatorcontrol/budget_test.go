@@ -81,9 +81,29 @@ func TestOperatorBudget(t *testing.T) {
 				call("tools/call", name, "p", env, 400, "invalid_argument")
 				delete(args, "frame_count")
 			}
-			args["budget_limit"] = nil
-			call("tools/call", name, "p", env, 400, "unsupported_parameter")
-			call("tools/call", spec.Tool.Name, "p", args, 400, "unsupported_parameter")
+			for _, key := range []string{"budget_limit", "budget_unit", "budget_per_call", "price_ceiling", "total_budget", "points", "platform_points", "budget", "quote_id", "approval", "approved", "budget_approved"} {
+				args[key] = nil
+				call("tools/call", name, "p", env, 400, "unsupported_parameter")
+				call("tools/call", spec.Tool.Name, "p", args, 400, "unsupported_parameter")
+				delete(args, key)
+				for _, prefix := range []string{"", "params."} {
+					data := map[string]any{key: nil}
+					if prefix != "" {
+						data = map[string]any{"params": data}
+					}
+					body, _ := json.Marshal(data)
+					r := httptest.NewRequest("POST", "/api/v1/tasks", bytes.NewReader(body))
+					r.Header.Set("X-User-Id", "u")
+					r.Header.Set("X-Organization-Id", "org")
+					r.Header.Set("X-Project-Id", "p")
+					w := httptest.NewRecorder()
+					NewServer(spec).ServeHTTP(w, r)
+					var response struct{ Code, Field string }
+					if w.Code != 400 || json.Unmarshal(w.Body.Bytes(), &response) != nil || response.Code != "unsupported_parameter" || response.Field != prefix+key {
+						t.Fatalf("%s %s%s: %d %s", spec.AppID, prefix, key, w.Code, w.Body.String())
+					}
+				}
+			}
 			for _, bad := range []string{name, "external.generate"} {
 				env["tool"] = bad
 				call("tools/call", name, "p", env, 404, "tool_not_found")

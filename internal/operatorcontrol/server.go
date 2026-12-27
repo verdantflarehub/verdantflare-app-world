@@ -141,7 +141,7 @@ func worldInputSchema() map[string]any {
 func WorldMirrorSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "world-mirror",
-		AppVersion:  "0.2.4",
+		AppVersion:  "0.2.5",
 		DisplayName: "HY-WorldMirror 2.0",
 		Subtitle:    "多视角场景快速三维高斯重建算子应用（路线 A）。",
 		GPUCount:    1,
@@ -157,7 +157,7 @@ func WorldMirrorSpec() OperatorSpec {
 func World3DGSSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "world-3dgs",
-		AppVersion:  "0.2.4",
+		AppVersion:  "0.2.5",
 		DisplayName: "Cycles Dual-UV + 3DGS",
 		Subtitle:    "OptiX Cycles 双套 UV 网格与迭代 3DGS 双层片场重建算子应用（路线 B）。",
 		GPUCount:    1,
@@ -173,7 +173,7 @@ func World3DGSSpec() OperatorSpec {
 func WorldDLSS5Spec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "world-dlss5",
-		AppVersion:  "0.2.6",
+		AppVersion:  "0.2.7",
 		DisplayName: "DLSS 5 Sim2Real",
 		Subtitle:    "停帧与六机位鸟瞰图神经渲染增强算子应用（路线 C）。",
 		GPUCount:    1,
@@ -189,7 +189,7 @@ func WorldDLSS5Spec() OperatorSpec {
 func WorldCaptureSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "world-capture",
-		AppVersion:  "0.1.23",
+		AppVersion:  "0.1.24",
 		DisplayName: "World Capture Real-Capture",
 		Subtitle:    "实拍照片与视频 GLOMAP + 3DGS + 网格底稿重建算子应用（路线 D · 实验）。",
 		GPUCount:    1,
@@ -387,8 +387,19 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			IdempotencyKey string         `json:"idempotencyKey"`
 			Params         map[string]any `json:"params"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, (64<<10)+1))
+		var fields map[string]json.RawMessage
+		if err != nil || len(raw) > 64<<10 || json.Unmarshal(raw, &fields) != nil || fields == nil || json.Unmarshal(raw, &req) != nil {
 			writeErr(w, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid task payload")
+			return
+		}
+		field := removedBudgetField(fields)
+		if key := removedBudgetField(req.Params); field == "" && key != "" {
+			field = "params." + key
+		}
+		if field != "" {
+			const code = "unsupported_parameter"
+			writeJSON(w, http.StatusBadRequest, map[string]any{"code": code, "errorCode": code, "field": field, "message": "Remove this field and query the operator budget tool."})
 			return
 		}
 		if projectID == "" {
