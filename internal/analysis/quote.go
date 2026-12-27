@@ -40,7 +40,7 @@ func (c *GoogleChannel) QuoteObservations(ctx context.Context, org, model string
 		out.Reason = "estimate_unavailable"
 		return out, nil
 	}
-	body, err := json.Marshal(map[string]any{"model_id": model, "capability": "analysis", "count": count})
+	body, err := json.Marshal(map[string]any{"model_id": model, "action": "quote", "operation": "world.analyze", "count": count, "spec": struct{}{}})
 	if err != nil {
 		return out, ErrInvalid
 	}
@@ -51,24 +51,38 @@ func (c *GoogleChannel) QuoteObservations(ctx context.Context, org, model string
 		return out, err
 	}
 	var reply struct {
-		Unit   string
-		Count  int
-		Amount *string
-		Reason string
+		Source    string
+		ModelID   string `json:"model_id"`
+		Operation string
+		Status    string
+		Unit      string
+		Count     int
+		Amount    json.RawMessage
+		Reason    json.RawMessage
+		Items     json.RawMessage
 	}
-	if json.Unmarshal(data, &reply) != nil || reply.Unit != "USD" || reply.Count != count {
+	if json.Unmarshal(data, &reply) != nil || reply.Source != "google" || reply.Operation != "world.analyze" ||
+		reply.ModelID != model || reply.Unit != "USD" || reply.Count != count || reply.Items != nil {
 		return out, ErrUnavailable
 	}
-	if reply.Amount == nil {
-		out.Reason = "estimate_unavailable"
-		if reply.Reason == "rate_unknown" || reply.Reason == "price_table_expired" {
-			out.Reason = reply.Reason
+	switch reply.Status {
+	case "unknown":
+		var reason string
+		if string(reply.Amount) != "null" || json.Unmarshal(reply.Reason, &reason) != nil || reason == "" {
+			return out, ErrUnavailable
 		}
-		return out, nil
-	}
-	if !positiveAmount.MatchString(*reply.Amount) || reply.Reason != "" {
+		out.Reason = "estimate_unavailable"
+		if reason == "rate_unknown" || reason == "price_table_expired" {
+			out.Reason = reason
+		}
+	case "estimated":
+		var amount string
+		if string(reply.Reason) != "null" || json.Unmarshal(reply.Amount, &amount) != nil || !positiveAmount.MatchString(amount) {
+			return out, ErrUnavailable
+		}
+		out.AmountUSD = &amount
+	default:
 		return out, ErrUnavailable
 	}
-	out.AmountUSD = reply.Amount
 	return out, nil
 }

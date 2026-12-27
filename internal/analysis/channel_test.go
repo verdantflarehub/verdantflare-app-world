@@ -161,15 +161,19 @@ func TestObservationQuoteOnlySendsModelAndStepCount(t *testing.T) {
 	}
 	source := Source{DurationMS: 61000, HasAudio: true, SHA256: strings.Repeat("a", 64)}
 	calls := 0
-	reply := "{\"unit\":\"USD\",\"count\":4,\"amount\":null,\"reason\":\"rate_unknown\"}"
+	const prefix = `{"source":"google","model_id":"gemini","operation":"world.analyze","unit":"USD","count":4,`
+	reply := prefix + `"status":"unknown","amount":null,"reason":"rate_unknown"}`
 	c.http.Transport = analysisTransport(func(req *http.Request) (*http.Response, error) {
 		calls++
 		if req.URL.Path != "/v1/budget" || req.Method != "POST" || req.Header.Get("X-Caller-Id") != "world-analysis" || req.Header.Get("X-Organization-Id") != execOrg {
 			t.Fatal("unexpected request")
 		}
 		var body map[string]any
-		if json.NewDecoder(req.Body).Decode(&body) != nil || len(body) != 3 || body["count"] != float64(4) || body["capability"] != "analysis" || body["model_id"] != "gemini" {
+		if json.NewDecoder(req.Body).Decode(&body) != nil || len(body) != 5 || body["count"] != float64(4) || body["action"] != "quote" || body["operation"] != "world.analyze" || body["model_id"] != "gemini" {
 			t.Fatal("unexpected quote parameters")
+		}
+		if spec, ok := body["spec"].(map[string]any); !ok || len(spec) != 0 {
+			t.Fatal("unexpected analysis inputs")
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(reply))}, nil
 	})
@@ -177,18 +181,21 @@ func TestObservationQuoteOnlySendsModelAndStepCount(t *testing.T) {
 	if err != nil || q.AmountUSD != nil || q.Visual != 2 || q.Audio != 2 || q.Reason != "rate_unknown" {
 		t.Fatal(q, err)
 	}
-	reply = "{\"unit\":\"USD\",\"count\":4,\"amount\":\"0\"}"
+	reply = prefix + `"status":"estimated","amount":"0","reason":null}`
 	q, err = c.QuoteObservations(t.Context(), execOrg, "gemini", source)
 	if err != nil || q.AmountUSD == nil || *q.AmountUSD != "0" {
 		t.Fatal(q, err)
 	}
-	reply = "{\"unit\":\"USD\",\"count\":3,\"amount\":\"1\"}"
-	if _, err = c.QuoteObservations(t.Context(), execOrg, "gemini", source); !errors.Is(err, ErrUnavailable) {
-		t.Fatal(err)
+	valid := reply
+	for _, field := range []string{"google", "gemini", "world.analyze", "USD", "estimated", `"count":4`} {
+		reply = strings.Replace(valid, field, field+"0", 1)
+		if _, err = c.QuoteObservations(t.Context(), execOrg, "gemini", source); !errors.Is(err, ErrUnavailable) {
+			t.Fatal(field, err)
+		}
 	}
 	source.DurationMS = 900000
 	q, err = c.QuoteObservations(t.Context(), execOrg, "gemini", source)
-	if err != nil || q.AmountUSD != nil || q.Visual != 20 || q.Audio != 15 || calls != 3 {
+	if err != nil || q.AmountUSD != nil || q.Visual != 20 || q.Audio != 15 || calls != 8 {
 		t.Fatal(q, err, calls)
 	}
 }
