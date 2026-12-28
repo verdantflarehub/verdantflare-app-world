@@ -176,6 +176,7 @@ function ensureClient() {
 }
 
 function applySessionSnapshot(view: StageSessionView) {
+  if (session.value?.stage_session_id !== view.stage_session_id) collision.value = view.collision
   session.value = view
   seatRole.value = view.seat_role || 'director'
   seatGeneration.value = view.seat_generation || 1
@@ -280,13 +281,13 @@ async function openLiveStage() {
   }
   busy.value = true
   errorMessage.value = ''
-  statusNotice.value = '正在校验 Stage Rig v1、申请 5090 独占物理卡租约并预热 UE5.5.4 + Frame Bus…'
+  statusNotice.value = '正在检查片场包并连接画面…'
   try {
     const client = ensureClient()
     // After a page refresh the previous session may still be streaming: replay its open key to take it over.
     let openKey = makeIdempotencyKey('open')
     const stored = readStoredSession(storage, projectId.value, revision.value)
-    if (stored) {
+    if (stored && !route.query.session) {
       try {
         const prior = await client.call<StageSessionView>('stage.status', { stage_session_id: stored.sessionId })
         if (!isTerminalState(prior.state)) {
@@ -297,8 +298,20 @@ async function openLiveStage() {
         // stale record: open a new session
       }
     }
-    const opened = typeof route.query.session === 'string'
-      ? await client.call<StageSessionView>('stage.status', { stage_session_id: route.query.session })
+    let existing = typeof route.query.session === 'string' ? route.query.session : ''
+    if (!existing) {
+      const slots = await client.call<{ occupied: number; capacity: number; hidden: number; items: Array<{ project_id: string; set_revision_id: string; session_id: string; state: string }> }>('stage.list', {})
+      existing = slots.items.find(s => s.project_id === projectId.value && s.set_revision_id === revision.value && !['failed','sealing'].includes(s.state))?.session_id || ''
+      if (!existing && slots.occupied >= slots.capacity) {
+        const names = slots.items.filter(s => s.state !== 'failed').map(s => '来源修订 ' + s.set_revision_id.slice(0, 8))
+        if (slots.hidden) names.push('其他项目的片场 × ' + slots.hidden)
+        throw new Error('片场已开满。' + names.join('、') + '。请到 World MCP 实例页关闭一个片场后重试。')
+      }
+      if (!existing && slots.items.some(s => s.project_id === projectId.value && s.set_revision_id === revision.value && s.state === 'sealing'))
+        throw new Error('这个片场正在关闭，请稍后重试。')
+    }
+    const opened = existing
+      ? await client.call<StageSessionView>('stage.status', { stage_session_id: existing })
       : await client.call<StageSessionView>('stage.open', {
       idempotency_key: openKey,
       project_id: projectId.value,
@@ -317,7 +330,7 @@ async function openLiveStage() {
       },
     })
     applySessionSnapshot(opened)
-    writeStoredSession(storage, { projectId: projectId.value, revisionId: revision.value, sessionId: opened.stage_session_id, openKey, savedAt: Date.now() }, projectId.value, revision.value)
+    if (!existing) writeStoredSession(storage, { projectId: projectId.value, revisionId: revision.value, sessionId: opened.stage_session_id, openKey, savedAt: Date.now() }, projectId.value, revision.value)
     tier.value = 'L1'
     // A cold start (image pull, cook) can outlast the open call: poll until the session streams.
     let current: StageSessionView = opened
@@ -350,13 +363,17 @@ async function openLiveStage() {
       },
       onWalk: enabled => { collision.value = enabled },
       onChannelError: err => {
+        if (err.code === 'STAGE_DISCONNECTED') {
+          held.clear()
+          leaveLiveStage('片场已断线，请重新进入')
+        }
         errorMessage.value = formatError(err)
       },
     })
     renegotiations.value = activePeer.renegotiationCount
     pcGeneration.value = activePeer.pcGeneration
     startStatusPoll()
-    statusNotice.value = 'L1 5090 实时影棚已就绪（1920x1080 单流 WebRTC + vf-stage-control 同轴卷轴通道已连接）。'
+    statusNotice.value = '实时片场已连接。'
   } catch (cause) {
     errorMessage.value = formatError(cause)
     statusNotice.value = ''
@@ -667,7 +684,8 @@ function stopReplayPoll() {
 }
 
 async function closeLiveStageManually() {
-  if (!session.value || busy.value) return
+  if (!session.value || busy.value || seatRole.value !== 'director') return
+  if (session.value.hold && !window.confirm('确定取消保持并关闭片场吗？')) return
   busy.value = true
   errorMessage.value = ''
   const targetSessionId = session.value.stage_session_id
@@ -680,12 +698,13 @@ async function closeLiveStageManually() {
       idempotency_key: makeIdempotencyKey('close'),
       stage_session_id: targetSessionId,
       reason: 'manual_user_close',
+      release_hold: true,
     })
     session.value = null
     stopStatusPoll()
     writeStoredSession(storage, null, projectId.value, revision.value)
     tier.value = 'L0'
-    statusNotice.value = 'L1 5090 实时影棚已手动关闭，正在回收 UE5 + Wine/wineserver 双 GPU 上下文并释放物理卡租约至 0 MiB。'
+    statusNotice.value = '正在关闭片场并释放显卡。'
   } catch (cause) {
     errorMessage.value = formatError(cause)
   } finally {
@@ -722,7 +741,7 @@ const held = new Set<string>()
 let dx = 0, dy = 0, seq = Date.now() * 1000, lastTouch = 0
 function walk(stop = false) {
   if (stop) held.clear()
-  if (seatRole.value !== 'director' || tier.value !== 'L1' || !activePeer) return
+  if (seatRole.value !== 'director' || tier.value !== 'L1' || !activePeer) { held.clear(); dx = dy = 0; return }
   if (!activePeer.walk([...held], dx, dy, ++seq, seatGeneration.value)) {
     held.clear()
     statusNotice.value = '片场连接已断开，请重新进入'
@@ -734,7 +753,7 @@ function walk(stop = false) {
 }
 function key(event: KeyboardEvent) {
   if (seatRole.value !== 'director' || tier.value !== 'L1' || event.ctrlKey || event.metaKey || event.altKey) return
-  if (event.target instanceof HTMLElement && event.target.matches('input,textarea,select,[contenteditable]')) return
+  if (event.type === "keydown" && event.target instanceof HTMLElement && event.target.matches('input,textarea,select,[contenteditable]')) return
   const k = event.key.toLowerCase()
   if (['[',']'].includes(k) && event.type === 'keydown' && !event.repeat) {
     const ids = rigCameraIds.value
@@ -745,7 +764,7 @@ function key(event: KeyboardEvent) {
   else held.add(k)
 }
 function drag(e: PointerEvent) {
-  if (e.buttons === 1) { dx += e.movementX * .15; dy += e.movementY * .15 }
+  if (seatRole.value === "director" && e.buttons === 1) { dx += e.movementX * .15; dy += e.movementY * .15 }
 }
 function stopWalk() { walk(true) }
 let timer = 0
@@ -793,15 +812,15 @@ onBeforeUnmount(() => {
           {{ seatRole === 'director' ? '当前席位：导演主控席（可拖 split_x）' : '当前席位：只读观察席（禁写 split_x）' }}
         </span>
         <button
-          v-if="session && session.state !== 'closed'"
+          v-if="session && seatRole === 'director' && session.state !== 'closed'"
           type="button"
           class="btn"
           :disabled="busy"
           @click="closeLiveStageManually"
         >
-          关闭 L1 并释放显存
+          {{ session.hold ? '取消保持并关闭' : '关闭片场' }}
         </button>
-        <button type="button" class="btn" @click="router.push(backRoute)">返回资产详情</button>
+        <button type="button" class="btn" @click="router.push(backRoute)">{{ assetId ? '返回资产详情' : '返回场景' }}</button>
       </div>
     </header>
 
@@ -862,12 +881,12 @@ onBeforeUnmount(() => {
           @pointerup="onDividerPointerUp"
           @pointercancel="onDividerPointerUp"
         >
-          <div style="position:absolute;z-index:3;top:12px;left:12px;padding:6px 10px;background:#101916db;color:white;border-radius:8px;pointer-events:none">
-            {{ enhMode === 'off' ? 'UE5 原生' : 'UE5 + DLSS 5' }} · {{ seatRole === 'director' ? 'WASD 行走 · Shift 加速 · 拖动转头 · [ ] 切机位' : '只读' }}{{ collision === false ? ' · 可穿墙' : '' }}
+          <div style="position:absolute;z-index:3;bottom:12px;left:12px;padding:6px 10px;background:#101916db;color:white;border-radius:8px;pointer-events:none">
+            {{ effectiveMode === 'off' ? 'UE5 原生' : 'UE5 + DLSS 5' }} · {{ seatRole === 'director' ? 'WASD 行走 · Shift 加速 · 拖动转头 · [ ] 切机位' : '只读' }}{{ collision === false ? ' · 可穿墙' : '' }}
           </div>
           <video @pointermove="drag" ref="videoEl" class="ls-video" autoplay playsinline muted />
           <span class="ls-corner-tag left">
-            {{ effectiveMode === 'on' ? '整帧实时 DLSS 5 (honest_tench)' : '左：原生 UE5.5.4 Lumen (TSR 100%)' }}
+            {{ effectiveMode === 'on' ? '整幅增强' : effectiveMode === 'split' ? '左侧原生画面' : '原生画面' }}
             <template v-if="historyResetPulse"> · HistoryReset=1 已下发</template>
           </span>
           <span class="ls-corner-tag right">

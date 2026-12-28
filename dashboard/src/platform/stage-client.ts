@@ -7,6 +7,7 @@ export type EnhancerTransport = 'e0' | 'e1' | 'e2'
 export type LookReproducibility = 'l2_raw_cycles' | 'l2_cycles_plus_dlss5'
 
 export const STAGE_ACTION_ROUTES = {
+  'stage.list': '/api/v1/world/stage/list',
   'stage.open': '/api/v1/world/stage/open',
   'stage.status': '/api/v1/world/stage/status',
   'stage.control_light': '/api/v1/world/stage/control_light',
@@ -73,6 +74,8 @@ export interface StageRTCConfig {
 }
 
 export interface StageSessionView {
+  collision?: boolean
+  hold?: { hold_until?: string }
   stage_session_id: string
   project_id: string
   set_revision_id: string
@@ -497,6 +500,10 @@ export function createStageClient(sdk: AppSDK) {
       pc.addTransceiver?.('video', { direction: 'recvonly' })
       dataChannel = pc.createDataChannel('vf-stage-control', { ordered: true })
       splitController.attachChannel(dataChannel)
+      dataChannel.onclose = () => {
+        if (!peerClosed && !disposed && myScopeEpoch === scopeEpoch)
+          options.onChannelError?.(new StageRequestError('STAGE_DISCONNECTED', 503, '片场已断线，请重新进入'))
+      }
 
       pc.ontrack = event => {
         if (peerClosed || disposed || myScopeEpoch !== scopeEpoch) return

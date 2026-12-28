@@ -145,7 +145,8 @@ test('stage.open explains a code-only Studio runtime conflict', async () => {
 })
 
 test('stage client exposes exact 14 stage routes, blocks spoofed identity, and rejects internal :30010 payload leaks', async () => {
-  assert.equal(Object.keys(STAGE_ACTION_ROUTES).length, 14)
+  assert.equal(Object.keys(STAGE_ACTION_ROUTES).length, 15)
+  assert.equal(STAGE_ACTION_ROUTES["stage.list"], "/api/v1/world/stage/list")
   assert.equal(STAGE_ACTION_ROUTES['stage.enhancer.set'], '/api/v1/world/stage/enhancer/set')
   assert.equal(STAGE_ACTION_ROUTES['stage.backdrop'], '/api/v1/world/stage/backdrop')
   assert.equal(STAGE_ACTION_ROUTES['stage.replay_status'], '/api/v1/world/stage/replay_status')
