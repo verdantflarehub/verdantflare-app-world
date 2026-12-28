@@ -320,7 +320,8 @@ async function openLiveStage() {
         if (err.code === 'STAGE_DISCONNECTED') {
           held.clear()
           disconnected.value = true
-          leaveLiveStage('片场已断线，请重新进入')
+          leaveLiveStage('片场仍在运行时，可以从原来的位置继续。')
+          return
         }
         errorMessage.value = formatError(err)
       },
@@ -670,7 +671,7 @@ const telemetry = ref<StageTelemetry>()
 const confirmClose = ref(false)
 const live = computed(() => session.value?.state === 'streaming' && !disconnected.value)
 const canDrive = computed(() => live.value && seatRole.value === 'director')
-const stateText = computed(() => disconnected.value ? '已断线' : live.value ? '运行中' : session.value?.state === 'sealing' ? '正在关闭' : errorMessage.value ? '启动失败' : busy.value ? '准备中' : '未运行')
+const stateText = computed(() => errorMessage.value.includes('已开满') ? '片场已开满' : disconnected.value ? '已断线' : live.value ? '运行中' : session.value?.state === 'sealing' ? '正在关闭' : errorMessage.value ? '启动失败' : busy.value ? '准备中' : '未运行')
 const modes = [{ id: 'off', label: '关闭' }, { id: 'on', label: '开启' }, { id: 'split', label: '左右对比' }] as const
 const lightId = ref('')
 const baseIntensity: Record<string, number> = Object.create(null)
@@ -712,7 +713,7 @@ async function fullscreen() {
 <template>
   <main class="stage-page">
     <nav class="trail"><button @click="router.push('/scene')">数字世界</button> / <button @click="router.push(backRoute)">场景</button> / 实时片场</nav>
-    <header>
+    <div class="stage-head">
       <div class="summary">
         <h1>{{ sceneName || '暂无' }}</h1>
         <span class="flag" :class="{ live }">{{ stateText }}</span>
@@ -726,10 +727,10 @@ async function fullscreen() {
         <button v-if="live" @click="fullscreen">全屏</button>
         <button v-if="live" :disabled="!canDrive || busy" @click="confirmClose = true">关闭片场</button>
       </div>
-    </header>
+    </div>
     <p v-if="errorMessage && live" role="alert">{{ errorMessage }}</p>
     <div class="layout">
-      <div class="screen" ref="viewportEl" tabindex="0" aria-label="片场画面" @pointermove="onDividerPointerMove" @pointerup="onDividerPointerUp" @pointercancel="onDividerPointerUp">
+      <div class="screen" :class="{ live }" ref="viewportEl" tabindex="0" aria-label="片场画面" @pointermove="onDividerPointerMove" @pointerup="onDividerPointerUp" @pointercancel="onDividerPointerUp">
         <video v-show="live" ref="videoEl" autoplay playsinline muted @pointermove="drag" />
         <template v-if="live">
           <div class="badge">{{ effectiveMode === 'off' ? 'UE5 原生' : effectiveMode === 'split' ? '左侧 UE5 原生' : 'UE5 + DLSS 5' }}</div>
@@ -748,6 +749,7 @@ async function fullscreen() {
           <button v-if="busy && session && seatRole === 'director' && session.state !== 'sealing'" @click="confirmClose = true">取消</button>
         </div>
       </div>
+      <small v-if="live && (!canDrive || collision === false)" class="phone-help">{{ !canDrive ? '你可以观看，不能操作片场。' : '此片场可穿墙' }}</small>
       <aside>
         <section>
           <h2>DLSS 5</h2>
@@ -789,11 +791,12 @@ async function fullscreen() {
 </template>
 
 <style scoped>
+.phone-help{display:none}
 .stage-page {padding:18px 24px; color:var(--ink); font-size:13px; --edge:var(--line,#d4dcd9); --teal:#006b63; --surface:var(--panel,#fff)}
-.trail,.summary,header,.actions,.keys {display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+.trail,.summary,.stage-head,.actions,.keys {display:flex;align-items:center;flex-wrap:wrap;gap:10px}
 .trail {font-size:12px;color:var(--muted);margin-bottom:22px}
 .trail button {border:0;padding:0;background:none}
-header {justify-content:space-between;margin:6px 0 12px}
+.stage-head {justify-content:space-between;margin:6px 0 12px}
 h1,h2,p {margin:0}
 h1 {font-size:22px;overflow-wrap:anywhere}
 h2 {font-size:14px;font-weight:600}
@@ -829,5 +832,16 @@ output {float:right}
 .fault,[role=alert] {padding:10px;color:#815108;background:#fff3d8;border-radius:8px;line-height:1.6}
 .veil {position:fixed;inset:0;background:#00171250;display:flex;justify-content:flex-end;z-index:10}
 .veil section {background:var(--surface);padding:24px;align-content:start;gap:18px;max-width:390px}
-@media(max-width:900px){.layout{grid-template-columns:minmax(0,1fr)}.stage-page{padding:12px}.actions{gap:6px}.actions button{padding:7px 9px}.keys{font-size:10px;gap:5px;left:6px;bottom:6px;padding:6px}.summary{gap:7px}.badge{font-size:11px}}
+@media(max-width:1180px){
+ .layout{grid-template-columns:minmax(0,1fr)}
+ aside{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 24px}
+}
+@media(max-width:680px){
+ aside{grid-template-columns:minmax(0,1fr)}
+ .screen:not(.live){aspect-ratio:auto;min-height:300px}
+ .keys{display:none}
+ .phone-help{display:block}
+ .summary {flex-wrap:wrap}
+}
+@media(max-width:900px){.stage-page{padding:12px}.actions{gap:6px}.actions button{padding:7px 9px}.keys{font-size:10px;gap:5px;left:6px;bottom:6px;padding:6px}.summary{gap:7px}.badge{font-size:11px}}
 </style>
