@@ -48,7 +48,7 @@ interface ListResponse {
 }
 
 const { appSDK } = useHost()
-const activeTab = ref<'tasks' | 'models' | 'mcp'>('tasks')
+const activeTab = ref<'tasks' | 'instances' | 'models' | 'mcp'>('tasks')
 const viewMode = ref<'gallery' | 'table'>('gallery')
 const selectedProject = ref<string>(appSDK.context.get().projectId || 'all')
 const selectedStatus = ref<string>('all')
@@ -233,6 +233,7 @@ const mcpTools = [
 ]
 
 const breadcrumbLabel = computed(() => {
+  if (activeTab.value === 'instances') return '实例'
   if (activeTab.value === 'models') return '模型'
   if (activeTab.value === 'mcp') return 'MCP'
   return '任务'
@@ -466,6 +467,54 @@ async function openOperator(appId?: string | null) {
 watch([selectedProject, selectedStatus, selectedRoute, searchQuery], () => {
   void refresh()
 })
+interface StageInstance {
+  session_id: string
+  project_id: string
+  set_revision_id: string
+  state: string
+  gpu_uuids?: string[]
+  hold_until?: string
+  can_enter: boolean
+  can_close: boolean
+}
+interface StageList { items: StageInstance[]; capacity: number; occupied: number }
+const instances = ref<StageList>()
+const instanceQuery = ref('')
+const instanceFilter = ref('')
+const instanceError = ref('')
+const instanceBusy = ref(false)
+const label = (row: StageInstance) => row.state === 'streaming' ? '运行中' : row.state === 'sealing' ? '正在关闭' : row.state === 'failed' ? '启动失败' : '准备中'
+const visibleStages = computed(() => instances.value?.items.filter(row =>
+  (!instanceFilter.value || instanceFilter.value === label(row)) &&
+  row.set_revision_id.includes(instanceQuery.value.trim())) ?? [])
+async function loadStages() {
+  if (instanceBusy.value) return
+  instanceBusy.value = true
+  instanceError.value = ''
+  try {
+    const response = await appSDK.app.request({ method: 'POST', path: '/api/v1/world/stage/list', body: {} })
+    if (response.status !== 200) throw new Error(response.status === 403 ? '没有查看片场的权限' : '读取实例失败，请刷新重试')
+    instances.value = response.data as unknown as StageList
+  } catch (e) {
+    instances.value = undefined
+    instanceError.value = e instanceof Error ? e.message : '读取实例失败'
+  } finally { instanceBusy.value = false }
+}
+watch(activeTab, tab => { if (tab === 'instances') void loadStages() })
+async function enterStage(row?: StageInstance) {
+  const path = row ? '/live-stage?' + new URLSearchParams({ project: row.project_id, version: row.set_revision_id, session: row.session_id }) : '/scene'
+  try { await appSDK.capabilities.call('navigation.openApp', { appId: 'world', path }) }
+  catch { instanceError.value = '无法打开数字世界，请检查应用权限' }
+}
+async function closeStage(row: StageInstance) {
+  if (!row.can_close || instanceBusy.value) return
+  instanceBusy.value = true
+  try {
+    await request('stage/close', { stage_session_id: row.session_id, reason: 'manual_user_close', idempotency_key: crypto.randomUUID() })
+  } catch { instanceError.value = '关闭失败，请刷新核对席位和片场状态'; return }
+  finally { instanceBusy.value = false }
+  await loadStages()
+}
 </script>
 
 <template>
@@ -483,10 +532,11 @@ watch([selectedProject, selectedStatus, selectedRoute, searchQuery], () => {
     <div class="vmp-tabs-bar">
       <nav class="vmp-tabs" aria-label="World MCP 页签">
         <button type="button" class="vmp-tab" :class="{ active: activeTab === 'tasks' }" @click="activeTab = 'tasks'">任务</button>
+        <button type="button" class="vmp-tab" :class="{ active: activeTab === 'instances' }" @click="activeTab = 'instances'">实例</button>
         <button type="button" class="vmp-tab" :class="{ active: activeTab === 'models' }" @click="activeTab = 'models'">模型</button>
         <button type="button" class="vmp-tab" :class="{ active: activeTab === 'mcp' }" @click="activeTab = 'mcp'">MCP</button>
       </nav>
-      <button type="button" class="vmp-refresh-pill" :disabled="loading" @click="refresh">
+      <button type="button" class="vmp-refresh-pill" :disabled="activeTab === 'instances' ? instanceBusy : loading" @click="activeTab === 'instances' ? loadStages() : refresh()" >
         {{ loading ? '同步中…' : '刷新数据' }}
       </button>
     </div>
@@ -716,6 +766,26 @@ watch([selectedProject, selectedStatus, selectedRoute, searchQuery], () => {
     </section>
 
     <!-- 02. 模型 Tab (按 Video MCP 模型目录布局) -->
+    <section v-else-if="activeTab === 'instances'" class="vmp-section st-list">
+      <header>
+        <strong v-if="instances">已开 {{ instances.occupied }} / {{ instances.capacity }} {{ instances.occupied >= instances.capacity ? ' · 已开满' : '' }}</strong>
+        <input v-model="instanceQuery" placeholder="搜索来源修订" aria-label="搜索来源修订">
+        <select v-model="instanceFilter" aria-label="筛选状态"><option value="">全部状态</option><option v-for="s in ['准备中','运行中','正在关闭','启动失败']" :key="s">{{ s }}</option></select>
+      </header>
+      <p v-if="instanceError" role="alert">{{ instanceError }}</p>
+      <p v-if="instanceBusy" role="status">正在读取实例…</p>
+      <template v-else-if="instances">
+        <p v-if="!instances.occupied">没有正在运行的片场。<button class="btn" @click="enterStage()">去场景挑选</button></p>
+        <article v-for="row in visibleStages" :key="row.session_id">
+          <div><strong>UE5 片场 · {{ row.set_revision_id.slice(0, 8) }}</strong><p>{{ label(row) }} · {{ row.gpu_uuids?.length ? 'GPU ' + row.gpu_uuids[0].slice(-8) : '等待显卡' }}</p>
+            <small v-if="row.hold_until">保持到 {{ new Date(row.hold_until).toLocaleString() }}</small></div>
+          <button v-if="row.can_enter" class="btn primary" @click="enterStage(row)">进入</button>
+          <button v-if="row.can_close" class="btn" @click="closeStage(row)">{{ row.can_enter ? '关闭' : '取消' }}</button>
+        </article>
+        <article v-if="instances.occupied > instances.items.length && !instanceQuery && !instanceFilter">其他项目的片场 × {{ instances.occupied - instances.items.length }}</article>
+        <p v-else-if="instances.occupied && !visibleStages.length">没有符合条件的实例</p>
+      </template>
+    </section>
     <section v-else-if="activeTab === 'models'" class="vmp-section">
       <div class="vmp-meta-lines">
         <p>任务状态同步：{{ lastSync || '—' }} · 数据按当前筛选统计。</p>
@@ -1652,4 +1722,12 @@ body[data-theme=light] .vmp-head :is(.vmp-breadcrumb, .vmp-bc-cur, .vmp-subtitle
   .vmp-toolbar-right { margin-left: 0; }
   .vmp-compare-grid { grid-template-columns: 1fr; }
 }
+</style>
+
+<style scoped>
+.st-list header,.st-list article { display:flex; align-items:center; gap:14px; flex-wrap:wrap; padding:18px; border-bottom:1px solid var(--line,#dfe5e3); }
+.st-list header strong,.st-list article div { margin-right:auto }
+.st-list p { margin:10px 0; line-height:1.6 }
+.st-list input,.st-list select,.st-list button { border:1px solid var(--line,#ccd6d1); border-radius:8px; padding:8px 14px; color:inherit; background:transparent }
+.st-list .primary { background:#176a52; color:white }
 </style>

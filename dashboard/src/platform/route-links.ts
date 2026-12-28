@@ -46,7 +46,7 @@ export function canonicalRoute(domain: Domain, path: string): string {
   } else {
     const reviewDetail = /^\/scene\/[0-9a-f-]{36}\/versions\/[0-9a-f-]{36}\/review$/.test(url.pathname) && url.pathname.split('/').filter(Boolean).filter((_,i)=>i===1||i===3).every(v=>uuid.test(v))
     const stageDetail = /^\/scene\/[0-9a-f-]{36}\/versions\/[0-9a-f-]{36}\/stage$/.test(url.pathname) && url.pathname.split('/').filter(Boolean).filter((_,i)=>i===1||i===3).every(v=>uuid.test(v))
-    const liveStageQuery = url.pathname === '/live-stage' && uuid.test(url.searchParams.get('asset') || '') && uuid.test(url.searchParams.get('version') || '')
+    const liveStageQuery = url.pathname === '/live-stage' && (uuid.test(url.searchParams.get('asset') || '') || (uuid.test(url.searchParams.get('project') || '') && /^[a-zA-Z0-9_-]{1,128}$/.test(url.searchParams.get('session') || ''))) && uuid.test(url.searchParams.get('version') || '')
     const collectionDetail = url.pathname.startsWith('/collections/') && uuid.test(url.pathname.slice('/collections/'.length))
     const resultDetail = resultPath.test(url.pathname)
     const referenceDetail = /^\/(pose|costume|shot)\/asset\/[0-9a-f-]{36}$/.test(url.pathname) && uuid.test(url.pathname.split('/')[3]) && uuid.test(url.searchParams.get('version') || '')

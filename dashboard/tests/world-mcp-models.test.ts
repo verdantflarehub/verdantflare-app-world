@@ -8,7 +8,7 @@ const vuePath = join(import.meta.dirname, '..', 'src', 'pages', 'ReconstructJobs
 test('World MCP ReconstructJobsPage preserves tasks default tab, maps all 4 local operators to navigation.openApp, omits non-operator buttons, and adds zero Pod counters', () => {
   const src = readFileSync(vuePath, 'utf8')
 
-  assert.match(src, /const activeTab = ref<'tasks' \| 'models' \| 'mcp'>\('tasks'\)/)
+  assert.match(src, /const activeTab = ref<'tasks' \| 'instances' \| 'models' \| 'mcp'>\('tasks'\)/)
 
   const expectedOperators: Array<[string, string]> = [
     ['HY-WorldMirror-2.0', 'world-mirror'],
