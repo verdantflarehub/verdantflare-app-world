@@ -769,13 +769,23 @@ async function closeStage(row: StageInstance) {
       </div>
     </section>
 
-    <!-- 02. 模型 Tab (按 Video MCP 模型目录布局) -->
+    <!-- 实例 -->
     <section v-else-if="activeTab === 'instances'" class="vmp-section st-list">
+      <p>正在占用显卡的 UE5 片场。用完请关闭，显卡才会让出来。</p>
       <header>
-        <strong v-if="instances">已开 {{ instances.occupied }} / {{ instances.capacity }} {{ instances.occupied >= instances.capacity ? ' · 已开满' : '' }}</strong>
-        <input v-model="instanceQuery" placeholder="搜索来源修订" aria-label="搜索来源修订">
-        <select v-model="instanceFilter" aria-label="筛选状态"><option value="">全部状态</option><option v-for="s in ['准备中','运行中','正在关闭','启动失败']" :key="s">{{ s }}</option></select>
+        <label>来源修订<input v-model="instanceQuery" placeholder="搜索片场修订" type="search"></label>
+        <div v-if="instances" class="st-capacity" role="status">
+          <strong><i v-for="n in instances.capacity" :key="n" :class="{used: n <= instances.occupied}"></i> 已开 {{ instances.occupied }} / {{ instances.capacity }}</strong>
+          <small>{{ instances.occupied >= instances.capacity ? '已开满' : '还能开 ' + (instances.capacity - instances.occupied) + ' 个' }}</small>
+        </div>
       </header>
+      <nav class="st-filters" aria-label="筛选状态">
+        <button v-for="s in ['', '运行中','准备中','正在关闭','启动失败']" :key="s"
+          :aria-pressed="instanceFilter === s" @click="instanceFilter = s">
+          {{ s || '全部状态' }}
+          <span v-if="s && instances">{{ instances.items.filter(row => !dismissed.has(row.session_id) && label(row) === s).length }}</span>
+        </button>
+      </nav>
       <p v-if="instanceError" role="alert">{{ instanceError }}</p>
       <p v-if="instanceBusy" role="status">正在读取实例…</p>
       <template v-else-if="instances">
@@ -1735,7 +1745,17 @@ body[data-theme=light] .vmp-head :is(.vmp-breadcrumb, .vmp-bc-cur, .vmp-subtitle
 
 <style scoped>
 .st-list header,.st-list article { display:flex; align-items:center; gap:14px; flex-wrap:wrap; padding:18px; border-bottom:1px solid var(--line,#dfe5e3); }
-.st-list header strong,.st-list article div { margin-right:auto }
+.st-list article div { margin-right:auto }
+.st-list header { justify-content:space-between; padding:6px 0; border:0 }
+.st-list label,.st-capacity {display:grid; gap:7px}
+.st-list label {width:min(360px,100%)}
+.st-capacity {text-align:right}
+.st-capacity i {display:inline-block;width:15px;height:8px;border-radius:3px;border:1px solid #82938e;margin-right:3px}
+.st-capacity i.used {background:#006d62;border-color:#006d62}
+.st-list .st-filters {display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 18px}
+.st-list .st-filters button {border-radius:30px;cursor:pointer}
+.st-list .st-filters [aria-pressed=true] {background:#ddf6f2;color:#005c58;border-color:#19817a}
+.st-list article {border:1px solid var(--line,#ccd6d1);border-radius:12px;margin:10px 0}
 .st-list p { margin:10px 0; line-height:1.6 }
 .st-list input,.st-list select,.st-list button { border:1px solid var(--line,#ccd6d1); border-radius:8px; padding:8px 14px; color:inherit; background:transparent }
 .st-list .primary { background:#176a52; color:white }
