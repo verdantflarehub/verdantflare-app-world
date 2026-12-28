@@ -734,6 +734,36 @@ func (s *Service) WorldList(ctx context.Context, p Principal, r WorldListRequest
 // listPreview picks the catalog card image from the head version's own files:
 // a declared thumbnail first, otherwise the first raster image. Assets without
 // images keep the type placeholder; no preview is derived from other versions.
+// StageScene resolves a fixed projection only when the caller can read that
+// asset. A source revision can publish multiple assets: never guess between them.
+func StageScene(ctx context.Context, q queryer, p Principal, project, revision, hint string) (WorldListItem, error) {
+	var result WorldListItem
+	if !p.Valid() || !ValidID(project) || !ValidID(revision) || hint != "" && !ValidID(hint) {
+		return result, ErrForbidden
+	}
+	var files []byte
+	err := q.QueryRow(ctx, `WITH visible AS (
+ SELECT DISTINCT ON (v.asset_id) v.asset_id,v.version_id,v.manifest_json
+ FROM studio.world_asset_versions v
+ WHERE v.organization_id=$1 AND v.source_project_id=$3 AND v.source_revision_id=$4
+ AND (NULLIF($5,'')::uuid IS NULL OR v.asset_id=NULLIF($5,'')::uuid)
+ AND v.manifest_json->>'asset_type' IN ('scene','location','environment','lighting')
+ AND EXISTS(SELECT 1 FROM studio.world_asset_grants g WHERE g.organization_id=v.organization_id AND g.asset_id=v.asset_id
+ AND (g.subject_id=$2 OR (g.subject_id=$1 AND g.role='reader')))
+ ORDER BY v.asset_id,v.created_at DESC,v.version_id DESC LIMIT 2)
+ SELECT asset_id::text,version_id::text,manifest_json->>'name',manifest_json->'files'
+ FROM visible WHERE (SELECT count(*) FROM visible)=1`, p.OrganizationID, p.SubjectID, project, revision, hint).Scan(&result.AssetID, &result.HeadVersionID, &result.Name, &files)
+	if err != nil {
+		return WorldListItem{}, err
+	}
+	var manifestFiles []File
+	if err = json.Unmarshal(files, &manifestFiles); err != nil {
+		return WorldListItem{}, err
+	}
+	result.Preview = listPreview(manifestFiles, "")
+	return result, nil
+}
+
 func listPreview(files []File, hint string) *File {
 	if hint != "" {
 		for i := range files {

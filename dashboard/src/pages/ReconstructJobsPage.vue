@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useHost } from '../platform/host'
+import { useRoute } from 'vue-router'
+import { read, useHost } from '../platform/host'
+import { assetFileURL } from '../platform/asset-media'
+import type { AssetFile } from '../platform/world-model'
 import { buildWorldViewerOpenTarget } from '../platform/set-viewer-entry'
 
 interface JobFile {
@@ -468,6 +471,14 @@ watch([selectedProject, selectedStatus, selectedRoute, searchQuery], () => {
   void refresh()
 })
 interface StageInstance {
+  name?: string
+  asset_id?: string
+  asset_version_id?: string
+  preview?: AssetFile
+  cover?: string
+  fps?: number
+  progress?: string
+  vram_mib?: number
   session_id: string
   project_id: string
   set_revision_id: string
@@ -489,7 +500,34 @@ const instanceBusy = ref(false)
 const label = (row: StageInstance) => row.state === 'streaming' ? '运行中' : row.state === 'sealing' ? '正在关闭' : row.state === 'failed' ? '启动失败' : '准备中'
 const visibleStages = computed(() => instances.value?.items.filter(row => !dismissed.value.has(row.session_id) &&
   (!instanceFilter.value || instanceFilter.value === label(row)) &&
-  row.set_revision_id.includes(instanceQuery.value.trim())) ?? [])
+  (row.name || '暂无').toLowerCase().includes(instanceQuery.value.trim().toLowerCase())) ?? [])
+const showHidden = computed(() => instances.value?.hidden && !instanceQuery.value.trim() && ['', '运行中'].includes(instanceFilter.value))
+function countStages(state: string) {
+  const count = instances.value?.items.filter(row => !dismissed.value.has(row.session_id) && label(row) === state).length || 0
+  return count + (state === '运行中' ? instances.value?.hidden || 0 : 0)
+}
+function stageNote(row: StageInstance) {
+  if (row.state === 'failed') {
+    const reasons: Record<string, string> = { gpu_uuid_mismatch:'显卡分配异常', lease_rejected:'未能申请显卡', runtime_exited:'片场已停止', warm_rejected:'未能启动片场' }
+    return reasons[row.reason || ''] || '片场未能启动'
+  }
+  if (row.hold_until) return '保持到 ' + new Date(row.hold_until).toLocaleString()
+  if (row.state === 'streaming') return row.can_close ? '闲置后自动关闭' : '你可以观看此片场'
+  if (row.state === 'sealing') return '正在释放显卡'
+  return row.progress || '正在准备片场'
+}
+async function loadStageCover(row: StageInstance) {
+  if (!row.preview || !row.asset_id || !row.asset_version_id) return
+  try {
+    row.cover = await assetFileURL(read, { asset_id: row.asset_id, asset_version_id: row.asset_version_id }, row.preview)
+  } catch { row.cover = undefined }
+}
+async function openScene(row: StageInstance) {
+  if (!row.asset_id || !row.asset_version_id) return
+  const path = '/scene?' + new URLSearchParams({ asset:row.asset_id, version:row.asset_version_id })
+  try { await appSDK.capabilities.call('navigation.openApp', { appId:'world', path }) }
+  catch { instanceError.value = '暂时无法打开场景详情' }
+}
 async function loadStages() {
   if (instanceBusy.value) return
   instanceBusy.value = true
@@ -498,20 +536,26 @@ async function loadStages() {
     const response = await appSDK.app.request({ method: 'POST', path: '/api/v1/world/stage/list', body: {} })
     if (response.status !== 200) throw new Error(response.status === 403 ? '没有查看片场的权限' : '读取实例失败，请刷新重试')
     instances.value = response.data as unknown as StageList
+    for (const item of instances.value.items) void loadStageCover(item)
   } catch (e) {
     instances.value = undefined
     instanceError.value = e instanceof Error ? e.message : '读取实例失败'
   } finally { instanceBusy.value = false }
 }
 watch(activeTab, tab => { if (tab === 'instances') void loadStages() })
+const instanceRoute = useRoute()
+watch(() => instanceRoute.query.tab, tab => {
+  if (tab === 'instances') activeTab.value = 'instances'
+}, { immediate:true })
 async function enterStage(row?: StageInstance) {
-  const path = row ? '/live-stage?' + new URLSearchParams({ project: row.project_id, version: row.set_revision_id, ...(row.can_retry ? { enter: "1" } : { session: row.session_id }) }) : '/scene'
+  const path = row ? '/live-stage?' + new URLSearchParams({ project: row.project_id, version: row.asset_version_id || row.set_revision_id,
+    revision: row.set_revision_id, ...(row.asset_id ? { asset: row.asset_id } : {}), ...(row.can_retry ? { enter: "1" } : { session: row.session_id }) }) : '/scene'
   try { await appSDK.capabilities.call('navigation.openApp', { appId: 'world', path }) }
   catch { instanceError.value = '无法打开数字世界，请检查应用权限' }
 }
 async function closeStage(row: StageInstance) {
   if (!row.can_close || instanceBusy.value) return
-  if (row.hold_until && !window.confirm('这个片场设置了保持时间。确定取消保持并关闭吗？')) return
+  if (!window.confirm(row.hold_until ? '这个片场设置了保持时间。确定取消保持并关闭吗？' : row.can_enter ? '关闭片场后，所有观看者都会断开连接。确定关闭吗？' : '确定取消启动片场吗？')) return
   instanceBusy.value = true
   try {
     await request('stage/close', { stage_session_id: row.session_id, reason: 'manual_user_close', release_hold: true, idempotency_key: crypto.randomUUID() })
@@ -773,7 +817,7 @@ async function closeStage(row: StageInstance) {
     <section v-else-if="activeTab === 'instances'" class="vmp-section st-list">
       <p>正在占用显卡的 UE5 片场。用完请关闭，显卡才会让出来。</p>
       <header>
-        <label>来源修订<input v-model="instanceQuery" placeholder="搜索片场修订" type="search"></label>
+        <label>片场名称<input v-model="instanceQuery" placeholder="搜索片场" type="search"></label>
         <div v-if="instances" class="st-capacity" role="status">
           <strong><i v-for="n in instances.capacity" :key="n" :class="{used: n <= instances.occupied}"></i> 已开 {{ instances.occupied }} / {{ instances.capacity }}</strong>
           <small>{{ instances.occupied >= instances.capacity ? '已开满' : '还能开 ' + (instances.capacity - instances.occupied) + ' 个' }}</small>
@@ -783,26 +827,43 @@ async function closeStage(row: StageInstance) {
         <button v-for="s in ['', '运行中','准备中','正在关闭','启动失败']" :key="s"
           :aria-pressed="instanceFilter === s" @click="instanceFilter = s">
           {{ s || '全部状态' }}
-          <span v-if="s && instances">{{ instances.items.filter(row => !dismissed.has(row.session_id) && label(row) === s).length }}</span>
+          <span v-if="s && instances">{{ countStages(s) }}</span>
         </button>
       </nav>
       <p v-if="instanceError" role="alert">{{ instanceError }}</p>
       <p v-if="instanceBusy" role="status">正在读取实例…</p>
       <template v-else-if="instances">
-        <p v-if="!instances.occupied && !visibleStages.length">没有正在运行的片场。<button class="btn" @click="enterStage()">去场景挑选</button></p>
+        <div v-if="!instances.occupied && !instances.items.some(row => !dismissed.has(row.session_id))" class="empty-stages">
+          <h3>没有正在运行的片场</h3><p>去数字世界的“场景”里挑一个，点“用 UE5 打开”。</p><button class="btn" @click="enterStage()">去场景</button>
+        </div>
         <article v-for="row in visibleStages" :key="row.session_id">
-          <div><strong>UE5 片场 · {{ row.set_revision_id.slice(0, 8) }}</strong><p>{{ label(row) }} · {{ row.state === 'failed' ? '未占用显卡' : row.gpu_uuids?.length ? 'GPU ' + row.gpu_uuids[0].slice(-8) : '等待显卡' }}</p>
-            <small v-if="row.hold_until">保持到 {{ new Date(row.hold_until).toLocaleString() }}</small></div>
-          <template v-if="row.state === 'failed'">
-            <span>{{ row.reason || '片场未能启动' }}</span>
-            <button v-if="row.can_retry" class="btn" @click="enterStage(row)">重试</button>
-            <button class="btn" @click="dismissed.add(row.session_id)">清除</button>
-          </template>
-          <button v-if="row.can_enter" class="btn primary" @click="enterStage(row)">进入</button>
-          <button v-if="row.can_close" class="btn" @click="closeStage(row)">{{ row.hold_until ? '取消保持并关闭' : row.can_enter ? '关闭' : '取消' }}</button>
+          <button class="cover" :disabled="!row.asset_id" :aria-label="'查看' + (row.name || '场景')" @click="openScene(row)">
+            <img v-if="row.cover" :src="row.cover" alt="" @error="row.cover = undefined"><span v-else>暂无</span>
+          </button>
+          <div class="st-name">
+            <button v-if="row.asset_id" class="scene-link" @click="openScene(row)">{{ row.name || '暂无' }}</button>
+            <strong v-else>{{ row.name || '暂无' }}</strong>
+            <span class="st-state" :data-state="row.state">{{ label(row) }}</span>
+            <p>{{ stageNote(row) }}</p>
+          </div>
+          <dl>
+            <div><dt>显卡</dt><dd>{{ row.gpu_uuids?.[0] ? 'GPU · ' + row.gpu_uuids[0].slice(-8) : '暂无' }}</dd></div>
+            <div><dt>显存</dt><dd>{{ row.vram_mib != null ? row.vram_mib + ' MiB' : '暂无' }}</dd></div>
+            <div><dt>帧率</dt><dd>{{ row.fps ? row.fps.toFixed(1) + ' 帧/秒' : '暂无' }}</dd></div>
+          </dl>
+          <div class="st-actions">
+            <template v-if="row.state === 'failed'">
+              <button :disabled="!row.can_retry" @click="enterStage(row)">重试</button>
+              <button @click="dismissed.add(row.session_id)">清除</button>
+            </template>
+            <template v-else-if="row.state !== 'sealing'">
+              <button :class="{primary:row.can_enter}" @click="enterStage(row)">{{ row.can_enter ? '进入片场' : '查看进度' }}</button>
+              <button :disabled="!row.can_close" @click="closeStage(row)">{{ row.can_enter ? '关闭' : '取消' }}</button>
+            </template>
+          </div>
         </article>
-        <article v-if="instances.hidden > 0 && !instanceQuery && !instanceFilter">其他项目的片场 × {{ instances.hidden }}</article>
-        <p v-else-if="instances.occupied && !visibleStages.length">没有符合条件的实例</p>
+        <article v-if="showHidden"><div class="cover"></div><div class="st-name"><strong>其他项目的片场</strong><span class="st-state" data-state="streaming">运行中</span><p>你没有查看权限</p></div></article>
+        <div v-else-if="!visibleStages.length && (instances.occupied || instances.items.some(row => !dismissed.has(row.session_id)))" class="empty-stages">没有符合条件的实例</div>
       </template>
     </section>
     <section v-else-if="activeTab === 'models'" class="vmp-section">
@@ -1745,7 +1806,7 @@ body[data-theme=light] .vmp-head :is(.vmp-breadcrumb, .vmp-bc-cur, .vmp-subtitle
 
 <style scoped>
 .st-list header,.st-list article { display:flex; align-items:center; gap:14px; flex-wrap:wrap; padding:18px; border-bottom:1px solid var(--line,#dfe5e3); }
-.st-list article div { margin-right:auto }
+
 .st-list header { justify-content:space-between; padding:6px 0; border:0 }
 .st-list label,.st-capacity {display:grid; gap:7px}
 .st-list label {width:min(360px,100%)}
@@ -1759,4 +1820,25 @@ body[data-theme=light] .vmp-head :is(.vmp-breadcrumb, .vmp-bc-cur, .vmp-subtitle
 .st-list p { margin:10px 0; line-height:1.6 }
 .st-list input,.st-list select,.st-list button { border:1px solid var(--line,#ccd6d1); border-radius:8px; padding:8px 14px; color:inherit; background:transparent }
 .st-list .primary { background:#176a52; color:white }
+.st-list article {display:grid;grid-template-columns:140px minmax(150px,1fr) minmax(280px,1fr) 185px;gap:18px;padding:12px}
+.st-list .cover {width:100%;padding:0;aspect-ratio:16/9;overflow:hidden;border-radius:8px;background:var(--line,#e4e8e7);display:grid;place-items:center}
+.cover img {width:100%;height:100%;object-fit:cover}
+.st-list .scene-link {border:0;font-size:16px;font-weight:600;padding:0;text-align:left;overflow-wrap:anywhere}
+.st-list .scene-link:hover {text-decoration:underline}
+.st-state {display:inline-block;font-size:12px;padding:3px 8px;border-radius:18px;background:#fff2d8;color:#754c10;margin-left:8px}
+.st-state[data-state=streaming] {background:#def4ed;color:#06665a}
+.st-state[data-state=failed] {background:#ffe8e5;color:#982e28}
+.st-list dl {display:grid;grid-template-columns:1.25fr 1fr 1fr;gap:8px;margin:0}
+.st-list dd {margin:6px 0 0;overflow-wrap:anywhere}
+.st-list dt,.st-name p {color:var(--muted);font-size:12px}
+.st-actions {display:flex;gap:8px;justify-content:flex-end}
+.st-list button:disabled{opacity:.55;cursor:default}
+.empty-stages {text-align:center;padding:38px 0}
+@media(max-width:980px){
+  .st-list article{grid-template-columns:100px minmax(0,1fr);gap:10px}
+  .st-list dl,.st-actions{grid-column:1/-1}
+  .st-actions{justify-content:flex-start}
+  .st-list .st-filters button{padding:6px 9px}
+  .st-list .st-capacity{display:flex;align-items:center;gap:12px}
+}
 </style>

@@ -49,7 +49,7 @@ async function mount() {
   const app = createApp({ render: () => h(RouterView) }).use(router)
   document.body.dataset.theme = sdk.theme.get()
   const initialPath = canonicalRoute('world', sdk.navigation.get().path)
-  await router.replace(isWorldMCP ? '/' : initialPath)
+  await router.replace(isWorldMCP && initialPath !== '/reconstruct-jobs?tab=instances' ? '/' : initialPath)
   await router.isReady()
   app.mount(root)
   let disposed = false, revision = sdk.navigation.get().revision

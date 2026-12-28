@@ -297,7 +297,7 @@ func stageFromEnv(pool *pgxpool.Pool, projects ProjectClient, artifacts Artifact
 		return nil, err
 	}
 	cp := &StageControlPlane{
-		Store: NewPostgresStageStore(pool), Projects: projects, Artifacts: artifacts,
+		SceneLookup: stageLookupFromPool(pool), Store: NewPostgresStageStore(pool), Projects: projects, Artifacts: artifacts,
 		Packages: ProjectStagePackageLoader{Projects: projects, Artifacts: artifacts},
 		Leases:   ctrl, Holds: ctrl, Engine: ctrl, Runtime: rt, Cooker: cooker,
 		BasePackage:  strings.TrimSpace(os.Getenv("WORLD_STAGE_BASE_PACKAGE")),
@@ -900,6 +900,9 @@ func (s *Server) stageOpen(ctx context.Context, auth Authority, decode func(any)
 		return nil, err
 	}
 	open := StageOpenRequest{ProjectID: req.ProjectID, SetRevisionID: req.SetRevisionID, IdempotencyKey: req.IdempotencyKey, IdleTimeoutSec: req.IdleTimeoutSec, HoldUntil: req.HoldUntil}
+	if world.ValidID(req.AssetID) {
+		open.AssetHint = req.AssetID
+	}
 	if req.InitialEnhancer != nil {
 		spec, err := req.InitialEnhancer.spec("initial_enhancer")
 		if err != nil {

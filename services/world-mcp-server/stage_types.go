@@ -250,6 +250,7 @@ type StageReclaimProgress struct {
 
 // StageControl is the JSON control document persisted with each session.
 type StageControl struct {
+	AssetHint         string                      `json:"asset_hint,omitempty"`
 	CandidateGPUUUIDs []string                    `json:"candidate_gpu_uuids,omitempty"`
 	WaitingGPU        bool                        `json:"waiting_gpu,omitempty"`
 	Collision         json.RawMessage             `json:"collision,omitempty"`

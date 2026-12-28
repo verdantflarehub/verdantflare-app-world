@@ -1,6 +1,19 @@
 package main
 
-import "context"
+import (
+	"context"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/verdantflarehub/verdantflare-app-world/internal/world"
+	"time"
+)
+
+type stageSceneLookup func(context.Context, Authority, StageSession) (world.WorldListItem, error)
+
+func stageLookupFromPool(db *pgxpool.Pool) stageSceneLookup {
+	return func(ctx context.Context, a Authority, s StageSession) (world.WorldListItem, error) {
+		return world.StageScene(ctx, db, world.Principal{OrganizationID: a.OrganizationID, SubjectID: a.UserID, RequestID: a.RequestID}, s.ProjectID, s.SetRevisionID, s.Control.AssetHint)
+	}
+}
 
 func (cp *StageControlPlane) list(ctx context.Context, a Authority) (any, error) {
 	sessions, e := cp.Store.ListActiveSessions(ctx)
@@ -24,6 +37,24 @@ func (cp *StageControlPlane) list(ctx context.Context, a Authority) (any, error)
 		}
 		write := cp.authorize(ctx, a, s.ProjectID, true) == nil
 		item := map[string]any{"session_id": s.SessionID, "project_id": s.ProjectID, "set_revision_id": s.SetRevisionID, "state": s.State, "created_at": s.CreatedAt, "runtime_slot": s.RuntimeSlot, "gpu_uuids": s.GPUUUIDs, "can_enter": s.State == StageStreaming, "can_close": write && s.State != StageSealing}
+		if cp.SceneLookup != nil {
+			if scene, err := cp.SceneLookup(ctx, a, s); err == nil {
+				item["name"] = scene.Name
+				item["asset_id"] = scene.AssetID
+				item["asset_version_id"] = scene.HeadVersionID
+				if scene.Preview != nil {
+					item["preview"] = scene.Preview
+				}
+			}
+		}
+		if rt := cp.target(s).Runtime; s.State == StageStreaming && rt != nil {
+			sample, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+			t, err := rt.Telemetry(sample)
+			cancel()
+			if err == nil && t.FPS > 0 {
+				item["fps"] = t.FPS
+			}
+		}
 		if progress := stageProgress(s); progress != "" {
 			item["progress"] = progress
 		}

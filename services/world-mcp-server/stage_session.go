@@ -65,6 +65,7 @@ type StageControlPlane struct {
 
 	Second            *StageControlPlane
 	GPUInventory      []string
+	SceneLookup       stageSceneLookup
 	Slot              string
 	BasePackage       string
 	CookInputDir      string
@@ -165,6 +166,7 @@ func (cp *StageControlPlane) authorize(ctx context.Context, auth Authority, proj
 
 // StageOpenRequest is the world.stage.open input.
 type StageOpenRequest struct {
+	AssetHint       string        `json:"-"`
 	ProjectID       string        `json:"project_id"`
 	SetRevisionID   string        `json:"set_revision_id"`
 	IdempotencyKey  string        `json:"idempotency_key"`
@@ -280,7 +282,7 @@ func (cp *StageControlPlane) Open(ctx context.Context, auth Authority, req Stage
 		SetRevisionID: req.SetRevisionID, IdempotencyKey: req.IdempotencyKey, InputDigest: digest, RequestedBy: auth.UserID,
 		RuntimeSlot: cp.slot(), State: StageQueued, Generation: 1, RunNonce: strings.ReplaceAll(uuid.NewString(), "-", ""),
 		GPUUUIDs: []string{}, SeatGeneration: 1, IdleTimeoutSec: idle, LastActivityAt: now,
-		Control: StageControl{
+		Control: StageControl{AssetHint: req.AssetHint,
 			Rig: StageRigSummary{RigSHA256: rig.RigSHA256, SceneGLBSHA256: rig.Backdrop.SceneGLB.SHA256, ManualEV100: rig.ColorPipeline.ManualEV100,
 				ViewTransform: rig.ColorPipeline.ViewTransform, WorkingSpace: rig.ColorPipeline.WorkingSpace, Lights: rig.Lights, Cameras: rig.Cameras},
 			Enhancer: EnhancerState{Spec: spec, ActiveMode: "off", WorkerGeneration: 1,

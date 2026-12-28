@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/verdantflarehub/verdantflare-app-world/internal/world"
 	"testing"
 )
 
@@ -230,5 +231,28 @@ func TestStageAdmissionQueue(t *testing.T) {
 			}
 			h.stepUntil(second.SessionID, 12, stateIs(StageStreaming))
 		})
+	}
+}
+
+func TestSceneProjectionRequiresProjectAccess(t *testing.T) {
+	h := newStageHarness(t)
+	h.streaming("list")
+	calls := 0
+	h.cp.SceneLookup = func(context.Context, Authority, StageSession) (world.WorldListItem, error) {
+		calls++
+		return world.WorldListItem{Name: "Studio", Preview: &world.File{ID: "cover"}}, nil
+	}
+	v, e := h.cp.list(context.Background(), h.auth)
+	if e != nil {
+		t.Fatal(e)
+	}
+	item := v.(map[string]any)["items"].([]map[string]any)[0]
+	if item["name"] != "Studio" || item["preview"] == nil || item["fps"] != float64(55) || item["progress"] != nil {
+		t.Fatal(item)
+	}
+	delete(h.projects.readable, h.org+"/"+h.project)
+	v, e = h.cp.list(context.Background(), h.auth)
+	if e != nil || calls != 1 || v.(map[string]any)["hidden"] != 1 {
+		t.Fatal(e, v)
 	}
 }
