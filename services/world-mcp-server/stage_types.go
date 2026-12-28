@@ -250,6 +250,7 @@ type StageReclaimProgress struct {
 
 // StageControl is the JSON control document persisted with each session.
 type StageControl struct {
+	Collision       json.RawMessage             `json:"collision,omitempty"`
 	Rig             StageRigSummary             `json:"rig"`
 	Enhancer        EnhancerState               `json:"enhancer"`
 	Seat            StageSeat                   `json:"seat"`

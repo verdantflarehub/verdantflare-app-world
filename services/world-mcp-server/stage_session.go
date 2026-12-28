@@ -299,6 +299,15 @@ func (cp *StageControlPlane) Open(ctx context.Context, auth Authority, req Stage
 	} else {
 		s.Control.BudgetMiB, _ = cp.stageBudget(ctx, configKey)
 	}
+	if size, link, e := src.Lstat("collision.json"); e == nil && !link && size > 0 && size <= 4<<20 {
+		if file, e := src.Open("collision.json"); e == nil {
+			raw, e := io.ReadAll(io.LimitReader(file, size+1))
+			file.Close()
+			if e == nil && int64(len(raw)) == size && json.Valid(raw) && bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
+				s.Control.Collision = raw
+			}
+		}
+	}
 	s.dual = cp.Second != nil
 	out, replayed, err := cp.Store.OpenSession(ctx, s)
 	if err != nil {

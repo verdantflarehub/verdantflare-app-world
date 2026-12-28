@@ -1300,7 +1300,7 @@ class LiveWebRTCManager:
                 def on_message(message: Any) -> None:
                     try:
                         doc = json.loads(message if isinstance(message, str) else message.decode("utf-8"))
-                        if (doc.get("type") or doc.get("op")) in {"split.set", "split_x"}:
+                        if (doc.get("type") or doc.get("op")) in {"split.set", "split_x", "walk"}:
                             on_split_msg(doc, channel)
                     except Exception as exc:
                         try:

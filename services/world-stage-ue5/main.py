@@ -31,6 +31,7 @@ from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from walk import Walk, move
 from stage_rc import StageRCError, StageRemoteControl
 from cook_runner import BASE_RELEASE_VERSION, StageRigCookError, run_incremental_dlc_cook, safe_package_subpath, verify_session_dlc
 from frame_bus_engine import EnhancerSpec, FrameBusCoordinator
@@ -289,6 +290,7 @@ class StartSessionRequest(BaseModel):
     manifest_sha256: str = Field(default="", max_length=64)
     director_user_id: str = Field(default="", max_length=128)
     initial_enhancer: dict[str, Any] | None = None
+    collision: dict[str, Any] | None = None
     initial_camera: dict[str, Any] | None = None
 
 
@@ -1230,6 +1232,8 @@ def create_stage_runtime_app(
                 "camera_history": [(0, _ue_camera_pose(req.initial_camera))] if req.initial_camera else [],
             })
             if req.initial_camera:
+                active_session["walk"] = Walk(req.collision)
+                active_session["active_camera_id"] = req.initial_camera.get("CameraId") or "cam_dolly_main"
                 active_session["camera_ue"] = _ue_camera_pose(req.initial_camera)
             try:
                 active_session["child_pids"] = live_hw.start_for_session(active_session, state_lock)
@@ -1376,6 +1380,44 @@ def create_stage_runtime_app(
                     # Authority is the current seat, not the role at signaling time (seat transfers, A23).
                     role = "director" if req.caller_user_id == cur_bus.director_user_id else "observer"
                     try:
+                        if doc.get("type") == "walk":
+                            if (role != "director" or cur_bus.sealing or req.session_id != active_session.get("session_id")
+                                    or channel.readyState != "open"):
+                                raise ValueError("SEAT_REQUIRED")
+                            walk = active_session["walk"]
+                            pose = walk.sample(doc, cur_bus.seat_generation, active_session["camera_ue"], time.monotonic())
+                            active_session["camera_ue"] = pose
+                            active_session["pending_walk"] = (pose, cur_bus.seat_generation, time.monotonic())
+                            if not active_session.get("moving"):
+                                active_session["moving"] = True
+
+                                def pump():
+                                    try:
+                                        while True:
+                                            with state_lock:
+                                                if active_session.get("bus") is not cur_bus or cur_bus.sealing:
+                                                    break
+                                                pending = active_session.pop("pending_walk", None)
+                                                if not pending:
+                                                    break
+                                                target, gen, stamp = pending
+                                                if (gen != cur_bus.seat_generation or channel.readyState != "open"
+                                                        or target is not active_session.get("camera_ue") or time.monotonic()-stamp >= .2):
+                                                    break
+                                                rc = active_session.get("stage_rc")
+                                                if rc is None:
+                                                    rc = StageRemoteControl(str(active_session["dlc"][0]))
+                                                    active_session["stage_rc"] = rc
+                                                camera = active_session["active_camera_id"]
+                                            move(rc, camera, target)
+                                            time.sleep(1/60)
+                                    finally:
+                                        with state_lock:
+                                            if active_session.get("bus") is cur_bus:
+                                                active_session["moving"] = False
+                                threading.Thread(target=pump, daemon=True).start()
+                            channel.send(json.dumps({"type":"walk.ack","collision":bool(walk.walls)}))
+                            return
                         ack = cur_bus.update_split_x_datachannel(
                             caller_user_id=req.caller_user_id,
                             seat_role=role,

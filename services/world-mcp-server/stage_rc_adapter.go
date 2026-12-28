@@ -327,6 +327,9 @@ func (h *HTTPStageRuntime) Start(ctx context.Context, s StageSession, gpuUUID st
 	// The pose the Cook spawned the view at, so per-frame camera samples are known from frame 0
 	// (later poses come from applied set_camera commands, keyed by the stamped command_seq).
 	if c := s.Control.Camera; c.SensorWidthMM > 0 && c.FocalLengthMM > 0 {
+		if len(s.Control.Collision) > 0 {
+			body["collision"] = s.Control.Collision
+		}
 		body["initial_camera"] = ueCamera{CameraID: c.CameraID, LocationCM: GLTFToUEPosition(c.PositionM), RotationQuat: GLTFToUERotation(c.RotationXYZW),
 			SensorWidthMM: c.SensorWidthMM, SensorHeightMM: c.SensorHeightMM, FocalLengthMM: c.FocalLengthMM,
 			ClipNearCM: c.ClipNearM * 100, ClipFarCM: c.ClipFarM * 100, Transition: "cut"}
