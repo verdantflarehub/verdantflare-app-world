@@ -38,6 +38,7 @@ var reconstructToolNames = map[string]bool{
 // conversion is allowed.
 var StageToolRoutes = map[string]string{
 	"world.stage.open":            "/internal/v1/world/stage/open",
+	"world.stage.list":            "/internal/v1/world/stage/list",
 	"world.stage.status":          "/internal/v1/world/stage/status",
 	"world.stage.control_light":   "/internal/v1/world/stage/control_light",
 	"world.stage.sequence_lights": "/internal/v1/world/stage/sequence_lights",
@@ -56,7 +57,7 @@ var StageToolRoutes = map[string]string{
 // world-mcp-server (POST /internal/v1/world/stage/{action}). The three WebRTC
 // signaling actions have no MCP tool.
 var StageHTTPActions = []string{
-	"open", "status", "control_light", "sequence_lights", "set_camera", "enhancer/set",
+	"open", "list", "status", "control_light", "sequence_lights", "set_camera", "enhancer/set",
 	"webrtc/session", "webrtc/ice", "webrtc/close", "record_take", "close", "replay_render",
 	// backdrop: read-only L0 preview description of a set revision (no session, no GPU).
 	"backdrop",

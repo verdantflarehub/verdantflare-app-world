@@ -9,7 +9,7 @@ import (
 
 func TestBudgetTargets(t *testing.T) {
 	schemas, err := budgetSchemas()
-	if err != nil || len(schemas) != 27 {
+	if err != nil || len(schemas) != 28 {
 		t.Fatal(len(schemas), err)
 	}
 	for _, name := range []string{"world.budget", "image.generate", ""} {

@@ -178,7 +178,7 @@ func estimateWorld(r budgetRequest) (worldQuote, error) {
 		b["live_control"] = true
 	case "world.job_status", "world.job_cancel", "world.job_result", "world.publish",
 		"world.register", "world.get", "world.list", "world.commit_status", "world.grant", "world.revoke",
-		"world.draft", "world.review_open", "world.review_append", "world.review_status", "world.stage.replay_status":
+		"world.draft", "world.review_open", "world.review_append", "world.review_status", "world.stage.list", "world.stage.replay_status":
 		// These metadata operations start no paid processing.
 	default:
 		return q, quoteError{"tool_not_found", "tool"}

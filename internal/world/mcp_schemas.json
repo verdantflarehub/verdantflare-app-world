@@ -1807,6 +1807,11 @@
     }
   },
   {
+    "name": "world.stage.list",
+    "description": "List visible live stages and total occupied slots.",
+    "inputSchema": {"type":"object","properties":{},"additionalProperties":false}
+  },
+  {
     "name": "world.stage.status",
     "description": "Read stage session state, lease and idle remaining, lights, camera, enhancer state and four-segment frame telemetry.",
     "inputSchema": {

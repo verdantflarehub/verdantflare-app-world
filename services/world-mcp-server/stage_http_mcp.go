@@ -557,6 +557,9 @@ func writeStageError(w http.ResponseWriter, auth Authority, err error) {
 		w.Header().Set("X-Request-Id", auth.RequestID)
 	}
 	body := map[string]any{"code": se.Code, "message": se.Message}
+	if se.Occupancy != nil {
+		body["occupancy"] = se.Occupancy
+	}
 	if se.FieldPath != "" {
 		body["field_path"] = se.FieldPath
 	}
@@ -722,6 +725,11 @@ func (s *Server) dispatchStage(ctx context.Context, auth Authority, action strin
 	switch action {
 	case "open":
 		return s.stageOpen(ctx, auth, decode)
+	case "list":
+		if err := decode(&struct{}{}); err != nil {
+			return nil, err
+		}
+		return s.stage.list(ctx, auth)
 	case "status":
 		var req struct {
 			stageRef
@@ -879,6 +887,11 @@ func (s *Server) stageOpen(ctx context.Context, auth Authority, decode func(any)
 		open.InitialEnhancer = &spec
 	}
 	res, err := s.stage.Open(ctx, auth, open)
+	if errors.Is(err, errStageRuntimeBusy) {
+		busy := *errStageRuntimeBusy
+		busy.Occupancy, _ = s.stage.list(ctx, auth)
+		return nil, &busy
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -64,6 +64,7 @@ func stageTerminal(state string) bool { return state == StageClosed || state == 
 
 // StageError is the control-plane error envelope (HTTP status + stable code).
 type StageError struct {
+	Occupancy  any    `json:"occupancy,omitempty"`
 	HTTPStatus int    `json:"-"`
 	Code       string `json:"code"`
 	Message    string `json:"message"`

@@ -180,6 +180,8 @@ func (s *Service) quoteStage(ctx context.Context, p Principal, r budgetRequest, 
 	var err error
 	var start, end int64
 	switch r.Tool {
+	case "world.stage.list":
+		return nil
 	case "world.stage.open":
 	case "world.stage.replay_render", "world.stage.replay_status":
 		key := a["take_id"]

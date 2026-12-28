@@ -39,3 +39,18 @@ func TestDualStageAllocation(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestStageListHidesForeignSession(t *testing.T) {
+	f := newStageHTTPFixture(t)
+	f.streamingSession(t)
+	for _, foreign := range []bool{false, true} {
+		u := f.user
+		if foreign {
+			f.org = "01a2bb85-7b84-78d5-bba0-f58b6e2af6e5"
+		}
+		status, out, _ := f.post(t, "/api/v1/world/stage/list", u, map[string]any{}, nil)
+		if status != 200 || out["occupied"] != float64(1) || (len(out["items"].([]any)) == 0) != foreign {
+			t.Fatalf("%d %v", status, out)
+		}
+	}
+}

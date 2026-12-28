@@ -39,6 +39,7 @@ func TestBudgetCatalog(t *testing.T) {
 		"job_result":              {args{"job_id": id}, ""},
 		"publish":                 {args{"job_id": id, "expected_revision_id": newID()}, ""},
 		"stage.open":              {args{"project_id": id, "set_revision_id": newID()}, "gpu_minutes"},
+		"stage.list":              {args{}, ""},
 		"stage.status":            {args{"session_id": id}, ""},
 		"stage.control_light":     {args{"session_id": id, "light_id": "key", "patch": patch}, ""},
 		"stage.sequence_lights":   {args{"session_id": id, "duration_frames": 48, "cues": []any{args{"light_id": "key", "frame_offset": 0, "patch": patch}}}, "gpu_minutes"},
