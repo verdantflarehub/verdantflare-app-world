@@ -294,14 +294,27 @@ func stageFromEnv(pool *pgxpool.Pool, projects ProjectClient, artifacts Artifact
 	if err != nil {
 		return nil, err
 	}
-	return &StageControlPlane{
+	cp := &StageControlPlane{
 		Store: NewPostgresStageStore(pool), Projects: projects, Artifacts: artifacts,
 		Packages: ProjectStagePackageLoader{Projects: projects, Artifacts: artifacts},
 		Leases:   ctrl, Holds: ctrl, Engine: ctrl, Runtime: rt, Cooker: cooker,
 		BasePackage:  strings.TrimSpace(os.Getenv("WORLD_STAGE_BASE_PACKAGE")),
 		CookInputDir: strings.TrimSpace(os.Getenv("WORLD_STAGE_COOK_INPUT_DIR")),
 		CookBase:     cookBase,
-	}, nil
+	}
+	if url := os.Getenv("WORLD_STAGE_UE5_2_CONTROL_URL"); url != "" {
+		c, e := NewHTTPStageControlClient(url, os.Getenv("WORLD_STAGE_UE5_CONTROL_TOKEN"), os.Getenv("WORLD_STAGE_UE5_CONTROL_CA_FILE"))
+		if e != nil || c == nil {
+			return nil, errors.New("invalid secondary stage control")
+		}
+		r, e := NewHTTPStageRuntime(os.Getenv("WORLD_STAGE_UE5_2_SUPERVISOR_URL"), os.Getenv("WORLD_STAGE_UE5_2_RC_URL"), os.Getenv("WORLD_STAGE_UE5_RC_OBJECT_PATH"), os.Getenv("WORLD_STAGE_UE5_CA_FILE"))
+		if e != nil || r == nil {
+			return nil, errors.New("invalid secondary stage runtime")
+		}
+		cp.PeakBudgetMiB = 5900
+		cp.Second = &StageControlPlane{Slot: secondSlot, Store: cp.Store, Projects: projects, Artifacts: artifacts, Packages: cp.Packages, Leases: c, Holds: c, Engine: c, Runtime: r, Cooker: cooker, BasePackage: cp.BasePackage, CookInputDir: cp.CookInputDir, CookBase: cookBase}
+	}
+	return cp, nil
 }
 
 type HTTPStageCooker struct {
@@ -1155,8 +1168,8 @@ func (s *Server) stageSignal(ctx context.Context, auth Authority, action string,
 	if action != "session" && req.WebRTCSessionID != wid {
 		return nil, stageErr(http.StatusNotFound, "WEBRTC_SESSION_NOT_FOUND", "webrtc session not found")
 	}
-	signaler, ok := s.stage.Runtime.(StageSignaler)
-	if !ok || s.stage.Runtime == nil {
+	signaler, ok := s.stage.target(sess).Runtime.(StageSignaler)
+	if !ok || s.stage.target(sess).Runtime == nil {
 		return nil, stageErr(http.StatusServiceUnavailable, "STAGE_SIGNALING_UNAVAILABLE", "stage signaling is unavailable")
 	}
 	sreq := StageSignalRequest{SessionID: sid, CallerUserID: auth.UserID, SeatRole: role}
@@ -1254,8 +1267,8 @@ func (s *Server) stageRecordTake(ctx context.Context, auth Authority, decode fun
 			return nil, err
 		}
 		last := sess.Control.LastFrameID
-		if s.stage.Runtime != nil {
-			if t, err := s.stage.Runtime.Telemetry(ctx); err == nil && t.LastFrameID > last {
+		if s.stage.target(sess).Runtime != nil {
+			if t, err := s.stage.target(sess).Runtime.Telemetry(ctx); err == nil && t.LastFrameID > last {
 				last = t.LastFrameID
 			}
 		}
@@ -1400,7 +1413,7 @@ func (s *Server) stageReplay(ctx context.Context, auth Authority, decode func(an
 		return nil, err
 	}
 	for _, a := range active {
-		if a.RuntimeSlot == plan.RuntimeSlot && !stageTerminal(a.State) {
+		if !stageTerminal(a.State) {
 			plan.AwaitL1Release = true
 		}
 	}

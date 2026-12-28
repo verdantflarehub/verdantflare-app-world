@@ -31,6 +31,13 @@ var leaseIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 // WorldStageUE5Spec describes the L1 live-stage operator. Its MCP tools are
 // exposed by world-mcp (world.stage.*); the control plane itself exposes none.
+// StageWorkload selects only a configured UE5 runtime.
+func StageWorkload(id string) string {
+	if id == "world-stage-ue5-2" {
+		return id
+	}
+	return "world-stage-ue5"
+}
 func WorldStageUE5Spec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "world-stage-ue5",

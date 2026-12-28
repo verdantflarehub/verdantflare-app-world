@@ -378,7 +378,7 @@ func (s *ReplayScheduler) stepQueued(ctx context.Context, r StageReplay) error {
 		return err
 	}
 	for _, a := range active {
-		if a.RuntimeSlot == r.RuntimeSlot && !stageTerminal(a.State) {
+		if !stageTerminal(a.State) {
 			_, err := s.update(ctx, r, func(_ *StageReplay, p *replayProgress) {
 				if p.AwaitingL1Since == nil {
 					t := s.now()

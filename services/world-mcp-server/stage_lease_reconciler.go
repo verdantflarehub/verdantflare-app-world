@@ -31,6 +31,10 @@ func (cp *StageControlPlane) Step(ctx context.Context, sessionID string) error {
 	if err != nil {
 		return err
 	}
+	if s.RuntimeSlot == secondSlot && cp.Second == nil {
+		return errDependency
+	}
+	cp = cp.target(s)
 	switch s.State {
 	case StageQueued, StageCooking:
 		return cp.stepPrepare(ctx, s)
@@ -280,6 +284,20 @@ func (cp *StageControlPlane) stepAcquiring(ctx context.Context, s StageSession) 
 	}
 	// (c) granted: scale world-stage-ue5 0 -> 1 with the leaseId.
 	if !s.Control.Warmed {
+		active, e := cp.Store.ListActiveSessions(ctx)
+		if e != nil {
+			return e
+		}
+		for _, other := range active {
+			if other.SessionID == s.SessionID || stageTerminal(other.State) {
+				continue
+			}
+			for _, gpu := range other.GPUUUIDs {
+				if len(s.GPUUUIDs) > 0 && gpu == s.GPUUUIDs[0] {
+					return cp.seal(ctx, s, SealGPUMismatch, "GPU_ALREADY_RESERVED")
+				}
+			}
+		}
 		if err := cp.Engine.Warm(ctx, s.LeaseID); err != nil {
 			if errors.Is(err, errDependency) && !strings.Contains(err.Error(), "LEASE_REQUIRED") && !strings.Contains(err.Error(), "APP_STOPPED") {
 				return err

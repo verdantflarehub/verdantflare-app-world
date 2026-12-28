@@ -63,6 +63,7 @@ type StageControlPlane struct {
 	Runtime   StageRuntimeClient
 	Cooker    StageCooker
 
+	Second            *StageControlPlane
 	Slot              string
 	BasePackage       string
 	CookInputDir      string
@@ -91,6 +92,17 @@ type pendingSplit struct {
 
 func (cp *StageControlPlane) now() time.Time { return stageNow(cp.Now) }
 
+const secondSlot = DefaultStageSlot + "-2"
+
+func (cp *StageControlPlane) target(s StageSession) *StageControlPlane {
+	if s.RuntimeSlot == secondSlot {
+		if cp.Second == nil {
+			return &StageControlPlane{}
+		}
+		return cp.Second
+	}
+	return cp
+}
 func (cp *StageControlPlane) slot() string {
 	if cp.Slot != "" {
 		return cp.Slot
@@ -287,6 +299,7 @@ func (cp *StageControlPlane) Open(ctx context.Context, auth Authority, req Stage
 	} else {
 		s.Control.BudgetMiB, _ = cp.stageBudget(ctx, configKey)
 	}
+	s.dual = cp.Second != nil
 	out, replayed, err := cp.Store.OpenSession(ctx, s)
 	if err != nil {
 		if hold != nil && req.HoldUntil != nil && cp.Holds != nil {
@@ -362,9 +375,9 @@ func (cp *StageControlPlane) Status(ctx context.Context, auth Authority, project
 		rem := math.Max(0, exp.Sub(now).Seconds())
 		v.LeaseRemainingSec = &rem
 	}
-	if s.State == StageStreaming && cp.Runtime != nil {
+	if s.State == StageStreaming && cp.target(s).Runtime != nil {
 		tctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		if t, err := cp.Runtime.Telemetry(tctx); err == nil {
+		if t, err := cp.target(s).Runtime.Telemetry(tctx); err == nil {
 			v.Telemetry = &t
 		}
 		cancel()
@@ -526,10 +539,14 @@ func (cp *StageControlPlane) runCommand(ctx context.Context, auth Authority, pro
 }
 
 func (cp *StageControlPlane) applyAndSettle(ctx context.Context, orgID, projectID, sessionID string, cmd StageCommand, rc StageRuntimeCommand, applied stageApplied, replayed bool) (StageCommandResult, error) {
-	if cp.Runtime == nil {
+	s, loadErr := cp.Store.GetSession(ctx, orgID, projectID, sessionID)
+	if loadErr != nil {
+		return StageCommandResult{}, loadErr
+	}
+	if cp.target(s).Runtime == nil {
 		return StageCommandResult{}, stageErr(http.StatusServiceUnavailable, "RUNTIME_UNAVAILABLE", "stage runtime adapter unavailable")
 	}
-	receipt, err := cp.Runtime.Apply(ctx, rc)
+	receipt, err := cp.target(s).Runtime.Apply(ctx, rc)
 	if err != nil {
 		// Leave the command pending: a retry with the same idempotency key
 		// resumes with the identical (generation, command_seq) body.
@@ -965,8 +982,8 @@ func (cp *StageControlPlane) TransferDirector(ctx context.Context, auth Authorit
 	cp.splitMu.Unlock()
 	// The runtime enforces DataChannel authority: hand it the same seat_generation. A retry with
 	// the same idempotency key (e.g. after this call failed) replays the command and pushes again.
-	if cp.Runtime != nil {
-		if err := cp.Runtime.TransferSeat(ctx, sessionID, s.Control.Seat.DirectorUserID, s.Control.Seat.Generation); err != nil {
+	if cp.target(s).Runtime != nil {
+		if err := cp.target(s).Runtime.TransferSeat(ctx, sessionID, s.Control.Seat.DirectorUserID, s.Control.Seat.Generation); err != nil {
 			return s.Control.Seat, stageErr(http.StatusServiceUnavailable, "RUNTIME_UNAVAILABLE", "seat recorded; runtime not yet updated, retry with the same idempotency_key")
 		}
 	}
@@ -1015,10 +1032,10 @@ func (cp *StageControlPlane) FlushSplitX(ctx context.Context) int {
 	for key, p := range pending {
 		sessionID := key[:strings.LastIndex(key, "/")]
 		s, err := cp.Store.LoadSession(ctx, sessionID)
-		if err != nil || s.State != StageStreaming || s.Generation != p.generation || s.Control.Seat.Generation != p.seatGeneration || cp.Runtime == nil {
+		if err != nil || s.State != StageStreaming || s.Generation != p.generation || s.Control.Seat.Generation != p.seatGeneration || cp.target(s).Runtime == nil {
 			continue
 		}
-		if cp.Runtime.SetSplitX(ctx, p.generation, p.seatGeneration, p.seq, p.x) == nil {
+		if cp.target(s).Runtime.SetSplitX(ctx, p.generation, p.seatGeneration, p.seq, p.x) == nil {
 			sent++
 		}
 	}

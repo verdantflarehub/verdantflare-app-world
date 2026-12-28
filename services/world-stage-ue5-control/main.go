@@ -42,7 +42,7 @@ func newWorldStageUE5Server(getenv func(string) string) *operatorcontrol.Server 
 	srv := operatorcontrol.NewServer(spec)
 	srv.Runtime = workloadScopedForwarder{
 		inner:    operatorcontrol.NewDefaultRuntimeForwarder(spec.AppID),
-		workload: "world-stage-ue5",
+		workload: operatorcontrol.StageWorkload(spec.AppID),
 	}
 	srv.LeaseProxy = operatorcontrol.NewLeaseProxyFromEnv(spec.AppID, getenv)
 	return srv

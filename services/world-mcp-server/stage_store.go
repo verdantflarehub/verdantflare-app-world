@@ -123,6 +123,16 @@ func (m *MemoryStageStore) OpenSession(_ context.Context, s StageSession) (Stage
 			return ex.clone(), true, nil
 		}
 	}
+	if s.dual {
+		for _, ex := range m.sessions {
+			if ex.OrganizationID == s.OrganizationID && ex.ProjectID == s.ProjectID && ex.SetRevisionID == s.SetRevisionID && !stageTerminal(ex.State) {
+				return ex.clone(), true, nil
+			}
+		}
+		if m.slots[s.RuntimeSlot] != "" {
+			s.RuntimeSlot = secondSlot
+		}
+	}
 	if holder := m.slots[s.RuntimeSlot]; holder != "" {
 		return StageSession{}, false, errStageRuntimeBusy
 	}

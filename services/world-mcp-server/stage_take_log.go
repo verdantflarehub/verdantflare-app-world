@@ -171,13 +171,13 @@ func (cp *StageControlPlane) RecordTake(ctx context.Context, auth Authority, pro
 	if err := requireStreaming(&s); err != nil {
 		return StageTake{}, err
 	}
-	if cp.Runtime == nil || cp.Artifacts == nil {
+	if cp.target(s).Runtime == nil || cp.Artifacts == nil {
 		return StageTake{}, stageErr(http.StatusServiceUnavailable, "DEPENDENCY_UNAVAILABLE", "runtime or artifact service unavailable")
 	}
 	end := s.Control.LastFrameID
 	if req.EndFrame != nil {
 		end = *req.EndFrame
-	} else if t, err := cp.Runtime.Telemetry(ctx); err == nil && t.LastFrameID > end {
+	} else if t, err := cp.target(s).Runtime.Telemetry(ctx); err == nil && t.LastFrameID > end {
 		end = t.LastFrameID
 	}
 	start := end - 10*takeFPS + 1
@@ -194,7 +194,7 @@ func (cp *StageControlPlane) RecordTake(ctx context.Context, auth Authority, pro
 	if err != nil {
 		return StageTake{}, err
 	}
-	samples, err := cp.Runtime.CameraSamples(ctx, s.Generation, start, end)
+	samples, err := cp.target(s).Runtime.CameraSamples(ctx, s.Generation, start, end)
 	if err != nil {
 		return StageTake{}, stageErr(http.StatusServiceUnavailable, "RUNTIME_UNAVAILABLE", "camera samples unavailable")
 	}

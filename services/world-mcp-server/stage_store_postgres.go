@@ -160,6 +160,19 @@ func (p *PostgresStageStore) OpenSession(ctx context.Context, s StageSession) (S
 	var out StageSession
 	replayed := false
 	err := p.inTx(ctx, func(tx pgx.Tx) error {
+		// Serialize placement before taking the chosen slot lock, including across replicas.
+		if s.dual {
+			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(74211058)`); err != nil {
+				return err
+			}
+			var busy bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM studio.world_stage_sessions WHERE runtime_slot=$1 AND state NOT IN ('closed','failed'))`, s.RuntimeSlot).Scan(&busy); err != nil {
+				return err
+			}
+			if busy {
+				s.RuntimeSlot = secondSlot
+			}
+		}
 		// 1. runtime slot reservation
 		if _, err := tx.Exec(ctx, `INSERT INTO studio.world_stage_runtime_slots(slot_id) VALUES($1) ON CONFLICT (slot_id) DO NOTHING`, s.RuntimeSlot); err != nil {
 			return err
@@ -179,6 +192,16 @@ func (p *PostgresStageStore) OpenSession(ctx context.Context, s StageSession) (S
 		}
 		if !errors.Is(err, errStageNotFound) {
 			return err
+		}
+		if s.dual {
+			existing, e := scanStageSession(tx.QueryRow(ctx, `SELECT `+stageSessionColumns+` FROM studio.world_stage_sessions WHERE organization_id=$1 AND project_id=$2 AND set_revision_id=$3 AND state NOT IN ('closed','failed') FOR UPDATE`, s.OrganizationID, s.ProjectID, s.SetRevisionID))
+			if e == nil {
+				out, replayed = existing, true
+				return nil
+			}
+			if !errors.Is(e, errStageNotFound) {
+				return e
+			}
 		}
 		if holder != nil {
 			var active bool

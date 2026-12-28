@@ -291,6 +291,7 @@ type StageRigSummary struct {
 
 // StageSession is the authoritative persisted stage session row.
 type StageSession struct {
+	dual               bool            // allocation hint only
 	OrganizationID     string          `json:"organization_id"`
 	ProjectID          string          `json:"project_id"`
 	SessionID          string          `json:"session_id"`
