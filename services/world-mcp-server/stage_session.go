@@ -95,7 +95,7 @@ func (cp *StageControlPlane) now() time.Time { return stageNow(cp.Now) }
 const secondSlot = DefaultStageSlot + "-2"
 
 func (cp *StageControlPlane) target(s StageSession) *StageControlPlane {
-	if s.RuntimeSlot == secondSlot {
+	if s.RuntimeSlot == secondSlot && cp.Slot != secondSlot {
 		if cp.Second == nil {
 			return &StageControlPlane{}
 		}
@@ -433,8 +433,8 @@ func (cp *StageControlPlane) CloseWithHold(ctx context.Context, auth Authority, 
 		if !releaseHold {
 			return cur, nil
 		}
-		if cp.Holds != nil {
-			if _, err := cp.Holds.ReleaseHold(ctx, cur.Control.Hold.HoldID, auth.UserID); err != nil && !errors.Is(err, errLeaseNotFound) {
+		if cp.target(cur).Holds != nil {
+			if _, err := cp.target(cur).Holds.ReleaseHold(ctx, cur.Control.Hold.HoldID, auth.UserID); err != nil && !errors.Is(err, errLeaseNotFound) {
 				return StageSession{}, err
 			}
 		}

@@ -54,3 +54,39 @@ func TestStageListHidesForeignSession(t *testing.T) {
 		}
 	}
 }
+
+func TestDualStageReclaimIsolation(t *testing.T) {
+	ctx := context.Background()
+	h, b := newStageHarness(t), newStageHarness(t)
+	b.sched.gpus[0] = "GPU-29a56c24-484e-d51d-fac9-b141be9e24c6"
+	b.cp.Store = h.store
+	b.cp.Slot = secondSlot
+	h.cp.Second = b.cp
+	first := h.streaming("first")
+	h.packages.src["rev-2"] = h.packages.src[h.rev]
+	h.rev = "rev-2"
+	second := h.streaming("second")
+	if first.GPUUUIDs[0] == second.GPUUUIDs[0] || second.RuntimeSlot != secondSlot {
+		t.Fatal("routing")
+	}
+	h.sched.nodeVerifyBad = true
+	if _, e := h.cp.Close(ctx, h.auth, h.project, first.SessionID); e != nil {
+		t.Fatal(e)
+	}
+	for i := 0; i < 4; i++ {
+		if e := h.cp.ReconcileAll(ctx); e != nil {
+			t.Fatal(e)
+		}
+	}
+	a, _ := h.store.LoadSession(ctx, first.SessionID)
+	other, _ := h.store.LoadSession(ctx, second.SessionID)
+	if a.State != StageSealing || other.State != StageStreaming {
+		t.Fatal(a.State, other.State)
+	}
+	if _, e := h.cp.Close(ctx, h.auth, h.project, second.SessionID); e != nil {
+		t.Fatal(e)
+	}
+	h.stepUntil(second.SessionID, 6, stateIs(StageClosed))
+	h.sched.nodeVerifyBad = false
+	h.stepUntil(first.SessionID, 6, stateIs(StageClosed))
+}

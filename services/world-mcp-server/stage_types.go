@@ -89,7 +89,7 @@ func stageFieldErr(status int, code, field, format string, args ...any) *StageEr
 var (
 	errStageNotFound       = stageErr(http.StatusNotFound, "NOT_FOUND", "stage session not found")
 	errStageIdemConflict   = stageErr(http.StatusConflict, "IDEMPOTENCY_CONFLICT", "idempotency key reused with different parameters")
-	errStageRuntimeBusy    = stageErr(http.StatusConflict, "STAGE_RUNTIME_BUSY", "the single-replica stage runtime is held by another session")
+	errStageRuntimeBusy    = stageErr(http.StatusConflict, "STAGE_RUNTIME_BUSY", "all configured stage slots are occupied")
 	errStageClosing        = stageErr(http.StatusConflict, "STAGE_SESSION_CLOSING", "stage session is sealing; new commands are refused")
 	errStageClosed         = stageErr(http.StatusConflict, "STAGE_SESSION_CLOSED", "stage session is closed")
 	errStageNotStreaming   = stageErr(http.StatusConflict, "STAGE_NOT_STREAMING", "stage session is not streaming yet")

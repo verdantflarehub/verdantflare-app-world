@@ -31,7 +31,7 @@ func (cp *StageControlPlane) Step(ctx context.Context, sessionID string) error {
 	if err != nil {
 		return err
 	}
-	if s.RuntimeSlot == secondSlot && cp.Second == nil {
+	if s.RuntimeSlot == secondSlot && cp.Second == nil && cp.Slot != secondSlot {
 		return errDependency
 	}
 	cp = cp.target(s)
