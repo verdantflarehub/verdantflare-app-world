@@ -34,10 +34,11 @@ func (cp *StageControlPlane) Step(ctx context.Context, sessionID string) error {
 	if s.RuntimeSlot == secondSlot && cp.Second == nil && cp.Slot != secondSlot {
 		return errDependency
 	}
+	if s.State == StageQueued || s.State == StageCooking {
+		return cp.stepPrepare(ctx, s)
+	}
 	cp = cp.target(s)
 	switch s.State {
-	case StageQueued, StageCooking:
-		return cp.stepPrepare(ctx, s)
 	case StageAcquiring:
 		return cp.stepAcquiring(ctx, s)
 	case StageStreaming:
@@ -113,6 +114,9 @@ func (cp *StageControlPlane) seal(ctx context.Context, seen StageSession, reason
 }
 
 func (cp *StageControlPlane) stepPrepare(ctx context.Context, s StageSession) error {
+	if cp.Second != nil && (s.Control.WaitingGPU || cp.Cooker == nil) {
+		return cp.Store.ReserveStageGPU(ctx, s, StageCookStatus{}, cp.GPUInventory)
+	}
 	if cp.Cooker == nil {
 		_, _, err := cp.mutateCAS(ctx, s, func(n *StageSession) error {
 			n.State, n.ResourcesAllocated = StageAcquiring, true
@@ -141,6 +145,9 @@ func (cp *StageControlPlane) stepPrepare(ctx context.Context, s StageSession) er
 	st, err := cp.Cooker.Ensure(ctx, StageCookRequest{PackageID: pkgID, SetRevisionID: s.SetRevisionID, RigSHA256: s.Control.Rig.RigSHA256, SceneGLBSHA256: s.Control.Rig.SceneGLBSHA256, BasePackage: cp.BasePackage})
 	if err != nil {
 		return err
+	}
+	if cp.Second != nil && st.State == "ready" {
+		return cp.Store.ReserveStageGPU(ctx, s, st, cp.GPUInventory)
 	}
 	_, _, err = cp.mutateCAS(ctx, s, func(n *StageSession) error {
 		n.Control.CookJob = st.Job
@@ -174,7 +181,7 @@ func (cp *StageControlPlane) acquireRequest(s StageSession) StageAcquireRequest 
 	if peak <= 0 {
 		peak = stagePeakBudgetMiB
 	}
-	return StageAcquireRequest{
+	return StageAcquireRequest{CandidateGPUUUIDs: s.Control.CandidateGPUUUIDs,
 		IdempotencyKey: "stage-acquire-" + s.SessionID, ConsumerKind: "world_stage_ue5", TaskID: s.SessionID, AttemptID: s.RunNonce,
 		StageID: "l1_stage", CardCount: 1, K8sSlotsRequired: 1, PeakBudgetMiB: peak, StartupFreeMiB: peak, PriorityClass: "human_wake",
 		TTLSeconds: ttl, RunNonce: s.RunNonce,

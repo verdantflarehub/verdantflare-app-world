@@ -180,21 +180,22 @@ type fakeLease struct {
 }
 
 type fakeScheduler struct {
-	mu            sync.Mutex
-	clock         *fakeClock
-	leases        map[string]*fakeLease
-	acquireByKey  map[string]string
-	queueFirst    int // number of acquires that return 202 queued first
-	topologyFirst int // number of acquires rejected with TOPOLOGY_UNSATISFIABLE first
-	gpus          []string
-	acquires      int
-	warmsBlocked  bool
-	conflictOnce  map[string]bool // action -> inject one version conflict
-	releaseErr    error
-	releases      []StageReleaseRequest
-	heartbeats    int
-	binds         []StageBindRequest
-	nodeVerifyBad bool
+	lastCandidates []string
+	mu             sync.Mutex
+	clock          *fakeClock
+	leases         map[string]*fakeLease
+	acquireByKey   map[string]string
+	queueFirst     int // number of acquires that return 202 queued first
+	topologyFirst  int // number of acquires rejected with TOPOLOGY_UNSATISFIABLE first
+	gpus           []string
+	acquires       int
+	warmsBlocked   bool
+	conflictOnce   map[string]bool // action -> inject one version conflict
+	releaseErr     error
+	releases       []StageReleaseRequest
+	heartbeats     int
+	binds          []StageBindRequest
+	nodeVerifyBad  bool
 }
 
 func newFakeScheduler(clock *fakeClock) *fakeScheduler {
@@ -217,6 +218,7 @@ func (f *fakeScheduler) Acquire(_ context.Context, req StageAcquireRequest) (Sta
 		}
 		return l.dec, statusFor(l.dec), nil
 	}
+	f.lastCandidates = append([]string{}, req.CandidateGPUUUIDs...)
 	f.acquires++
 	id := uuid.NewString()
 	l := &fakeLease{keys: map[string]string{req.IdempotencyKey: digestOf(req)}}

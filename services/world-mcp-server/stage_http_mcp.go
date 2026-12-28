@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/google/uuid"
 	"io"
 	"math"
 	"mime"
@@ -313,6 +314,19 @@ func stageFromEnv(pool *pgxpool.Pool, projects ProjectClient, artifacts Artifact
 			return nil, errors.New("invalid secondary stage runtime")
 		}
 		cp.PeakBudgetMiB = 5900
+		for _, id := range strings.Split(os.Getenv("WORLD_STAGE_GPU_UUIDS"), ",") {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			if !strings.HasPrefix(id, "GPU-") {
+				return nil, errors.New("invalid WORLD_STAGE_GPU_UUIDS")
+			}
+			if _, err := uuid.Parse(strings.TrimPrefix(id, "GPU-")); err != nil {
+				return nil, errors.New("invalid WORLD_STAGE_GPU_UUIDS")
+			}
+			cp.GPUInventory = append(cp.GPUInventory, id)
+		}
 		cp.Second = &StageControlPlane{Slot: secondSlot, Store: cp.Store, Projects: projects, Artifacts: artifacts, Packages: cp.Packages, Leases: c, Holds: c, Engine: c, Runtime: r, Cooker: cooker, BasePackage: cp.BasePackage, CookInputDir: cp.CookInputDir, CookBase: cookBase}
 	}
 	return cp, nil

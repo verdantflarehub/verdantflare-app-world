@@ -27,6 +27,7 @@ type StageStore interface {
 	// LoadSession is used by the reconciler, which is not tenant scoped.
 	LoadSession(ctx context.Context, sessionID string) (StageSession, error)
 	ListActiveSessions(ctx context.Context) ([]StageSession, error)
+	ReserveStageGPU(context.Context, StageSession, StageCookStatus, []string) error
 	ListStageFailures(ctx context.Context, org string) ([]StageSession, error)
 	MutateSession(ctx context.Context, orgID, projectID, sessionID string, fn func(*StageSession) error) (StageSession, error)
 	AppendCommand(ctx context.Context, orgID, projectID, sessionID string, cmd StageCommand, fn func(*StageSession, *StageCommand) error) (StageSession, StageCommand, bool, error)

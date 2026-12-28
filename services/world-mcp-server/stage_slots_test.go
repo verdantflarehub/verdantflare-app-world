@@ -80,6 +80,7 @@ func TestDualStageReclaimIsolation(t *testing.T) {
 	b.cp.Store = h.store
 	b.cp.Slot = secondSlot
 	h.cp.Second = b.cp
+	h.cp.GPUInventory = []string{h.sched.gpus[0], b.sched.gpus[0]}
 	first := h.streaming("first")
 	h.packages.src["rev-2"] = h.packages.src[h.rev]
 	h.rev = "rev-2"
@@ -151,5 +152,83 @@ func TestStageReadOnlyDirectorCannotDrive(t *testing.T) {
 	_, out, _ := f.post(t, "/api/v1/world/stage/list", f.user, map[string]any{}, nil)
 	if out["hidden"] != float64(1) || len(out["items"].([]any)) != 0 {
 		t.Fatal(out)
+	}
+}
+
+func TestStageAdmissionQueue(t *testing.T) {
+	for _, mode := range []string{"concurrent", "busy", "inventory unavailable"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			h, b := newStageHarness(t), newStageHarness(t)
+			b.sched.gpus[0] += "-other"
+			b.cp.Store = h.store
+			b.cp.Slot = secondSlot
+			h.cp.Second = b.cp
+			if mode != "inventory unavailable" {
+				h.cp.GPUInventory = []string{h.sched.gpus[0], b.sched.gpus[0]}
+			}
+			first := h.open("first")
+			h.packages.src["rev-2"] = h.packages.src[h.rev]
+			h.rev = "rev-2"
+			second := h.open("second")
+			if mode == "concurrent" {
+				done := make(chan error, 2)
+				for _, s := range []StageSession{first, second} {
+					go func(id string) { done <- h.cp.Step(ctx, id) }(s.SessionID)
+				}
+				for i := 0; i < 2; i++ {
+					if e := <-done; e != nil {
+						t.Fatal(e)
+					}
+				}
+				a, _ := h.store.LoadSession(ctx, first.SessionID)
+				c, _ := h.store.LoadSession(ctx, second.SessionID)
+				if a.Control.WaitingGPU == c.Control.WaitingGPU {
+					t.Fatal("must serialize before acquire")
+				}
+				if a.Control.WaitingGPU {
+					first, second = second, first
+					h.sched, b.sched = b.sched, h.sched
+				}
+				h.sched.queueFirst = 1
+				if e := h.cp.ReconcileAll(ctx); e != nil {
+					t.Fatal(e)
+				}
+				if b.sched.acquires != 0 || h.sched.acquires != 1 {
+					t.Fatal("simultaneous requests")
+				}
+				h.sched.grantQueued()
+			}
+			h.stepUntil(first.SessionID, 12, stateIs(StageStreaming))
+			if mode == "busy" {
+				b.sched.queueFirst = 1
+			}
+			for i := 0; i < 3; i++ {
+				if e := h.cp.Step(ctx, second.SessionID); e != nil {
+					t.Fatal(e)
+				}
+			}
+			s, _ := h.store.LoadSession(ctx, second.SessionID)
+			if mode == "inventory unavailable" {
+				if !s.Control.WaitingGPU || b.sched.acquires != 0 {
+					t.Fatal("unrestricted second request")
+				}
+				if _, e := h.cp.Close(ctx, h.auth, h.project, first.SessionID); e != nil {
+					t.Fatal(e)
+				}
+				h.stepUntil(first.SessionID, 8, stateIs(StageClosed))
+			} else {
+				if len(b.sched.lastCandidates) != 1 || b.sched.lastCandidates[0] != b.sched.gpus[0] {
+					t.Fatal("incorrect candidate set")
+				}
+				if mode == "busy" {
+					if s.LeaseState != "queued" || s.Control.Warmed {
+						t.Fatal("busy GPU must queue")
+					}
+					b.sched.grantQueued()
+				}
+			}
+			h.stepUntil(second.SessionID, 12, stateIs(StageStreaming))
+		})
 	}
 }

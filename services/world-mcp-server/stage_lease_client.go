@@ -89,18 +89,19 @@ func mapLeaseError(status int, body []byte) error {
 
 // StageAcquireRequest is the acquire body (holder is forced by the control proxy).
 type StageAcquireRequest struct {
-	IdempotencyKey   string `json:"idempotency_key"`
-	ConsumerKind     string `json:"consumer_kind"`
-	TaskID           string `json:"task_id"`
-	AttemptID        string `json:"attempt_id"`
-	StageID          string `json:"stage_id,omitempty"`
-	CardCount        int    `json:"card_count"`
-	K8sSlotsRequired int    `json:"k8s_slots_required"`
-	PeakBudgetMiB    int64  `json:"peak_budget_mib"`
-	StartupFreeMiB   int64  `json:"startup_free_min_mib"`
-	PriorityClass    string `json:"priority_class"`
-	TTLSeconds       int64  `json:"ttl_seconds"`
-	RunNonce         string `json:"run_nonce"`
+	CandidateGPUUUIDs []string `json:"candidate_gpu_uuids,omitempty"`
+	IdempotencyKey    string   `json:"idempotency_key"`
+	ConsumerKind      string   `json:"consumer_kind"`
+	TaskID            string   `json:"task_id"`
+	AttemptID         string   `json:"attempt_id"`
+	StageID           string   `json:"stage_id,omitempty"`
+	CardCount         int      `json:"card_count"`
+	K8sSlotsRequired  int      `json:"k8s_slots_required"`
+	PeakBudgetMiB     int64    `json:"peak_budget_mib"`
+	StartupFreeMiB    int64    `json:"startup_free_min_mib"`
+	PriorityClass     string   `json:"priority_class"`
+	TTLSeconds        int64    `json:"ttl_seconds"`
+	RunNonce          string   `json:"run_nonce"`
 }
 
 type StageBindRequest struct {

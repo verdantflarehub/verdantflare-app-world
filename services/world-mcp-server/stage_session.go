@@ -64,6 +64,7 @@ type StageControlPlane struct {
 	Cooker    StageCooker
 
 	Second            *StageControlPlane
+	GPUInventory      []string
 	Slot              string
 	BasePackage       string
 	CookInputDir      string

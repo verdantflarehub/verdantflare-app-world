@@ -24,6 +24,9 @@ func (cp *StageControlPlane) list(ctx context.Context, a Authority) (any, error)
 		}
 		write := cp.authorize(ctx, a, s.ProjectID, true) == nil
 		item := map[string]any{"session_id": s.SessionID, "project_id": s.ProjectID, "set_revision_id": s.SetRevisionID, "state": s.State, "created_at": s.CreatedAt, "runtime_slot": s.RuntimeSlot, "gpu_uuids": s.GPUUUIDs, "can_enter": s.State == StageStreaming, "can_close": write && s.State != StageSealing}
+		if s.Control.WaitingGPU || s.State == StageAcquiring && s.LeaseGrantedAt == nil {
+			item["progress"] = "等待显卡"
+		}
 		if s.State == StageFailed {
 			delete(item, "gpu_uuids")
 			delete(item, "runtime_slot")

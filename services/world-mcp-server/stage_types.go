@@ -250,28 +250,30 @@ type StageReclaimProgress struct {
 
 // StageControl is the JSON control document persisted with each session.
 type StageControl struct {
-	Collision       json.RawMessage             `json:"collision,omitempty"`
-	Rig             StageRigSummary             `json:"rig"`
-	Enhancer        EnhancerState               `json:"enhancer"`
-	Seat            StageSeat                   `json:"seat"`
-	Lights          map[string]StageLightState  `json:"lights"`
-	Camera          StageCameraState            `json:"camera"`
-	Cameras         map[string]StageCameraState `json:"cameras"`
-	Intent          *StageIntent                `json:"intent,omitempty"`
-	Warmed          bool                        `json:"warmed"`
-	WarmedAt        time.Time                   `json:"warmed_at,omitempty"`
-	LeaseExpiresAt  string                      `json:"lease_expires_at,omitempty"`
-	LastHeartbeatAt time.Time                   `json:"last_heartbeat_at,omitempty"`
-	HeartbeatSeq    int64                       `json:"heartbeat_seq"`
-	EventCursor     int64                       `json:"event_cursor"`
-	CookJob         string                      `json:"cook_job,omitempty"`
-	CookCacheKey    string                      `json:"cook_cache_key,omitempty"`
-	CookManifest    string                      `json:"cook_manifest_sha256,omitempty"`
-	Reclaim         StageReclaimProgress        `json:"reclaim"`
-	NodeUID         string                      `json:"node_uid,omitempty"`
-	RuntimeImage    string                      `json:"runtime_image_digest,omitempty"`
-	RTCConfig       map[string]any              `json:"rtc_config,omitempty"`
-	LastFrameID     int64                       `json:"last_frame_id"`
+	CandidateGPUUUIDs []string                    `json:"candidate_gpu_uuids,omitempty"`
+	WaitingGPU        bool                        `json:"waiting_gpu,omitempty"`
+	Collision         json.RawMessage             `json:"collision,omitempty"`
+	Rig               StageRigSummary             `json:"rig"`
+	Enhancer          EnhancerState               `json:"enhancer"`
+	Seat              StageSeat                   `json:"seat"`
+	Lights            map[string]StageLightState  `json:"lights"`
+	Camera            StageCameraState            `json:"camera"`
+	Cameras           map[string]StageCameraState `json:"cameras"`
+	Intent            *StageIntent                `json:"intent,omitempty"`
+	Warmed            bool                        `json:"warmed"`
+	WarmedAt          time.Time                   `json:"warmed_at,omitempty"`
+	LeaseExpiresAt    string                      `json:"lease_expires_at,omitempty"`
+	LastHeartbeatAt   time.Time                   `json:"last_heartbeat_at,omitempty"`
+	HeartbeatSeq      int64                       `json:"heartbeat_seq"`
+	EventCursor       int64                       `json:"event_cursor"`
+	CookJob           string                      `json:"cook_job,omitempty"`
+	CookCacheKey      string                      `json:"cook_cache_key,omitempty"`
+	CookManifest      string                      `json:"cook_manifest_sha256,omitempty"`
+	Reclaim           StageReclaimProgress        `json:"reclaim"`
+	NodeUID           string                      `json:"node_uid,omitempty"`
+	RuntimeImage      string                      `json:"runtime_image_digest,omitempty"`
+	RTCConfig         map[string]any              `json:"rtc_config,omitempty"`
+	LastFrameID       int64                       `json:"last_frame_id"`
 
 	// Hold is set while the stage is kept warm under an exclusive card hold.
 	Hold *StageHold `json:"hold,omitempty"`
