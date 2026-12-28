@@ -256,3 +256,45 @@ func TestSceneProjectionRequiresProjectAccess(t *testing.T) {
 		t.Fatal(e, v)
 	}
 }
+
+func TestNoSecondEndpointsKeepSingleStageLifecycle(t *testing.T) {
+	for _, key := range []string{"UE5_2_CONTROL_URL", "UE5_2_SUPERVISOR_URL", "UE5_2_RC_URL", "UE5_CONTROL_CA_FILE", "UE5_CA_FILE", "REPLAY_URL", "COOK_BASE_DIR", "COOK_BASE"} {
+		t.Setenv("WORLD_STAGE_"+key, "")
+	}
+	for _, key := range []string{"CONTROL_URL", "SUPERVISOR_URL", "RC_URL"} {
+		t.Setenv("WORLD_STAGE_UE5_"+key, "http://fixture.invalid")
+	}
+	t.Setenv("WORLD_STAGE_UE5_CONTROL_TOKEN", t.Name())
+	t.Setenv("WORLD_STAGE_GPU_UUIDS", "ignored-without-second-endpoint")
+	cp, e := stageFromEnv(nil, nil, nil)
+	if e != nil || cp == nil || cp.Second != nil || len(cp.GPUInventory) > 0 || cp.PeakBudgetMiB != 0 || cp.slot() != DefaultStageSlot {
+		t.Fatal("unexpected default configuration", e)
+	}
+	f := newStageHTTPFixture(t)
+	// Retain the environment-derived config, replace I/O with the fixture.
+	h := f.h
+	cp.Store, cp.Projects, cp.Packages, cp.Artifacts = h.store, h.projects, h.packages, h.arts
+	cp.Runtime, cp.Leases, cp.Engine, cp.Holds, cp.Now, cp.SceneLookup = f.rt, h.sched, h.engine, nil, h.clock.Now, nil
+	h.cp, f.srv.stage = cp, cp
+	sid := f.streamingSession(t)
+	s, e := cp.Store.LoadSession(context.Background(), sid)
+	if e != nil || s.RuntimeSlot != DefaultStageSlot || len(h.sched.lastCandidates) != 0 || s.Control.BudgetMiB != stageUnmeasuredBudgetMiB {
+		t.Fatal("single-slot defaults changed", e)
+	}
+	status, out, _ := f.post(t, "/api/v1/world/stage/webrtc/session", f.user, map[string]any{"stage_session_id": sid, "offer_sdp": "v=0\r\ns=offer\r\n"}, nil)
+	if status != 200 || out["seat_role"] != "director" || out["datachannel_label"] != "vf-stage-control" || out["answer_sdp"] == "" {
+		t.Fatal(status, out)
+	}
+	status, out, _ = f.post(t, "/api/v1/world/stage/open", f.user, map[string]any{"project_id": h.project, "set_revision_id": h.rev, "idempotency_key": "different-key"}, nil)
+	if status != 409 || errorCode(out) != "STAGE_RUNTIME_BUSY" || h.sched.acquires != 1 {
+		t.Fatal(status, out)
+	}
+	status, out, _ = f.post(t, "/api/v1/world/stage/close", f.user, map[string]any{"stage_session_id": sid}, nil)
+	if status != 200 || out["state"] != StageSealing {
+		t.Fatal(status, out)
+	}
+	h.stepUntil(sid, 8, stateIs(StageClosed))
+	if next := h.streaming("reuse-after-release"); next.RuntimeSlot != DefaultStageSlot || next.SessionID == sid {
+		t.Fatal("slot not reusable")
+	}
+}
