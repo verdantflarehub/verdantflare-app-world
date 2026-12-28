@@ -476,15 +476,18 @@ interface StageInstance {
   hold_until?: string
   can_enter: boolean
   can_close: boolean
+  can_retry?: boolean
+  reason?: string
 }
-interface StageList { items: StageInstance[]; capacity: number; occupied: number }
+const dismissed = ref(new Set<string>())
+interface StageList { hidden: number; items: StageInstance[]; capacity: number; occupied: number }
 const instances = ref<StageList>()
 const instanceQuery = ref('')
 const instanceFilter = ref('')
 const instanceError = ref('')
 const instanceBusy = ref(false)
 const label = (row: StageInstance) => row.state === 'streaming' ? '运行中' : row.state === 'sealing' ? '正在关闭' : row.state === 'failed' ? '启动失败' : '准备中'
-const visibleStages = computed(() => instances.value?.items.filter(row =>
+const visibleStages = computed(() => instances.value?.items.filter(row => !dismissed.value.has(row.session_id) &&
   (!instanceFilter.value || instanceFilter.value === label(row)) &&
   row.set_revision_id.includes(instanceQuery.value.trim())) ?? [])
 async function loadStages() {
@@ -502,15 +505,16 @@ async function loadStages() {
 }
 watch(activeTab, tab => { if (tab === 'instances') void loadStages() })
 async function enterStage(row?: StageInstance) {
-  const path = row ? '/live-stage?' + new URLSearchParams({ project: row.project_id, version: row.set_revision_id, session: row.session_id }) : '/scene'
+  const path = row ? '/live-stage?' + new URLSearchParams({ project: row.project_id, version: row.set_revision_id, ...(row.can_retry ? { enter: "1" } : { session: row.session_id }) }) : '/scene'
   try { await appSDK.capabilities.call('navigation.openApp', { appId: 'world', path }) }
   catch { instanceError.value = '无法打开数字世界，请检查应用权限' }
 }
 async function closeStage(row: StageInstance) {
   if (!row.can_close || instanceBusy.value) return
+  if (row.hold_until && !window.confirm('这个片场设置了保持时间。确定取消保持并关闭吗？')) return
   instanceBusy.value = true
   try {
-    await request('stage/close', { stage_session_id: row.session_id, reason: 'manual_user_close', idempotency_key: crypto.randomUUID() })
+    await request('stage/close', { stage_session_id: row.session_id, reason: 'manual_user_close', release_hold: true, idempotency_key: crypto.randomUUID() })
   } catch { instanceError.value = '关闭失败，请刷新核对席位和片场状态'; return }
   finally { instanceBusy.value = false }
   await loadStages()
@@ -775,14 +779,19 @@ async function closeStage(row: StageInstance) {
       <p v-if="instanceError" role="alert">{{ instanceError }}</p>
       <p v-if="instanceBusy" role="status">正在读取实例…</p>
       <template v-else-if="instances">
-        <p v-if="!instances.occupied">没有正在运行的片场。<button class="btn" @click="enterStage()">去场景挑选</button></p>
+        <p v-if="!instances.occupied && !visibleStages.length">没有正在运行的片场。<button class="btn" @click="enterStage()">去场景挑选</button></p>
         <article v-for="row in visibleStages" :key="row.session_id">
-          <div><strong>UE5 片场 · {{ row.set_revision_id.slice(0, 8) }}</strong><p>{{ label(row) }} · {{ row.gpu_uuids?.length ? 'GPU ' + row.gpu_uuids[0].slice(-8) : '等待显卡' }}</p>
+          <div><strong>UE5 片场 · {{ row.set_revision_id.slice(0, 8) }}</strong><p>{{ label(row) }} · {{ row.state === 'failed' ? '未占用显卡' : row.gpu_uuids?.length ? 'GPU ' + row.gpu_uuids[0].slice(-8) : '等待显卡' }}</p>
             <small v-if="row.hold_until">保持到 {{ new Date(row.hold_until).toLocaleString() }}</small></div>
+          <template v-if="row.state === 'failed'">
+            <span>{{ row.reason || '片场未能启动' }}</span>
+            <button v-if="row.can_retry" class="btn" @click="enterStage(row)">重试</button>
+            <button class="btn" @click="dismissed.add(row.session_id)">清除</button>
+          </template>
           <button v-if="row.can_enter" class="btn primary" @click="enterStage(row)">进入</button>
-          <button v-if="row.can_close" class="btn" @click="closeStage(row)">{{ row.can_enter ? '关闭' : '取消' }}</button>
+          <button v-if="row.can_close" class="btn" @click="closeStage(row)">{{ row.hold_until ? '取消保持并关闭' : row.can_enter ? '关闭' : '取消' }}</button>
         </article>
-        <article v-if="instances.occupied > instances.items.length && !instanceQuery && !instanceFilter">其他项目的片场 × {{ instances.occupied - instances.items.length }}</article>
+        <article v-if="instances.hidden > 0 && !instanceQuery && !instanceFilter">其他项目的片场 × {{ instances.hidden }}</article>
         <p v-else-if="instances.occupied && !visibleStages.length">没有符合条件的实例</p>
       </template>
     </section>
