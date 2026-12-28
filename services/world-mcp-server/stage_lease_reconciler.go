@@ -562,6 +562,21 @@ func (cp *StageControlPlane) handleEvent(ctx context.Context, s StageSession, ev
 		return err
 	}
 	switch ev.Type {
+	case "walk.stopped":
+		_, _, err := cp.mutateCAS(ctx, s, func(n *StageSession) error {
+			if ev.Seq <= n.Control.EventCursor {
+				return nil
+			}
+			n.Control.EventCursor = ev.Seq
+			w := ev.Walk
+			if w != nil && w.SessionID == n.SessionID && w.SeatGeneration == n.Control.Seat.Generation && w.CameraID == n.Control.Camera.CameraID {
+				n.Control.Camera.PositionM = UEToGLTFPosition(w.Location)
+				n.Control.Camera.RotationXYZW = UEToGLTFRotation(w.Rotation)
+				n.LastActivityAt = cp.now()
+			}
+			return nil
+		})
+		return false, err
 	case "process.exited":
 		code := -1
 		if ev.ExitCode != nil {

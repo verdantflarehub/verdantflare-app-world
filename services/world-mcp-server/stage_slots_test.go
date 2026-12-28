@@ -90,3 +90,21 @@ func TestDualStageReclaimIsolation(t *testing.T) {
 	h.sched.nodeVerifyBad = false
 	h.stepUntil(first.SessionID, 6, stateIs(StageClosed))
 }
+
+func TestWalkStopIsFencedWithoutCommand(t *testing.T) {
+	ctx := context.Background()
+	h := newStageHarness(t)
+	s := h.streaming("walk")
+	w := &WalkStop{SessionID: s.SessionID, CameraID: s.Control.Camera.CameraID, SeatGeneration: s.Control.Seat.Generation, Location: [3]float64{200, 300, 165}, Rotation: [4]float64{0, 0, 0, 1}}
+	for i := 1; i <= 2; i++ {
+		if _, e := h.cp.handleEvent(ctx, s, StageRuntimeEvent{Seq: int64(i), Type: "walk.stopped", Walk: w}); e != nil {
+			t.Fatal(e)
+		}
+		n, _ := h.store.LoadSession(ctx, s.SessionID)
+		if n.CommandSeq != s.CommandSeq || n.Control.Camera.PositionM != [3]float64{3, 1.65, -2} {
+			t.Fatal(n.Control.Camera.PositionM)
+		}
+		w.SeatGeneration++
+		w.Location[0] = 400
+	}
+}

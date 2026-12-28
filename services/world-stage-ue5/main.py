@@ -556,6 +556,17 @@ def create_stage_runtime_app(
             out_events: list[dict[str, Any]] = []
             # One append-only log in the order events happened (fallbacks arrive through the bus
             # hook), so a seq once handed out never moves (A23: the control plane's cursor relies on it).
+            # Publish only an applied, settled pose. Polling after a disconnect
+            # also completes the last movement without a browser stop packet.
+            final = active_session.get("walk_applied")
+            if final and time.monotonic() - final[0] >= .2:
+                _, generation, camera_id, pose = active_session.pop("walk_applied")
+                if generation == bus.seat_generation and pose is active_session.get("camera_ue"):
+                    active_session.setdefault("runtime_events", []).append({
+                        "type": "walk.stopped", "walk": {
+                            "session_id": active_session["session_id"], "seat_generation": generation,
+                            "camera_id": camera_id, "location_cm": pose["location_cm"],
+                            "rotation_quat_xyzw": pose["rotation_quat_xyzw"]}})
             combined_raw = list(active_session.get("runtime_events", []))
             for idx, ev in enumerate(combined_raw, start=1):
                 if idx <= after:
@@ -571,6 +582,8 @@ def create_stage_runtime_app(
                 }
                 if "exit_code" in ev and ev["exit_code"] is not None:
                     item_ev["exit_code"] = int(ev["exit_code"])
+                if "walk" in ev:
+                    item_ev["walk"] = ev["walk"]
                 out_events.append(item_ev)
             return {"events": out_events}
 
@@ -1232,7 +1245,10 @@ def create_stage_runtime_app(
                 "camera_history": [(0, _ue_camera_pose(req.initial_camera))] if req.initial_camera else [],
             })
             if req.initial_camera:
-                active_session["walk"] = Walk(req.collision)
+                try:
+                    active_session["walk"] = Walk(req.collision)
+                except (TypeError, KeyError, IndexError, ValueError):
+                    active_session["walk"] = Walk()
                 active_session["active_camera_id"] = req.initial_camera.get("CameraId") or "cam_dolly_main"
                 active_session["camera_ue"] = _ue_camera_pose(req.initial_camera)
             try:
@@ -1385,6 +1401,9 @@ def create_stage_runtime_app(
                                     or channel.readyState != "open"):
                                 raise ValueError("SEAT_REQUIRED")
                             walk = active_session["walk"]
+                            if not doc.get("keys") and not doc.get("dx") and not doc.get("dy"):
+                                walk.sample(doc, cur_bus.seat_generation, active_session["camera_ue"], time.monotonic())
+                                return
                             pose = walk.sample(doc, cur_bus.seat_generation, active_session["camera_ue"], time.monotonic())
                             active_session["camera_ue"] = pose
                             active_session["pending_walk"] = (pose, cur_bus.seat_generation, time.monotonic())
@@ -1410,6 +1429,9 @@ def create_stage_runtime_app(
                                                     active_session["stage_rc"] = rc
                                                 camera = active_session["active_camera_id"]
                                             move(rc, camera, target)
+                                            with state_lock:
+                                                if active_session.get("bus") is cur_bus:
+                                                    active_session["walk_applied"] = (time.monotonic(), gen, camera, target)
                                             time.sleep(1/60)
                                     finally:
                                         with state_lock:

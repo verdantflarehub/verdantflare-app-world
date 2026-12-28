@@ -254,15 +254,23 @@ type StageRuntimeIdentity struct {
 }
 
 // StageRuntimeEvent is a supervisor/frame-bus event.
+type WalkStop struct {
+	SessionID      string     `json:"session_id"`
+	SeatGeneration int64      `json:"seat_generation"`
+	CameraID       string     `json:"camera_id"`
+	Location       [3]float64 `json:"location_cm"`
+	Rotation       [4]float64 `json:"rotation_quat_xyzw"`
+}
 type StageRuntimeEvent struct {
-	Seq              int64  `json:"seq"`
-	Type             string `json:"type"`
-	FrameID          int64  `json:"frame_id"`
-	Reason           string `json:"reason,omitempty"`
-	FromMode         string `json:"from_mode,omitempty"`
-	ActiveMode       string `json:"active_mode,omitempty"`
-	WorkerGeneration int64  `json:"worker_generation,omitempty"`
-	ExitCode         *int   `json:"exit_code,omitempty"`
+	Walk             *WalkStop `json:"walk,omitempty"`
+	Seq              int64     `json:"seq"`
+	Type             string    `json:"type"`
+	FrameID          int64     `json:"frame_id"`
+	Reason           string    `json:"reason,omitempty"`
+	FromMode         string    `json:"from_mode,omitempty"`
+	ActiveMode       string    `json:"active_mode,omitempty"`
+	WorkerGeneration int64     `json:"worker_generation,omitempty"`
+	ExitCode         *int      `json:"exit_code,omitempty"`
 }
 
 // StageTelemetry is the 240-frame four-stage frame-time window.
