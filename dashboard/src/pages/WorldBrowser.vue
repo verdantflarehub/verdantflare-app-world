@@ -13,6 +13,7 @@ import { publicationIdentity, publicationPrincipal } from '../platform/publicati
 import { rememberPosition, recalledPosition } from '../platform/route-memory'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
+import { sceneStage, stageEntries, type StageBadge } from '../platform/scene-stage'
 import { createStageClient } from '../platform/stage-client'
 import { callTool } from '../platform/mcp'
 import { useHost } from '../platform/host'
@@ -130,21 +131,20 @@ const assetType = computed({
   set: value => { void router.replace({ path: route.path, query: { ...route.query, asset_type: value || undefined, asset: undefined, version: undefined } }) },
 })
 const domain=computed(()=>catalogDomain(route.path))
-const stageReady = ref<Record<string, boolean>>({})
+const stageReady = ref<Record<string, StageBadge | undefined>>({})
 async function inspectStages(cards: AssetItem[], generation: number) {
   const probe = createStageClient(appSDK)
   const pending = [...cards]
+  const entries = await stageEntries(probe).catch(() => null)
+  if (!entries) { probe.dispose(); return }
   async function next() {
     while (alive && !hidden && generation === listGeneration && pending.length) {
       const item = pending.shift()!
       const asset = item.asset_id, version = item.head_asset_version_id
-      let ready = false
+      let ready: StageBadge | undefined
       try {
         const source = readAsset(await callTool('world.get', { asset_id: asset, asset_version_id: version }), asset, version).manifest.source
-        if (source.kind !== 'world_draft') {
-          await probe.call('stage.backdrop', { project_id: source.project_id, set_revision_id: source.project_revision_id })
-          ready = true
-        }
+        ready = await sceneStage(probe, source, entries!)
       } catch { /* Details explain why the package cannot be read. */ }
       if (alive && generation === listGeneration) stageReady.value[version] = ready
     }
@@ -259,7 +259,7 @@ if(rememberedShotList){assets.value=rememberedShotList.items;cursor.value=rememb
       <div v-if="loading && !assets.length" class="state loading-state" role="status">正在读取资产…</div>
       <section v-else aria-label="可复用资产"><div v-if="assets.length === 0 && !error" class="state empty-state"><strong>没有匹配的资产</strong><span>可以调整分类或搜索，或先收录一份值得学习的内容。</span><RouterLink class="btn" to="/collections">收录内容</RouterLink></div><section v-for="group in sections" :key="group.key">
           <div v-if="group.label" class="person-heading"><h3>{{group.label}}</h3><span>{{group.cards.length}} 份资料</span></div>
-          <div class="asset-grid" :class="{'sound-grid':domain?.key==='sound'}"><button v-for="asset in group.cards" :key="asset.asset_id" class="asset-card" :class="{'sound-card':assetDomain(asset.asset_type)?.key==='sound'}" @click="openAsset(asset)"><span v-if="assetDomain(asset.asset_type)?.key==='sound'" class="sound-symbol" aria-hidden="true"><svg viewBox="0 0 100 48"><path d="M8 20v8M20 12v24M32 6v36M44 16v16M56 3v42M68 14v20M80 8v32M92 20v8"/></svg></span><AssetCardArt v-else :asset="asset"/><span class="card-body"><small>{{assetDomain(asset.asset_type)?.label||'其他'}} · {{assetTypeLabel(asset.asset_type)}}{{showSceneReferencePreview&&assetDomain(asset.asset_type)?.key==='scene'&&asset.asset_type!=='prop'?' · 空景 · 无人物':''}}</small><strong>{{asset.name}}</strong><small v-if="stageReady[asset.head_asset_version_id]">UE5 实时片场</small><span v-if="!group.label">{{asset.subjects.join('、')||'暂无标签'}}</span></span><span class="card-foot">{{assetDomain(asset.asset_type)?.key==='sound'?'查看试听与版本':'查看成果'}} <span>↗</span></span></button></div></section><button v-if="cursor" class="btn detail-action" :disabled="loading" @click="loadWorld(true)">加载更多资产</button></section>
+          <div class="asset-grid" :class="{'sound-grid':domain?.key==='sound'}"><button v-for="asset in group.cards" :key="asset.asset_id" class="asset-card" :class="{'sound-card':assetDomain(asset.asset_type)?.key==='sound'}" @click="openAsset(asset)"><span v-if="assetDomain(asset.asset_type)?.key==='sound'" class="sound-symbol" aria-hidden="true"><svg viewBox="0 0 100 48"><path d="M8 20v8M20 12v24M32 6v36M44 16v16M56 3v42M68 14v20M80 8v32M92 20v8"/></svg></span><AssetCardArt v-else :asset="asset"/><span v-if="stageReady[asset.head_asset_version_id]" class="stage-badge">{{stageReady[asset.head_asset_version_id]}}</span><span class="card-body"><small>{{assetDomain(asset.asset_type)?.label||'其他'}} · {{assetTypeLabel(asset.asset_type)}}{{showSceneReferencePreview&&assetDomain(asset.asset_type)?.key==='scene'&&asset.asset_type!=='prop'?' · 空景 · 无人物':''}}</small><strong>{{asset.name}}</strong><span v-if="!group.label">{{asset.subjects.join('、')||'暂无标签'}}</span></span><span class="card-foot">{{assetDomain(asset.asset_type)?.key==='sound'?'查看试听与版本':'查看成果'}} <span>↗</span></span></button></div></section><button v-if="cursor" class="btn detail-action" :disabled="loading" @click="loadWorld(true)">加载更多资产</button></section>
     </template>
     <template v-else>
       <div v-if="detailLoading" class="state" role="status">正在读取固定版本…</div>
@@ -275,7 +275,7 @@ if(rememberedShotList){assets.value=rememberedShotList.items;cursor.value=rememb
           @open-live-stage="openLiveStageWorkbench"
         />
         <template v-else>
-          <component :is="isReferenceAsset(selectedAsset.manifest.asset_type)?ReferenceAssetDetail:AssetResults" :key="selectedAsset.asset_id+':'+selectedAsset.asset_version_id" :asset="selectedAsset" :parents="[{label:'数字世界',to:domain?'/':listRoute},...(domain?[{label:domain.label,to:listRoute}]:[])]" @new-project="newProject" @use-project="bringIntoProject"><div class="asset-actions"><button v-if="assetDomain(selectedAsset.manifest.asset_type)?.key === 'scene'" class="btn" @click="openSetReview">片场审阅 →</button><button v-if="assetDomain(selectedAsset.manifest.asset_type)?.key === 'scene'" class="btn primary" @click="openLiveStageWorkbench">L1 实时影棚 (UE5 + DLSS 5) →</button><template v-if="detectedSetPackage"><button class="btn primary" :disabled="setViewerBusy" @click="openWorldSetViewer">在片场查看器中打开</button><button class="btn" :disabled="setPackageDownloading" @click="downloadWorldSetPackageDirect">{{ setPackageDownloading ? '正在读取片场包…' : '下载片场包' }}</button></template><span class="version-pill">固定版本 {{shortID(selectedAsset.asset_version_id)}}</span><button class="btn" @click="bringIntoProject">选择项目并引用此版本</button></div><div v-if="setViewerState === 'not_installed'" class="state" role="status" style="margin-top:12px"><strong>当前工作站尚未安装「片场查看器 (viewer)」</strong><span>安装后可在浏览器内三维环绕、第一人称漫游与核对 Blender 实拍机位；您仍可直接下载片场包。</span><button class="btn" @click="openSetViewerAppCenter">前往应用中心安装</button></div><div v-else-if="setViewerState === 'forbidden'" class="state error-state" role="alert" style="margin-top:12px"><strong>无访问权限</strong><span>当前会话无权打开片场查看器或读取此固定资产版本。</span></div></component>
+          <component :is="isReferenceAsset(selectedAsset.manifest.asset_type)?ReferenceAssetDetail:AssetResults" :key="selectedAsset.asset_id+':'+selectedAsset.asset_version_id" :asset="selectedAsset" :parents="[{label:'数字世界',to:domain?'/':listRoute},...(domain?[{label:domain.label,to:listRoute}]:[])]" @new-project="newProject" @use-project="bringIntoProject"><div class="asset-actions"><button v-if="assetDomain(selectedAsset.manifest.asset_type)?.key === 'scene'" class="btn" @click="openSetReview">片场审阅 →</button><button v-if="assetDomain(selectedAsset.manifest.asset_type)?.key === 'scene'" class="btn primary" @click="openLiveStageWorkbench">用 UE5 打开</button><template v-if="detectedSetPackage"><button class="btn primary" :disabled="setViewerBusy" @click="openWorldSetViewer">在片场查看器中打开</button><button class="btn" :disabled="setPackageDownloading" @click="downloadWorldSetPackageDirect">{{ setPackageDownloading ? '正在读取片场包…' : '下载片场包' }}</button></template><span class="version-pill">固定版本 {{shortID(selectedAsset.asset_version_id)}}</span><button class="btn" @click="bringIntoProject">选择项目并引用此版本</button></div><div v-if="setViewerState === 'not_installed'" class="state" role="status" style="margin-top:12px"><strong>当前工作站尚未安装「片场查看器 (viewer)」</strong><span>安装后可在浏览器内三维环绕、第一人称漫游与核对 Blender 实拍机位；您仍可直接下载片场包。</span><button class="btn" @click="openSetViewerAppCenter">前往应用中心安装</button></div><div v-else-if="setViewerState === 'forbidden'" class="state error-state" role="alert" style="margin-top:12px"><strong>无访问权限</strong><span>当前会话无权打开片场查看器或读取此固定资产版本。</span></div></component>
           <details class="detail-panel"><summary>资产信息与已保存文件</summary>
             <dl class="facts"><dt>资产类型</dt><dd>{{selectedAsset.manifest.asset_type}}</dd><dt>主体</dt><dd>{{selectedAsset.manifest.subjects.join('、') || '未标主体'}}</dd><template v-if="selectedAsset.manifest.source.kind === 'world_draft'"><dt>来源工作区修订</dt><dd>{{shortID(selectedAsset.manifest.source.draft_id)}} · {{shortID(selectedAsset.manifest.source.draft_revision_id)}}</dd></template><template v-else><dt>来源项目修订</dt><dd>{{shortID(selectedAsset.manifest.source.project_id)}} · {{shortID(selectedAsset.manifest.source.project_revision_id)}}</dd></template></dl>
             <ul class="plain-list"><li v-for="file in selectedAsset.manifest.files" :key="file.file_id"><span>{{file.path}}</span><small>{{file.role}} · {{shortID(file.file_id)}}</small></li></ul><button v-if="selectedAsset.manifest.source.kind !== 'world_draft'" class="btn detail-action" @click="openSource">查看来源项目的固定修订</button>
@@ -335,4 +335,6 @@ select { width: 100%; border: 1px solid var(--line); border-radius: 8px; backgro
 @media(max-width:800px) { .content-grid { grid-template-columns:1fr; } }
 .asset-grid.sound-grid{grid-template-columns:repeat(auto-fill,minmax(min(100%,420px),1fr))}.asset-card.sound-card{display:grid;grid-template-columns:80px minmax(0,1fr);align-items:center;padding:20px;gap:14px}.sound-symbol{grid-row:1/3;display:grid;place-items:center;align-self:stretch;border-radius:10px;background:var(--accent-soft);color:var(--accent)}.sound-symbol svg{width:64px;max-width:100%;fill:none;stroke:currentColor;stroke-width:3;stroke-linecap:round}.sound-card .card-body,.sound-card .card-foot{padding:0;min-width:0}.sound-card .card-foot{border:0;color:var(--accent)}.sound-card strong{overflow-wrap:anywhere}
 @media(max-width:600px){.asset-grid.sound-grid{grid-template-columns:repeat(auto-fill,minmax(min(100%,420px),1fr))}.asset-card.sound-card{grid-template-columns:54px minmax(0,1fr);padding:16px}}
+.asset-grid .asset-card:has(.stage-badge) {position:relative}
+.stage-badge {position:absolute;z-index:1;top:10px;right:10px;border-radius:14px;padding:5px 10px;color:white;background:#006b60;font-size:12px;line-height:1.4}
 </style>

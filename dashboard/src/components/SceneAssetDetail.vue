@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, toRef, watch } from 'vue'
 import { assetFileText, assetFileURL, slot } from '../platform/asset-media'
+import { sceneStage, stageEntries, type StageBadge } from '../platform/scene-stage'
 import { createStageClient } from '../platform/stage-client'
 import { createReadClient } from '../platform/client'
 import { useHost } from '../platform/host'
@@ -32,20 +33,22 @@ const client = createReadClient(appSDK, 'world')
 const identity = publicationIdentity(appSDK.context.get())
 const previewOwner = {}
 const stageReason = ref('')
+const stageBadge = ref<StageBadge>()
 watch(() => props.asset, async (asset, _, cleanup) => {
-  const source = asset.manifest.source
-  if (source.kind === 'world_draft') {
-    stageReason.value = '草稿没有可用的 UE5 来源修订'
-    return
-  }
-  stageReason.value = '正在检查灯光机位文件…'
+  stageBadge.value = undefined
+  stageReason.value = '正在检查片场…'
   const probe = createStageClient(appSDK)
   cleanup(() => probe.dispose())
   try {
-    await probe.call('stage.backdrop', { project_id: source.project_id, set_revision_id: source.project_revision_id })
-    if (!probe.disposed) stageReason.value = ''
-  } catch {
-    if (!probe.disposed) stageReason.value = '无法读取来源修订的灯光机位或模型，请检查片场包及读取权限'
+    const entries = await stageEntries(probe).catch(() => null)
+    if (!entries) throw new Error('暂时无法读取片场状态，请刷新重试')
+    const badge = await sceneStage(probe, asset.manifest.source, entries)
+    if (!probe.disposed) {
+      stageBadge.value = badge
+      stageReason.value = ''
+    }
+  } catch (err) {
+    if (!probe.disposed) stageReason.value = err instanceof Error ? err.message : '无法打开片场'
   }
 }, { immediate: true })
 
@@ -393,7 +396,7 @@ onBeforeUnmount(() => {
         </button>
         <button class="btn" @click="emit('use-project')">选择项目并引用</button>
         <button :disabled="!!stageReason" class="btn wf-btn-stage" @click="emit('open-live-stage')">
-          用 UE5 打开
+          {{ stageBadge === 'UE5 运行中' ? '进入实时片场' : stageBadge === '准备中' ? '查看片场进度' : '用 UE5 打开' }}
         </button>
         <small v-if="stageReason">{{ stageReason }}</small>
         <button
@@ -415,7 +418,7 @@ onBeforeUnmount(() => {
     <div v-if="viewerState === 'not_installed'" class="wf-banner" role="status">
       <div>
         <strong>当前工作站尚未安装「片场查看器 (viewer)」</strong>
-        <p>安装后可在浏览器全屏三维环绕、漫游并核对实拍机位；当前仍可直接浏览端侧 L0 空景或一键下载片场包。</p>
+        <p>安装后可在浏览器全屏三维环绕、漫游并核对实拍机位；当前仍可直接浏览场景预览或一键下载片场包。</p>
       </div>
       <button class="btn primary" @click="openViewerAppCenter">前往应用中心安装</button>
     </div>
@@ -436,7 +439,7 @@ onBeforeUnmount(() => {
                   :aria-selected="heroMode === 'l0'"
                   @click="heroMode = 'l0'"
                 >
-                  {{ info.roamFiles ? '模型漫游' : 'L0 SparkJS 端侧漫游 · $0' }}
+                  {{ info.roamFiles ? '模型漫游' : '网页漫游' }}
                 </button>
                 <button
                   type="button"
@@ -447,7 +450,7 @@ onBeforeUnmount(() => {
                   主机位基准静帧
                 </button>
               </div>
-              <span v-else-if="info.has3DPreview" class="wf-optical-badge">{{ info.roamFiles ? '模型漫游' : 'L0 SparkJS 端侧漫游 · $0' }}</span>
+              <span v-else-if="info.has3DPreview" class="wf-optical-badge">{{ info.roamFiles ? '模型漫游' : '网页漫游' }}</span>
               <span v-if="heroMode === 'l0' && roamView.label" class="wf-optical-badge">{{ roamView.label }}</span>
               <span v-else-if="activeCamera" class="wf-optical-badge">
                 {{ activeCamera.id }} · {{ activeCamera.label }} · {{ activeCamera.focalLabel }}
@@ -579,12 +582,8 @@ onBeforeUnmount(() => {
             </dd>
             <dt>质量与门禁</dt>
             <dd>{{ info.gateSummary }}</dd>
-            <dt>三级片场</dt>
-            <dd class="wf-tier-badges">
-              <span class="wf-tier-badge" :class="{ off: !info.tiers.l0 }">L0 漫游 {{ info.tiers.l0 ? '✓' : '—' }}</span>
-              <span class="wf-tier-badge" :class="{ off: !info.tiers.l1 }">L1 影棚 {{ info.tiers.l1 ? '✓' : '—' }}</span>
-              <span class="wf-tier-badge" :class="{ off: !info.tiers.l2 }">L2 母带 {{ info.tiers.l2 ? '✓' : '—' }}</span>
-            </dd>
+            <dt>实时片场</dt>
+            <dd><span v-if="stageBadge" class="wf-tier-badge">{{ stageBadge }}</span><span v-else>暂无</span></dd>
           </dl>
         </section>
 
