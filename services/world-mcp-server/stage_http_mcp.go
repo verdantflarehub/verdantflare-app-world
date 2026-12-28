@@ -416,6 +416,7 @@ type stageSignalingView struct {
 }
 
 type stageSessionView struct {
+	Collision         bool                        `json:"collision"`
 	SessionID         string                      `json:"session_id"`
 	StageSessionID    string                      `json:"stage_session_id"`
 	ProjectID         string                      `json:"project_id"`
@@ -518,7 +519,7 @@ func (s *Server) stageView(ctx context.Context, auth Authority, projectID, sessi
 		return stageSessionView{}, err
 	}
 	enh, caps := enhancerViews(v.Enhancer, s.stage.now())
-	return stageSessionView{SessionID: v.SessionID, StageSessionID: v.SessionID, ProjectID: v.ProjectID, SetRevisionID: v.SetRevisionID,
+	return stageSessionView{Collision: v.Collision, SessionID: v.SessionID, StageSessionID: v.SessionID, ProjectID: v.ProjectID, SetRevisionID: v.SetRevisionID,
 		State: v.State, Generation: v.Generation, SeatRole: seatRole(v.Seat, auth.UserID), SeatGeneration: v.Seat.Generation,
 		Signaling: stageSignaling(), Enhancer: enh, Capabilities: caps, Lights: v.Lights, Camera: v.Camera, Cameras: v.Cameras,
 		CommandSeq: v.CommandSeq, IdleTimeoutSec: v.IdleTimeoutSec, IdleRemainingSec: v.IdleRemainingSec, LeaseRemainingSec: v.LeaseRemainingSec,
