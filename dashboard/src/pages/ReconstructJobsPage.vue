@@ -585,7 +585,7 @@ async function closeStage(row: StageInstance) {
         <button type="button" class="vmp-tab" :class="{ active: activeTab === 'mcp' }" @click="activeTab = 'mcp'">MCP</button>
       </nav>
       <button type="button" class="vmp-refresh-pill" :disabled="activeTab === 'instances' ? instanceBusy : loading" @click="activeTab === 'instances' ? loadStages() : refresh()" >
-        {{ loading ? '同步中…' : '刷新数据' }}
+        {{ (activeTab === 'instances' ? instanceBusy : loading) ? '同步中…' : '刷新数据' }}
       </button>
     </div>
 
@@ -1837,7 +1837,8 @@ body[data-theme=light] .vmp-head :is(.vmp-breadcrumb, .vmp-bc-cur, .vmp-subtitle
 @media(max-width:980px){
   .st-list article{grid-template-columns:100px minmax(0,1fr);gap:10px}
   .st-list dl,.st-actions{grid-column:1/-1}
-  .st-actions{justify-content:flex-start}
+  .st-actions{justify-content:stretch}
+  .st-actions button{flex:1}
   .st-list .st-filters button{padding:6px 9px}
   .st-list .st-capacity{display:flex;align-items:center;gap:12px}
 }
