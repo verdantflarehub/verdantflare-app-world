@@ -275,6 +275,7 @@ function formatError(cause: unknown): string {
 
 async function openLiveStage() {
   if (busy.value) return
+  disconnected.value = false
   if (!projectId.value || !revision.value) {
     errorMessage.value = '进入 L1 5090 实时影棚需指定有效的项目上下文与固定场景资产版本。'
     return
@@ -365,6 +366,7 @@ async function openLiveStage() {
       onChannelError: err => {
         if (err.code === 'STAGE_DISCONNECTED') {
           held.clear()
+          disconnected.value = true
           leaveLiveStage('片场已断线，请重新进入')
         }
         errorMessage.value = formatError(err)
@@ -385,6 +387,7 @@ async function openLiveStage() {
 async function switchTier(targetTier: StageTier) {
   errorMessage.value = ''
   if (targetTier === 'L0') {
+    disconnected.value = false
     tier.value = 'L0'
     return
   }
@@ -736,6 +739,7 @@ const stopContext = sdk.context.subscribe(() => {
   }
 }
 
+const disconnected = ref(false)
 const collision = ref<boolean>()
 const held = new Set<string>()
 let dx = 0, dy = 0, seq = Date.now() * 1000, lastTouch = 0
@@ -845,7 +849,12 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div v-if="tier === 'L0'" class="ls-stage-wrap ls-l0">
+      <div v-if="disconnected && tier === 'L0'" class="ls-stage-wrap ls-disconnected">
+        <strong>画面连接已断开</strong>
+        <span>片场仍在运行时，可从原来的位置继续。</span>
+        <button class="btn primary" :disabled="busy" @click="openLiveStage">重新连接</button>
+      </div>
+      <div v-else-if="tier === 'L0'" class="ls-stage-wrap ls-l0">
         <StageL0Viewer v-if="projectId && assetVersionId" :key="projectId + assetVersionId" :load="loadL0Backdrop" />
         <span class="ls-corner-tag left">L0 WebGL2 / SparkJS 端侧漫游 · 服务端 GPU 0 MiB</span>
         <div class="ls-l0-callout">
@@ -1177,6 +1186,7 @@ onBeforeUnmount(() => {
 .ls-tiers button.active, .ls-seg button.active { background: rgba(42, 122, 92, 0.18); border-color: rgba(42, 122, 92, 0.75); font-weight: 600; }
 .ls-fallback-bar { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 14px; border-radius: 8px; background: rgba(217, 140, 20, 0.14); border: 1px solid rgba(217, 140, 20, 0.6); font-size: 13px; flex-wrap: wrap; }
 .ls-stage-wrap { position: relative; aspect-ratio: 16 / 9; background: #0d1210; color: #e7efe9; border-radius: 10px; overflow: hidden; display: flex; align-items: center; justify-content: center; user-select: none; }
+.ls-disconnected {display:flex;align-items:center;justify-content:center;flex-direction:column;gap:16px;color:#f2faf8}
 .ls-video { width: 100%; height: 100%; object-fit: contain; background: #090c0b; }
 .ls-l0-callout { position: absolute; left: 12px; bottom: 12px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 6px 10px; border-radius: 8px; background: rgba(8, 12, 10, 0.78); font-size: 12px; max-width: calc(100% - 160px); }
 .ls-center-callout { max-width: 540px; text-align: center; display: flex; flex-direction: column; gap: 10px; align-items: center; padding: 24px; }
