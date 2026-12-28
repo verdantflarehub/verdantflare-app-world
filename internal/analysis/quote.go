@@ -1,10 +1,13 @@
 package analysis
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"time"
+
+	"github.com/verdantflarehub/verdantflare-app-world/internal/strictjson"
 )
 
 const budgetPath = "/v1/budget"
@@ -55,14 +58,14 @@ func (c *GoogleChannel) QuoteObservations(ctx context.Context, org, model string
 		return out, err
 	}
 	var catalog struct {
-		Source string
+		Source string `json:"source"`
 		Models []struct {
 			ModelID   string `json:"model_id"`
-			Operation string
-			Unit      string
-		}
+			Operation string `json:"operation"`
+			Unit      string `json:"unit"`
+		} `json:"models"`
 	}
-	if json.Unmarshal(data, &catalog) != nil || catalog.Source != "google" || catalog.Models == nil {
+	if strictjson.Decode(bytes.NewReader(data), int64(len(data)), &catalog) != nil || catalog.Source != "google" || catalog.Models == nil {
 		return out, ErrUnavailable
 	}
 	found := false
@@ -87,25 +90,27 @@ func (c *GoogleChannel) QuoteObservations(ctx context.Context, org, model string
 	if err != nil {
 		return out, err
 	}
-	var reply struct {
-		Source    string
-		ModelID   string `json:"model_id"`
-		Operation string
-		Status    string
-		Unit      string
-		Count     int
-		Amount    json.RawMessage
-		Reason    json.RawMessage
-		Items     json.RawMessage
-	}
-	if json.Unmarshal(data, &reply) != nil || reply.Source != "google" || reply.Operation != op ||
-		reply.ModelID != model || reply.Unit != "USD" || reply.Count != count || reply.Items != nil {
+	// The transport rejects identical duplicate keys. Use exact lookups here
+	// because struct unmarshalling also treats "Amount" as "amount".
+	var reply map[string]json.RawMessage
+	if json.Unmarshal(data, &reply) != nil || len(reply) != 8 {
 		return out, ErrUnavailable
 	}
-	switch reply.Status {
+	for key, expected := range map[string]string{"source": "google", "model_id": model, "operation": op, "unit": "USD"} {
+		var actual string
+		if json.Unmarshal(reply[key], &actual) != nil || actual != expected {
+			return out, ErrUnavailable
+		}
+	}
+	var quoted int
+	var status string
+	if json.Unmarshal(reply["count"], &quoted) != nil || quoted != count || json.Unmarshal(reply["status"], &status) != nil {
+		return out, ErrUnavailable
+	}
+	switch status {
 	case "unknown":
 		var reason string
-		if string(reply.Amount) != "null" || json.Unmarshal(reply.Reason, &reason) != nil || reason == "" {
+		if string(reply["amount"]) != "null" || json.Unmarshal(reply["reason"], &reason) != nil || reason == "" {
 			return out, ErrUnavailable
 		}
 		out.Reason = "estimate_unavailable"
@@ -114,7 +119,7 @@ func (c *GoogleChannel) QuoteObservations(ctx context.Context, org, model string
 		}
 	case "estimated":
 		var amount string
-		if string(reply.Reason) != "null" || json.Unmarshal(reply.Amount, &amount) != nil || !positiveAmount.MatchString(amount) {
+		if string(reply["reason"]) != "null" || json.Unmarshal(reply["amount"], &amount) != nil || !positiveAmount.MatchString(amount) {
 			return out, ErrUnavailable
 		}
 		out.AmountUSD = &amount

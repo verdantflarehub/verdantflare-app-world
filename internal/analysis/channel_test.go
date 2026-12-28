@@ -225,6 +225,45 @@ func TestObservationQuoteOnlySendsModelAndStepCount(t *testing.T) {
 	}
 }
 
+func TestObservationQuoteExactFields(t *testing.T) {
+	c, err := NewGoogleChannel("https://channel.internal", strings.Repeat("x", 32), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := Source{DurationMS: 61000, HasAudio: true, SHA256: strings.Repeat("a", 64)}
+	const catalog = `{"source":"google","models":[{"model_id":"gemini","operation":"world.analyze","unit":"USD"}]}`
+	const quote = `{"source":"google","model_id":"gemini","operation":"world.analyze","unit":"USD","count":4,"status":"estimated","amount":"8","reason":null}`
+	for _, tc := range []struct {
+		name, list, result string
+		calls              int
+	}{
+		{"catalog balance", strings.Replace(catalog, "{", `{"balance":9,`, 1), quote, 1},
+		{"model alias", strings.Replace(catalog, `"model_id":`, `"MODEL_ID":"other","model_id":`, 1), quote, 1},
+		{"amount alias", catalog, strings.Replace(quote, `"reason":`, `"Amount":"0","reason":`, 1), 2},
+		{"wrong case", catalog, strings.Replace(quote, "amount", "Amount", 1), 2},
+		{"platform points", catalog, strings.Replace(quote, "{", `{"points":0,`, 1), 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			c.http.Transport = analysisTransport(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if req.URL.Path != "/v1/budget" || calls > tc.calls {
+					t.Fatal("unexpected request")
+				}
+				body := tc.list
+				if calls == 2 {
+					body = tc.result
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			q, err := c.QuoteObservations(t.Context(), execOrg, "gemini", source)
+			if !errors.Is(err, ErrUnavailable) || q.AmountUSD != nil || calls != tc.calls {
+				t.Fatal(q, err, calls)
+			}
+		})
+	}
+}
+
 func TestAnalysisSubmissionsDoNotForwardHistoricalLimits(t *testing.T) {
 	_, _, a, p, r := learningFixture(t)
 	c, err := NewGoogleChannel("https://channel.internal", strings.Repeat("x", 32), "")
