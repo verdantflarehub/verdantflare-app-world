@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, toRef, watch } from 'vue'
 import { assetFileText, assetFileURL, slot } from '../platform/asset-media'
+import { createStageClient } from '../platform/stage-client'
 import { createReadClient } from '../platform/client'
 import { useHost } from '../platform/host'
 import { publicationIdentity } from '../platform/publication-client'
@@ -30,6 +31,23 @@ const { appSDK } = useHost()
 const client = createReadClient(appSDK, 'world')
 const identity = publicationIdentity(appSDK.context.get())
 const previewOwner = {}
+const stageReason = ref('')
+watch(() => props.asset, async (asset, _, cleanup) => {
+  const source = asset.manifest.source
+  if (source.kind === 'world_draft') {
+    stageReason.value = '草稿没有可用的 UE5 来源修订'
+    return
+  }
+  stageReason.value = '正在检查灯光机位文件…'
+  const probe = createStageClient(appSDK)
+  cleanup(() => probe.dispose())
+  try {
+    await probe.call('stage.backdrop', { project_id: source.project_id, set_revision_id: source.project_revision_id })
+    if (!probe.disposed) stageReason.value = ''
+  } catch {
+    if (!probe.disposed) stageReason.value = '无法读取来源修订的灯光机位或模型，请检查片场包及读取权限'
+  }
+}, { immediate: true })
 
 const rawSetJson = ref<string | null>(null)
 const rawRigJson = ref<string | null>(null)
@@ -374,9 +392,10 @@ onBeforeUnmount(() => {
           {{ downloadingId === info.downloadTargetFile.file_id ? '正在读取片场包…' : '下载片场包' }}
         </button>
         <button class="btn" @click="emit('use-project')">选择项目并引用</button>
-        <button v-if="info.tiers.l1" class="btn wf-btn-stage" @click="emit('open-live-stage')">
-          进入 L1 实时影棚 (UE5 + DLSS 5) →
+        <button :disabled="!!stageReason" class="btn wf-btn-stage" @click="emit('open-live-stage')">
+          用 UE5 打开
         </button>
+        <small v-if="stageReason">{{ stageReason }}</small>
         <button
           v-if="detectedPackage"
           class="btn primary"

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, onMounted, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useHost } from '../platform/host'
 import StageL0Viewer, { type L0Backdrop, type L0BackdropCamera } from '../components/StageL0Viewer.vue'
@@ -50,9 +50,10 @@ const assetVersionId = computed(() => {
   const q = typeof route.query.version === 'string' ? route.query.version : ''
   return p || q
 })
+const revision = computed(() => typeof route.query.revision === "string" ? route.query.revision : assetVersionId.value)
 const projectId = computed(() => {
   const q = typeof route.query.project === 'string' ? route.query.project : ''
-  return q || sdk.context.get().projectId || ''
+  return q || ''
 })
 const setId = computed(() => (typeof route.query.set === 'string' && route.query.set ? route.query.set : 'default'))
 
@@ -67,7 +68,7 @@ const pcGeneration = ref(0)
 const renegotiations = ref(0)
 const historyResetPulse = ref(false)
 
-const enhMode = ref<EnhancerMode>('split')
+const enhMode = ref<EnhancerMode>('on')
 const passes = ref<1 | 2>(1)
 const intensity = ref(0.85)
 const localTone = ref(0.0)
@@ -135,7 +136,7 @@ async function backdropFileURL(file: BackdropFileView): Promise<string> {
   const res = (await sdk.capabilities.call('artifact.read', {
     mode: 'download',
     content_ref: file.content_ref,
-    access: { project_id: projectId.value, project_revision_id: assetVersionId.value },
+    access: { project_id: projectId.value, project_revision_id: revision.value },
   })) as { content_path?: unknown }
   const path = res?.content_path
   if (typeof path !== 'string' || !path.startsWith('/studio/')) throw new Error(`片场文件 ${file.path} 的下载地址无效。`)
@@ -147,7 +148,7 @@ async function loadL0Backdrop(): Promise<L0Backdrop> {
   if (!projectId.value || !assetVersionId.value) throw new Error('L0 预览需要项目与固定片场版本。')
   const view = await ensureClient().call<BackdropView>('stage.backdrop', {
     project_id: projectId.value,
-    set_revision_id: assetVersionId.value,
+    set_revision_id: revision.value,
   })
   const [glb, spz] = await Promise.all([backdropFileURL(view.scene_glb), view.scene_spz ? backdropFileURL(view.scene_spz) : Promise.resolve(undefined)])
   return { scene_glb_url: glb, scene_spz_url: spz, cameras: view.cameras || [] }
@@ -199,7 +200,7 @@ function leaveLiveStage(notice: string) {
   activePeer = null
   if (videoEl.value) videoEl.value.srcObject = null
   session.value = null
-  writeStoredSession(storage, null, projectId.value, assetVersionId.value)
+  writeStoredSession(storage, null, projectId.value, revision.value)
   if (tier.value === 'L1') tier.value = 'L0'
   statusNotice.value = notice
 }
@@ -265,6 +266,7 @@ function relaunchIfExpired(cause: unknown): boolean {
 
 function formatError(cause: unknown): string {
   if (relaunchIfExpired(cause)) return '工作台控制台会话已过期，正在重新打开工作台…'
+  if (cause instanceof StageRequestError && cause.code === 'STAGE_RUNTIME_BUSY') return '片场已开满，请到 World MCP 的实例页关闭一个片场后重试。'
   if (cause instanceof StageRequestError) return `${cause.message} (${cause.code})`
   if (cause instanceof Error && cause.name === 'AbortError') return '页面已隐藏或会话已切换，请求已取消。'
   return cause instanceof Error ? cause.message : '实时片场请求暂时不可用。'
@@ -272,7 +274,7 @@ function formatError(cause: unknown): string {
 
 async function openLiveStage() {
   if (busy.value) return
-  if (!projectId.value || !assetVersionId.value) {
+  if (!projectId.value || !revision.value) {
     errorMessage.value = '进入 L1 5090 实时影棚需指定有效的项目上下文与固定场景资产版本。'
     return
   }
@@ -283,7 +285,7 @@ async function openLiveStage() {
     const client = ensureClient()
     // After a page refresh the previous session may still be streaming: replay its open key to take it over.
     let openKey = makeIdempotencyKey('open')
-    const stored = readStoredSession(storage, projectId.value, assetVersionId.value)
+    const stored = readStoredSession(storage, projectId.value, revision.value)
     if (stored) {
       try {
         const prior = await client.call<StageSessionView>('stage.status', { stage_session_id: stored.sessionId })
@@ -295,11 +297,13 @@ async function openLiveStage() {
         // stale record: open a new session
       }
     }
-    const opened = await client.call<StageSessionView>('stage.open', {
+    const opened = typeof route.query.session === 'string'
+      ? await client.call<StageSessionView>('stage.status', { stage_session_id: route.query.session })
+      : await client.call<StageSessionView>('stage.open', {
       idempotency_key: openKey,
       project_id: projectId.value,
       asset_id: assetId.value || undefined,
-      set_revision_id: assetVersionId.value,
+      set_revision_id: revision.value,
       set_id: setId.value,
       initial_enhancer: {
         mode: enhMode.value,
@@ -313,7 +317,7 @@ async function openLiveStage() {
       },
     })
     applySessionSnapshot(opened)
-    writeStoredSession(storage, { projectId: projectId.value, revisionId: assetVersionId.value, sessionId: opened.stage_session_id, openKey, savedAt: Date.now() }, projectId.value, assetVersionId.value)
+    writeStoredSession(storage, { projectId: projectId.value, revisionId: revision.value, sessionId: opened.stage_session_id, openKey, savedAt: Date.now() }, projectId.value, revision.value)
     tier.value = 'L1'
     // A cold start (image pull, cook) can outlast the open call: poll until the session streams.
     let current: StageSessionView = opened
@@ -344,6 +348,7 @@ async function openLiveStage() {
         seatRole.value = role
         seatGeneration.value = gen
       },
+      onWalk: enabled => { collision.value = enabled },
       onChannelError: err => {
         errorMessage.value = formatError(err)
       },
@@ -678,7 +683,7 @@ async function closeLiveStageManually() {
     })
     session.value = null
     stopStatusPoll()
-    writeStoredSession(storage, null, projectId.value, assetVersionId.value)
+    writeStoredSession(storage, null, projectId.value, revision.value)
     tier.value = 'L0'
     statusNotice.value = 'L1 5090 实时影棚已手动关闭，正在回收 UE5 + Wine/wineserver 双 GPU 上下文并释放物理卡租约至 0 MiB。'
   } catch (cause) {
@@ -712,7 +717,51 @@ const stopContext = sdk.context.subscribe(() => {
   }
 }
 
+const collision = ref<boolean>()
+const held = new Set<string>()
+let dx = 0, dy = 0, seq = Date.now() * 1000, lastTouch = 0
+function walk(stop = false) {
+  if (stop) held.clear()
+  if (seatRole.value !== 'director' || tier.value !== 'L1' || !activePeer) return
+  if (!activePeer.walk([...held], dx, dy, ++seq, seatGeneration.value)) {
+    held.clear()
+    statusNotice.value = '片场连接已断开，请重新进入'
+  } else if (Date.now() - lastTouch > 15000 && session.value) {
+    lastTouch = Date.now()
+    void ensureClient().call('stage.status', { stage_session_id: session.value.stage_session_id, keepalive: true }).catch(() => held.clear())
+  }
+  dx = dy = 0
+}
+function key(event: KeyboardEvent) {
+  if (seatRole.value !== 'director' || tier.value !== 'L1' || event.ctrlKey || event.metaKey || event.altKey) return
+  if (event.target instanceof HTMLElement && event.target.matches('input,textarea,select,[contenteditable]')) return
+  const k = event.key.toLowerCase()
+  if (['[',']'].includes(k) && event.type === 'keydown' && !event.repeat) {
+    const ids = rigCameraIds.value
+    if (ids.length) void selectCamera(ids[(ids.indexOf(activeCamera.value) + (k === '[' ? -1 : 1) + ids.length) % ids.length])
+  }
+  if (!['w','a','s','d','shift'].includes(k)) return
+  if (event.type === 'keyup') { held.delete(k); walk() }
+  else held.add(k)
+}
+function drag(e: PointerEvent) {
+  if (e.buttons === 1) { dx += e.movementX * .15; dy += e.movementY * .15 }
+}
+function stopWalk() { walk(true) }
+let timer = 0
+onMounted(() => {
+  window.addEventListener('keydown', key)
+  window.addEventListener('keyup', key)
+  window.addEventListener('blur', stopWalk)
+  timer = window.setInterval(() => { if (held.size || dx || dy) walk() }, 33)
+  if (route.query.enter === '1' || route.query.session) void openLiveStage()
+})
 onBeforeUnmount(() => {
+  stopWalk()
+  window.clearInterval(timer)
+  window.removeEventListener('keydown', key)
+  window.removeEventListener('keyup', key)
+  window.removeEventListener('blur', stopWalk)
   stopReplayPoll()
   if (replayVideoUrl.value.startsWith('blob:')) URL.revokeObjectURL(replayVideoUrl.value)
   stopStatusPoll()
@@ -813,7 +862,10 @@ onBeforeUnmount(() => {
           @pointerup="onDividerPointerUp"
           @pointercancel="onDividerPointerUp"
         >
-          <video ref="videoEl" class="ls-video" autoplay playsinline muted />
+          <div style="position:absolute;z-index:3;top:12px;left:12px;padding:6px 10px;background:#101916db;color:white;border-radius:8px;pointer-events:none">
+            {{ enhMode === 'off' ? 'UE5 原生' : 'UE5 + DLSS 5' }} · {{ seatRole === 'director' ? 'WASD 行走 · Shift 加速 · 拖动转头 · [ ] 切机位' : '只读' }}{{ collision === false ? ' · 可穿墙' : '' }}
+          </div>
+          <video @pointermove="drag" ref="videoEl" class="ls-video" autoplay playsinline muted />
           <span class="ls-corner-tag left">
             {{ effectiveMode === 'on' ? '整帧实时 DLSS 5 (honest_tench)' : '左：原生 UE5.5.4 Lumen (TSR 100%)' }}
             <template v-if="historyResetPulse"> · HistoryReset=1 已下发</template>

@@ -13,6 +13,7 @@ import { publicationIdentity, publicationPrincipal } from '../platform/publicati
 import { rememberPosition, recalledPosition } from '../platform/route-memory'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
+import { createStageClient } from '../platform/stage-client'
 import { callTool } from '../platform/mcp'
 import { useHost } from '../platform/host'
 import { isID, readAsset, readAssetList, type AssetItem, type AssetOpen } from '../platform/world-model'
@@ -107,15 +108,15 @@ function openSetReview() {
 function openLiveStageWorkbench() {
   const asset = selectedAsset.value
   if (!asset) return
-  const ctxProject = appSDK.context.get().projectId || undefined
-  const srcProject = asset.manifest.source.kind !== 'world_draft' ? asset.manifest.source.project_id : undefined
+  if (asset.manifest.source.kind === 'world_draft') return
+  const srcProject = asset.manifest.source.project_id
   void router.push(
     liveStagePath({
       assetId: asset.asset_id,
       versionId: asset.asset_version_id,
-      projectId: ctxProject || srcProject,
+      projectId: srcProject,
       setId: detectedSetPackage.value?.setId,
-    })
+    }) + `&revision=${encodeURIComponent(asset.manifest.source.project_revision_id)}&enter=1`
   )
 }
 const { appSDK, dashboardHost } = useHost()
@@ -129,6 +130,27 @@ const assetType = computed({
   set: value => { void router.replace({ path: route.path, query: { ...route.query, asset_type: value || undefined, asset: undefined, version: undefined } }) },
 })
 const domain=computed(()=>catalogDomain(route.path))
+const stageReady = ref<Record<string, boolean>>({})
+async function inspectStages(cards: AssetItem[], generation: number) {
+  const probe = createStageClient(appSDK)
+  const pending = [...cards]
+  async function next() {
+    while (alive && !hidden && generation === listGeneration && pending.length) {
+      const item = pending.shift()!
+      const asset = item.asset_id, version = item.head_asset_version_id
+      let ready = false
+      try {
+        const source = readAsset(await callTool('world.get', { asset_id: asset, asset_version_id: version }), asset, version).manifest.source
+        if (source.kind !== 'world_draft') {
+          await probe.call('stage.backdrop', { project_id: source.project_id, set_revision_id: source.project_revision_id })
+          ready = true
+        }
+      } catch { /* Details explain why the package cannot be read. */ }
+      if (alive && generation === listGeneration) stageReady.value[version] = ready
+    }
+  }
+  try { await Promise.all([next(), next()]) } finally { probe.dispose() }
+}
 const sections=computed(()=>domain.value?.key==='character' ? personSections(assets.value) : [{key:'all',label:'',cards:assets.value}])
 const assetTypes=computed(()=>[{value:'',label:'全部类型'},...catalogTypes.filter(t=>!domain.value||(domain.value.types as readonly string[]).includes(t.value))])
 const query=ref(typeof route.query.q==='string'?route.query.q:'')
@@ -166,6 +188,7 @@ async function loadWorld(more = false) {
     if (!alive || hidden || generation !== listGeneration) return
     if (more && data.next_cursor && data.next_cursor === cursor.value) throw new Error('分页没有继续，请刷新重试。')
     assets.value = [...new Map([...(more ? assets.value : []), ...data.items].map(item => [item.asset_id, item])).values()]
+    if (domain.value?.key === 'scene') void inspectStages(data.items, generation)
     cursor.value = data.next_cursor
   } catch (cause) { if (alive && generation === listGeneration) error.value = message(cause) }
   finally { if (alive && generation === listGeneration) { loading.value = false; void restore() } }
@@ -236,7 +259,7 @@ if(rememberedShotList){assets.value=rememberedShotList.items;cursor.value=rememb
       <div v-if="loading && !assets.length" class="state loading-state" role="status">正在读取资产…</div>
       <section v-else aria-label="可复用资产"><div v-if="assets.length === 0 && !error" class="state empty-state"><strong>没有匹配的资产</strong><span>可以调整分类或搜索，或先收录一份值得学习的内容。</span><RouterLink class="btn" to="/collections">收录内容</RouterLink></div><section v-for="group in sections" :key="group.key">
           <div v-if="group.label" class="person-heading"><h3>{{group.label}}</h3><span>{{group.cards.length}} 份资料</span></div>
-          <div class="asset-grid" :class="{'sound-grid':domain?.key==='sound'}"><button v-for="asset in group.cards" :key="asset.asset_id" class="asset-card" :class="{'sound-card':assetDomain(asset.asset_type)?.key==='sound'}" @click="openAsset(asset)"><span v-if="assetDomain(asset.asset_type)?.key==='sound'" class="sound-symbol" aria-hidden="true"><svg viewBox="0 0 100 48"><path d="M8 20v8M20 12v24M32 6v36M44 16v16M56 3v42M68 14v20M80 8v32M92 20v8"/></svg></span><AssetCardArt v-else :asset="asset"/><span class="card-body"><small>{{assetDomain(asset.asset_type)?.label||'其他'}} · {{assetTypeLabel(asset.asset_type)}}{{showSceneReferencePreview&&assetDomain(asset.asset_type)?.key==='scene'&&asset.asset_type!=='prop'?' · 空景 · 无人物':''}}</small><strong>{{asset.name}}</strong><span v-if="!group.label">{{asset.subjects.join('、')||'暂无标签'}}</span></span><span class="card-foot">{{assetDomain(asset.asset_type)?.key==='sound'?'查看试听与版本':'查看成果'}} <span>↗</span></span></button></div></section><button v-if="cursor" class="btn detail-action" :disabled="loading" @click="loadWorld(true)">加载更多资产</button></section>
+          <div class="asset-grid" :class="{'sound-grid':domain?.key==='sound'}"><button v-for="asset in group.cards" :key="asset.asset_id" class="asset-card" :class="{'sound-card':assetDomain(asset.asset_type)?.key==='sound'}" @click="openAsset(asset)"><span v-if="assetDomain(asset.asset_type)?.key==='sound'" class="sound-symbol" aria-hidden="true"><svg viewBox="0 0 100 48"><path d="M8 20v8M20 12v24M32 6v36M44 16v16M56 3v42M68 14v20M80 8v32M92 20v8"/></svg></span><AssetCardArt v-else :asset="asset"/><span class="card-body"><small>{{assetDomain(asset.asset_type)?.label||'其他'}} · {{assetTypeLabel(asset.asset_type)}}{{showSceneReferencePreview&&assetDomain(asset.asset_type)?.key==='scene'&&asset.asset_type!=='prop'?' · 空景 · 无人物':''}}</small><strong>{{asset.name}}</strong><small v-if="stageReady[asset.head_asset_version_id]">UE5 实时片场</small><span v-if="!group.label">{{asset.subjects.join('、')||'暂无标签'}}</span></span><span class="card-foot">{{assetDomain(asset.asset_type)?.key==='sound'?'查看试听与版本':'查看成果'}} <span>↗</span></span></button></div></section><button v-if="cursor" class="btn detail-action" :disabled="loading" @click="loadWorld(true)">加载更多资产</button></section>
     </template>
     <template v-else>
       <div v-if="detailLoading" class="state" role="status">正在读取固定版本…</div>

@@ -216,6 +216,7 @@ export interface SplitXChannelOptions {
   initialSeatRole: StageSeatRole
   initialSeatGeneration: number
   onSeatUpdate?: (role: StageSeatRole, seatGeneration: number) => void
+  onWalk?: (collision: boolean) => void
   onChannelError?: (error: StageRequestError) => void
 }
 
@@ -266,6 +267,7 @@ export function createSplitXChannelController(channelGetter: () => DataChannelLi
       try {
         const msg = JSON.parse(event.data) as Record<string, unknown>
         const kind = msg.type ?? msg.op
+        if (kind === 'walk.ack') options.onWalk?.(msg.collision === true)
         if (kind === 'error' && msg.code === 'DIRECTOR_SEAT_REQUIRED') {
           const gen = typeof msg.seat_generation === 'number' ? msg.seat_generation : seatGeneration + 1
           updateSeat('observer', gen)
@@ -344,6 +346,7 @@ export interface ConnectWebRTCOptions {
   peerFactory?: PeerConnectionFactory
   onRemoteStream?: (stream: unknown) => void
   onSeatUpdate?: (role: StageSeatRole, seatGeneration: number) => void
+  onWalk?: (collision: boolean) => void
   onChannelError?: (error: StageRequestError) => void
 }
 
@@ -465,6 +468,7 @@ export function createStageClient(sdk: AppSDK) {
       initialSeatRole: options.initialSeatRole,
       initialSeatGeneration: options.initialSeatGeneration,
       onSeatUpdate: options.onSeatUpdate,
+      onWalk: options.onWalk,
       onChannelError: options.onChannelError,
     })
 
@@ -579,6 +583,11 @@ export function createStageClient(sdk: AppSDK) {
         get renegotiationCount() { return renegotiationCount },
         get pcGeneration() { return pcGeneration },
         split: splitController,
+        walk(keys: string[], dx: number, dy: number, seq: number, seat: number) {
+          if (dataChannel?.readyState !== 'open') return false
+          dataChannel.send(JSON.stringify({ type: 'walk', keys, dx, dy, seq, seat_generation: seat }))
+          return true
+        },
         async closeSignalingAndPeer() {
           const sid = webrtcSessionId
           closeLocalPeer()
