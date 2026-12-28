@@ -27,6 +27,7 @@ type StageStore interface {
 	// LoadSession is used by the reconciler, which is not tenant scoped.
 	LoadSession(ctx context.Context, sessionID string) (StageSession, error)
 	ListActiveSessions(ctx context.Context) ([]StageSession, error)
+	ListStageFailures(ctx context.Context, org string) ([]StageSession, error)
 	MutateSession(ctx context.Context, orgID, projectID, sessionID string, fn func(*StageSession) error) (StageSession, error)
 	AppendCommand(ctx context.Context, orgID, projectID, sessionID string, cmd StageCommand, fn func(*StageSession, *StageCommand) error) (StageSession, StageCommand, bool, error)
 	SettleCommand(ctx context.Context, orgID, projectID, sessionID string, seq int64, fn func(*StageSession, *StageCommand) error) (StageSession, StageCommand, error)
@@ -167,6 +168,29 @@ func (m *MemoryStageStore) LoadSession(_ context.Context, sessionID string) (Sta
 		return StageSession{}, errStageNotFound
 	}
 	return s.clone(), nil
+}
+
+func (m *MemoryStageStore) ListStageFailures(_ context.Context, org string) ([]StageSession, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	latest := map[[2]string]StageSession{}
+	for _, s := range m.sessions {
+		if s.OrganizationID != org {
+			continue
+		}
+		k := [2]string{s.ProjectID, s.SetRevisionID}
+		old, ok := latest[k]
+		if !ok || s.CreatedAt.After(old.CreatedAt) || s.CreatedAt.Equal(old.CreatedAt) && s.SessionID > old.SessionID {
+			latest[k] = s
+		}
+	}
+	var rows []StageSession
+	for _, s := range latest {
+		if s.State == StageFailed {
+			rows = append(rows, s.clone())
+		}
+	}
+	return rows, nil
 }
 
 func (m *MemoryStageStore) ListActiveSessions(_ context.Context) ([]StageSession, error) {

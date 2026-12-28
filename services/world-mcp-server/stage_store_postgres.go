@@ -241,6 +241,29 @@ func (p *PostgresStageStore) LoadSession(ctx context.Context, sessionID string) 
 	return scanStageSession(p.db.QueryRow(ctx, `SELECT `+stageSessionColumns+` FROM studio.world_stage_sessions WHERE session_id=$1`, sessionID))
 }
 
+// Do not mutate terminal records. A later attempt supersedes a failed one.
+func (p *PostgresStageStore) ListStageFailures(ctx context.Context, org string) ([]StageSession, error) {
+	rows, err := p.db.Query(ctx, `SELECT `+stageSessionColumns+` FROM studio.world_stage_sessions s
+ WHERE organization_id=$1 AND state='failed' AND NOT EXISTS (
+ SELECT 1 FROM studio.world_stage_sessions newer
+ WHERE newer.organization_id=s.organization_id AND newer.project_id=s.project_id
+ AND newer.set_revision_id=s.set_revision_id AND (newer.created_at,newer.session_id)>(s.created_at,s.session_id))
+ ORDER BY created_at DESC LIMIT 20`, org)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []StageSession
+	for rows.Next() {
+		s, e := scanStageSession(rows)
+		if e != nil {
+			return nil, e
+		}
+		result = append(result, s)
+	}
+	return result, rows.Err()
+}
+
 func (p *PostgresStageStore) ListActiveSessions(ctx context.Context) ([]StageSession, error) {
 	rows, err := p.db.Query(ctx, `SELECT `+stageSessionColumns+` FROM studio.world_stage_sessions WHERE state NOT IN ('closed','failed') ORDER BY session_id`)
 	if err != nil {

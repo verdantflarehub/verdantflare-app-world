@@ -40,6 +40,24 @@ func TestDualStageAllocation(t *testing.T) {
 	}
 }
 
+func TestStageFailuresDoNotOccupySlots(t *testing.T) {
+	h := newStageHarness(t)
+	m := h.store.(*MemoryStageStore)
+	m.sessions["failed"] = StageSession{OrganizationID: h.org, SessionID: "failed", ProjectID: h.project, State: StageFailed, SetRevisionID: h.rev}
+	v, e := h.cp.list(context.Background(), h.auth)
+	if e != nil {
+		t.Fatal(e)
+	}
+	result := v.(map[string]any)
+	if result["occupied"] != 0 || len(result["items"].([]map[string]any)) != 1 {
+		t.Fatal(result)
+	}
+	h.open("retry")
+	v, e = h.cp.list(context.Background(), h.auth)
+	if e != nil || len(v.(map[string]any)["items"].([]map[string]any)) != 1 {
+		t.Fatal(e, v)
+	}
+}
 func TestStageListHidesForeignSession(t *testing.T) {
 	f := newStageHTTPFixture(t)
 	f.streamingSession(t)
