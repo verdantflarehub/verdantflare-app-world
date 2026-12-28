@@ -44,9 +44,9 @@ func (s *Service) applyLocalGPU(ctx context.Context, r budgetRequest, q *worldQu
 	switch r.Tool {
 	case "world.reconstruct":
 		route, _ = r.Arguments["route"].(string)
-	case "world.stage.replay_render", "world.stage.enhancer.set":
+	case "world.stage.replay_render":
 		route = "replay"
-	case "world.stage.record_take", "world.stage.sequence_lights", "world.stage.status", "world.stage.open":
+	case "world.stage.enhancer.set", "world.stage.record_take", "world.stage.sequence_lights", "world.stage.status", "world.stage.open":
 		route = "stage"
 	default:
 		return

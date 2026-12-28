@@ -9,6 +9,22 @@ import (
 
 const appService = ".verdantflare-app.svc.cluster.local:"
 
+// Scheduled replay uses its own Cycles client, independent of the live
+// stage and of the bridge used for direct replay.
+func localReplayBackend(bridge *HTTPStageReplayExecutor, scheduler *ReplayScheduler) bool {
+	const replay = "http://world-stage-replay" + appService + "8000"
+	if bridge == nil || bridge.baseURL != replay {
+		return false
+	}
+	if scheduler == nil {
+		return true
+	}
+	cycles, _ := scheduler.Cycles.(*HTTPCyclesClient)
+	files, _ := scheduler.Files.(*HTTPReplayFiles)
+	return cycles != nil && cycles.h != nil && cycles.h.base == "http://world-stage-cycles"+appService+"8000" &&
+		files != nil && files.h != nil && files.h.base == replay
+}
+
 func localExecutionRoutes(scheduler *GPUSchedulerClient, workers [4]*HTTPWorldMirrorClient, stage, replay bool) string {
 	var routes []string
 	for i, row := range []struct{ route, app, env, operator string }{

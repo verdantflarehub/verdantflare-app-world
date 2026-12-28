@@ -21,7 +21,8 @@ func TestBudgetVerifiedGPU(t *testing.T) {
 	for _, c := range []struct {
 		tool, route string
 		free        bool
-	}{{"world.reconstruct", "route_a", true}, {"world.reconstruct", "route_b", false}, {"world.stage.record_take", "", true}, {"world.stage.replay_render", "", false}} {
+	}{{"world.reconstruct", "route_a", true}, {"world.reconstruct", "route_b", false}, {"world.stage.record_take", "", true},
+		{"world.stage.enhancer.set", "", true}, {"world.stage.replay_render", "", false}} {
 		q := worldQuote{Basis: map[string]any{"frame_count": 48}}
 		q.unknown("world", "gpu_minutes", "unknown")
 		svc.applyLocalGPU(context.Background(), budgetRequest{c.tool, map[string]any{"route": c.route}}, &q)
@@ -30,7 +31,7 @@ func TestBudgetVerifiedGPU(t *testing.T) {
 		}
 	}
 	svc.stage.base = "https://other.invalid"
-	if svc.stage.confirmsLocal(context.Background(), "stage") || calls != 4 {
+	if svc.stage.confirmsLocal(context.Background(), "stage") || calls != 5 {
 		t.Fatal("unverified target")
 	}
 }

@@ -6,6 +6,33 @@ import (
 	"testing"
 )
 
+func TestLocalReplayBackend(t *testing.T) {
+	const local = "http://world-stage-replay" + appService + "8000"
+	bridge := &HTTPStageReplayExecutor{baseURL: local}
+	cycles := &HTTPCyclesClient{h: &stageReplayHTTP{base: "http://world-stage-cycles" + appService + "8000"}}
+	files := &HTTPReplayFiles{h: &stageReplayHTTP{base: local}}
+	scheduler := &ReplayScheduler{Cycles: cycles, Files: files}
+	if !localReplayBackend(bridge, nil) || !localReplayBackend(bridge, scheduler) {
+		t.Fatal("expected local direct and scheduled replay")
+	}
+	if localReplayBackend(nil, scheduler) || localReplayBackend(bridge, &ReplayScheduler{}) {
+		t.Fatal("missing backend counted as local")
+	}
+	files.h.base = "https://outside.invalid"
+	if localReplayBackend(bridge, scheduler) {
+		t.Fatal("external replay files counted as local")
+	}
+	files.h.base = local
+	cycles.h.base = "https://outside.invalid"
+	if localReplayBackend(bridge, scheduler) {
+		t.Fatal("external Cycles counted as local")
+	}
+	bridge.baseURL = "https://outside.invalid"
+	if localReplayBackend(bridge, nil) {
+		t.Fatal("external direct replay counted as local")
+	}
+}
+
 func TestPrivateExecutionHealth(t *testing.T) {
 	t.Setenv("WORLD_MIRROR_CONTROL_URL", "")
 	t.Setenv("WORLDMIRROR_OPERATOR_MCP_URL", "http://world-mirror-control"+appService+"8080/mcp")
