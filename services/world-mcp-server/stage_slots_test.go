@@ -126,3 +126,30 @@ func TestWalkStopIsFencedWithoutCommand(t *testing.T) {
 		w.Location[0] = 400
 	}
 }
+
+func TestStageReadOnlyDirectorCannotDrive(t *testing.T) {
+	f := newStageHTTPFixture(t)
+	sid := f.streamingSession(t)
+	projects := f.h.projects
+	delete(projects.writable, f.h.org+"/"+f.h.project)
+	body := map[string]any{"stage_session_id": sid, "offer_sdp": "v=0\r\n"}
+	status, answer, _ := f.post(t, "/api/v1/world/stage/webrtc/session", f.user, body, nil)
+	if status != 200 || answer["seat_role"] != "observer" || f.rt.calls[len(f.rt.calls)-1].CanWalk {
+		t.Fatal(status, answer)
+	}
+	for path, req := range map[string]map[string]any{
+		"close":         {"stage_session_id": sid},
+		"control_light": {"stage_session_id": sid, "light_id": "top", "kelvin": 3000.0},
+		"open":          {"project_id": f.h.project, "set_revision_id": f.h.rev, "idempotency_key": "denied"},
+	} {
+		status, _, _ := f.post(t, "/api/v1/world/stage/"+path, f.user, req, nil)
+		if status != 404 {
+			t.Fatalf("%s: %d", path, status)
+		}
+	}
+	delete(projects.readable, f.h.org+"/"+f.h.project)
+	_, out, _ := f.post(t, "/api/v1/world/stage/list", f.user, map[string]any{}, nil)
+	if out["hidden"] != float64(1) || len(out["items"].([]any)) != 0 {
+		t.Fatal(out)
+	}
+}

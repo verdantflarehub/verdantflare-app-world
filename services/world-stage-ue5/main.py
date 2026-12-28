@@ -341,6 +341,7 @@ class WebRTCSignalingRequest(BaseModel):
     session_id: str = Field(min_length=1, max_length=128)
     caller_user_id: str = Field(min_length=1, max_length=128)
     seat_role: Literal["director", "observer"] = "observer"
+    can_walk: bool = False
     sdp_offer: str = ""
     ice_candidate: dict[str, Any] | None = None
 
@@ -1397,7 +1398,7 @@ def create_stage_runtime_app(
                     role = "director" if req.caller_user_id == cur_bus.director_user_id else "observer"
                     try:
                         if doc.get("type") == "walk":
-                            if (role != "director" or cur_bus.sealing or req.session_id != active_session.get("session_id")
+                            if (not req.can_walk or role != "director" or cur_bus.sealing or req.session_id != active_session.get("session_id")
                                     or channel.readyState != "open"):
                                 raise ValueError("SEAT_REQUIRED")
                             walk = active_session["walk"]

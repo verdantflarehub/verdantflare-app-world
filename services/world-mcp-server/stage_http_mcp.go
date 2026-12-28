@@ -61,6 +61,7 @@ var stageActionKnown = func() map[string]bool {
 
 // StageSignalRequest is forwarded to the in-Pod stage supervisor.
 type StageSignalRequest struct {
+	CanWalk      bool           `json:"can_walk"`
 	SessionID    string         `json:"session_id"`
 	CallerUserID string         `json:"caller_user_id"`
 	SeatRole     string         `json:"seat_role"`
@@ -519,8 +520,12 @@ func (s *Server) stageView(ctx context.Context, auth Authority, projectID, sessi
 		return stageSessionView{}, err
 	}
 	enh, caps := enhancerViews(v.Enhancer, s.stage.now())
+	role := seatRole(v.Seat, auth.UserID)
+	if role == "director" && s.stage.authorize(ctx, auth, projectID, true) != nil {
+		role = "observer"
+	}
 	return stageSessionView{Collision: v.Collision, SessionID: v.SessionID, StageSessionID: v.SessionID, ProjectID: v.ProjectID, SetRevisionID: v.SetRevisionID,
-		State: v.State, Generation: v.Generation, SeatRole: seatRole(v.Seat, auth.UserID), SeatGeneration: v.Seat.Generation,
+		State: v.State, Generation: v.Generation, SeatRole: role, SeatGeneration: v.Seat.Generation,
 		Signaling: stageSignaling(), Enhancer: enh, Capabilities: caps, Lights: v.Lights, Camera: v.Camera, Cameras: v.Cameras,
 		CommandSeq: v.CommandSeq, IdleTimeoutSec: v.IdleTimeoutSec, IdleRemainingSec: v.IdleRemainingSec, LeaseRemainingSec: v.LeaseRemainingSec,
 		Telemetry: telemetryView(v.Telemetry), RTCConfig: v.RTCConfig, SealingReason: v.SealingReason, FailureReason: v.FailureReason, SettleOverdue: v.SettleOverdue, Hold: v.Hold}, nil
@@ -1169,6 +1174,10 @@ func (s *Server) stageSignal(ctx context.Context, auth Authority, action string,
 	}
 	wid := webrtcSessionID(sess, auth.UserID)
 	role := seatRole(sess.Control.Seat, auth.UserID)
+	canWalk := s.stage.authorize(ctx, auth, project, true) == nil
+	if !canWalk {
+		role = "observer"
+	}
 	base := map[string]any{"session_id": sid, "stage_session_id": sid, "webrtc_session_id": wid, "seat_role": role, "seat_generation": sess.Control.Seat.Generation}
 	if action == "close" && requireStreaming(&sess) != nil {
 		// The stage is already sealing or closed; the peer is gone with it.
@@ -1186,7 +1195,7 @@ func (s *Server) stageSignal(ctx context.Context, auth Authority, action string,
 	if !ok || s.stage.target(sess).Runtime == nil {
 		return nil, stageErr(http.StatusServiceUnavailable, "STAGE_SIGNALING_UNAVAILABLE", "stage signaling is unavailable")
 	}
-	sreq := StageSignalRequest{SessionID: sid, CallerUserID: auth.UserID, SeatRole: role}
+	sreq := StageSignalRequest{CanWalk: canWalk, SessionID: sid, CallerUserID: auth.UserID, SeatRole: role}
 	switch action {
 	case "session":
 		if !strings.HasPrefix(req.OfferSDP, "v=0") || len(req.OfferSDP) > maxSDPBytes || strings.ContainsRune(req.OfferSDP, 0) {
