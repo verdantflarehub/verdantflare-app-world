@@ -74,6 +74,7 @@ export interface StageRTCConfig {
 }
 
 export interface StageSessionView {
+  progress?: string
   collision?: boolean
   hold?: { hold_until?: string }
   stage_session_id: string

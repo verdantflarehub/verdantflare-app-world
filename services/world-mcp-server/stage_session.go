@@ -342,6 +342,7 @@ func cameraStateFromRig(c StageRigCamera) StageCameraState {
 
 // StageStatusView is the world.stage.status payload.
 type StageStatusView struct {
+	Progress          string                      `json:"progress,omitempty"`
 	Collision         bool                        `json:"collision"`
 	SessionID         string                      `json:"session_id"`
 	ProjectID         string                      `json:"project_id"`
@@ -377,7 +378,7 @@ func (cp *StageControlPlane) Status(ctx context.Context, auth Authority, project
 		return StageStatusView{}, err
 	}
 	now := cp.now()
-	v := StageStatusView{Collision: len(s.Control.Collision) > 0, SessionID: s.SessionID, ProjectID: s.ProjectID, SetRevisionID: s.SetRevisionID, State: s.State, Generation: s.Generation,
+	v := StageStatusView{Progress: stageProgress(s), Collision: len(s.Control.Collision) > 0, SessionID: s.SessionID, ProjectID: s.ProjectID, SetRevisionID: s.SetRevisionID, State: s.State, Generation: s.Generation,
 		SealingReason: s.SealingReason, FailureReason: s.FailureReason, LeaseID: s.LeaseID, IdleTimeoutSec: s.IdleTimeoutSec,
 		Enhancer: s.Control.Enhancer, Seat: s.Control.Seat, Lights: s.Control.Lights, Camera: s.Control.Camera, Cameras: s.Control.Cameras,
 		CommandSeq: s.CommandSeq, RTCConfig: s.Control.RTCConfig, CleanupReceipt: s.CleanupReceipt, SettleOverdue: s.Control.Reclaim.Overdue, Hold: s.Control.Hold}

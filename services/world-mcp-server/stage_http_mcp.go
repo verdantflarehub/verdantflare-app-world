@@ -431,6 +431,7 @@ type stageSignalingView struct {
 }
 
 type stageSessionView struct {
+	Progress          string                      `json:"progress,omitempty"`
 	Collision         bool                        `json:"collision"`
 	SessionID         string                      `json:"session_id"`
 	StageSessionID    string                      `json:"stage_session_id"`
@@ -538,7 +539,7 @@ func (s *Server) stageView(ctx context.Context, auth Authority, projectID, sessi
 	if role == "director" && s.stage.authorize(ctx, auth, projectID, true) != nil {
 		role = "observer"
 	}
-	return stageSessionView{Collision: v.Collision, SessionID: v.SessionID, StageSessionID: v.SessionID, ProjectID: v.ProjectID, SetRevisionID: v.SetRevisionID,
+	return stageSessionView{Progress: v.Progress, Collision: v.Collision, SessionID: v.SessionID, StageSessionID: v.SessionID, ProjectID: v.ProjectID, SetRevisionID: v.SetRevisionID,
 		State: v.State, Generation: v.Generation, SeatRole: role, SeatGeneration: v.Seat.Generation,
 		Signaling: stageSignaling(), Enhancer: enh, Capabilities: caps, Lights: v.Lights, Camera: v.Camera, Cameras: v.Cameras,
 		CommandSeq: v.CommandSeq, IdleTimeoutSec: v.IdleTimeoutSec, IdleRemainingSec: v.IdleRemainingSec, LeaseRemainingSec: v.LeaseRemainingSec,

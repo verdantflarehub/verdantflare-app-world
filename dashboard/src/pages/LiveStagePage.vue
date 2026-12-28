@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { readAsset } from '../platform/world-model'
+import { callTool } from '../platform/mcp'
 import { useHost } from '../platform/host'
-import StageL0Viewer, { type L0Backdrop, type L0BackdropCamera } from '../components/StageL0Viewer.vue'
 import {
   createStageClient,
   StageRequestError,
@@ -12,15 +13,13 @@ import {
   type StageSeatRole,
   type StageSessionView,
   type StageTelemetry,
-  type StageTier,
 } from '../platform/stage-client'
 import {
   cameraIds,
   cameraLabel,
-  globeIds,
-  globeSequenceSteps,
+
   isTerminalState,
-  pickKeyLight,
+
   readStoredSession,
   writeStoredSession,
   type RigCamera,
@@ -57,7 +56,6 @@ const projectId = computed(() => {
 })
 const setId = computed(() => (typeof route.query.set === 'string' && route.query.set ? route.query.set : 'default'))
 
-const tier = ref<StageTier>('L0')
 const busy = ref(false)
 const statusNotice = ref('')
 const errorMessage = ref('')
@@ -83,20 +81,12 @@ const cooldownRemainingSec = ref(0)
 const activeCamera = ref('')
 const rigLights = shallowRef<Record<string, RigLight>>({})
 const rigCameras = shallowRef<Record<string, RigCamera>>({})
-const keyLightId = computed(() => pickKeyLight(rigLights.value))
-const rigGlobeIds = computed(() => globeIds(rigLights.value))
 const rigCameraIds = computed(() => cameraIds(rigCameras.value))
 const GLOBE_ON_INTENSITY = 400
 const STATUS_POLL_MS = 5000
 const COLD_START_WAIT_MS = 300_000
 let statusTimer: ReturnType<typeof setInterval> | null = null
 const storage = (() => { try { return typeof window !== 'undefined' ? window.localStorage : undefined } catch { return undefined } })()
-const kelvin = ref(4200)
-const ev100 = ref(0.65)
-const topLightLocked = ref(true)
-const globes = ref<boolean[]>([])
-const seqRunning = ref(false)
-
 const lookReproducibility = ref<LookReproducibility>('l2_cycles_plus_dlss5')
 const recordedTakeId = ref('')
 const recordedTakeSha256 = ref('')
@@ -106,15 +96,6 @@ const replayView = ref<ReplayStatusView | null>(null)
 const replayVideoUrl = ref('')
 const replayFrameUrls = ref<{ index: number; frameId?: number; url: string }[]>([])
 let replayTimer: ReturnType<typeof setInterval> | null = null
-
-const telemetry = ref<StageTelemetry>({
-  fps: 60.0,
-  frame_id: 0,
-  ue_render_ms: 9.85,
-  dlss5_ms: 3.05,
-  bus_compose_ms: 0.84,
-  nvenc_ms: 1.18,
-})
 
 const videoEl = ref<HTMLVideoElement | null>(null)
 const viewportEl = ref<HTMLElement | null>(null)
@@ -129,38 +110,8 @@ function makeIdempotencyKey(prefix: string): string {
   return `${prefix}-${assetVersionId.value.slice(0, 8) || 'set'}-${Date.now()}-${commandSeq}`
 }
 
-interface BackdropFileView { path: string; content_ref: { store_id: string; artifact_id: string; version_id: string } }
-interface BackdropView { scene_glb: BackdropFileView; scene_spz?: BackdropFileView; cameras: L0BackdropCamera[] }
-
-async function backdropFileURL(file: BackdropFileView): Promise<string> {
-  const res = (await sdk.capabilities.call('artifact.read', {
-    mode: 'download',
-    content_ref: file.content_ref,
-    access: { project_id: projectId.value, project_revision_id: revision.value },
-  })) as { content_path?: unknown }
-  const path = res?.content_path
-  if (typeof path !== 'string' || !path.startsWith('/studio/')) throw new Error(`片场文件 ${file.path} 的下载地址无效。`)
-  return path
-}
-
-/** L0: resolve the rig's backdrop files and hand same-origin download paths to the client viewer. */
-async function loadL0Backdrop(): Promise<L0Backdrop> {
-  if (!projectId.value || !assetVersionId.value) throw new Error('L0 预览需要项目与固定片场版本。')
-  const view = await ensureClient().call<BackdropView>('stage.backdrop', {
-    project_id: projectId.value,
-    set_revision_id: revision.value,
-  })
-  const [glb, spz] = await Promise.all([backdropFileURL(view.scene_glb), view.scene_spz ? backdropFileURL(view.scene_spz) : Promise.resolve(undefined)])
-  return { scene_glb_url: glb, scene_spz_url: spz, cameras: view.cameras || [] }
-}
-
 const effectiveMode = computed<EnhancerMode>(() => (fallbackActive.value ? 'off' : enhMode.value))
 const splitPercent = computed(() => Math.round(splitX.value * 100))
-const totalFrameMs = computed(() => {
-  const t = telemetry.value
-  return (t.ue_render_ms + (effectiveMode.value === 'off' ? 0 : t.dlss5_ms) + t.bus_compose_ms + t.nvenc_ms).toFixed(2)
-})
-
 const backRoute = computed(() => {
   if (assetId.value && assetVersionId.value) {
     return `/scene?asset=${encodeURIComponent(assetId.value)}&version=${encodeURIComponent(assetVersionId.value)}`
@@ -184,12 +135,13 @@ function applySessionSnapshot(view: StageSessionView) {
   if (view.enhancer) {
     applyEnhancerSnapshot(view.enhancer)
   }
-  if (view.telemetry) {
-    telemetry.value = view.telemetry
-  }
+  telemetry.value = view.telemetry
   if (view.lights && Object.keys(view.lights).length) {
     rigLights.value = view.lights
-    globes.value = globeIds(view.lights).map(id => !!view.lights![id]?.enabled && (view.lights![id]?.intensity ?? 0) > 0)
+    if (!view.lights[lightId.value]) lightId.value = Object.keys(view.lights)[0]
+    for (const [id, item] of Object.entries(view.lights)) {
+      if (item.intensity && !baseIntensity[id]) baseIntensity[id] = item.intensity
+    }
   }
   if (view.cameras && Object.keys(view.cameras).length) rigCameras.value = view.cameras
   if (view.camera?.camera_id) activeCamera.value = view.camera.camera_id
@@ -202,7 +154,6 @@ function leaveLiveStage(notice: string) {
   if (videoEl.value) videoEl.value.srcObject = null
   session.value = null
   writeStoredSession(storage, null, projectId.value, revision.value)
-  if (tier.value === 'L1') tier.value = 'L0'
   statusNotice.value = notice
 }
 
@@ -213,14 +164,14 @@ async function pollStatus() {
     const view = await ensureClient().call<StageSessionView>('stage.status', { stage_session_id: current.stage_session_id })
     if (session.value?.stage_session_id !== current.stage_session_id) return
     if (isTerminalState(view.state)) {
-      leaveLiveStage('L1 实时影棚会话已在别处关闭或结束，已回到 L0。')
+      leaveLiveStage('片场已关闭。')
       return
     }
     applySessionSnapshot(view)
   } catch (cause) {
     if (relaunchIfExpired(cause)) return
     if (cause instanceof StageRequestError && ['STAGE_SESSION_CLOSED', 'STAGE_SESSION_NOT_FOUND', 'STAGE_SESSION_CLOSING'].includes(cause.code)) {
-      leaveLiveStage('L1 实时影棚会话已关闭，已回到 L0。')
+      leaveLiveStage('片场已关闭。')
     }
   }
 }
@@ -257,7 +208,7 @@ function relaunchIfExpired(cause: unknown): boolean {
   if (!relaunching) {
     relaunching = true
     stopStatusPoll()
-    statusNotice.value = '工作台控制台会话已过期，正在重新打开工作台（实时影棚会话保持不变）…'
+    statusNotice.value = '正在重新打开工作台…'
     setTimeout(() => {
       try { (window.top || window).location.reload() } catch { window.location.reload() }
     }, 1500)
@@ -268,7 +219,7 @@ function relaunchIfExpired(cause: unknown): boolean {
 function formatError(cause: unknown): string {
   if (relaunchIfExpired(cause)) return '工作台控制台会话已过期，正在重新打开工作台…'
   if (cause instanceof StageRequestError && cause.code === 'STAGE_RUNTIME_BUSY') return '片场已开满，请到 World MCP 的实例页关闭一个片场后重试。'
-  if (cause instanceof StageRequestError) return `${cause.message} (${cause.code})`
+  if (cause instanceof StageRequestError) return cause.status === 403 ? '你没有操作此片场的权限。' : '片场暂时不可用，请稍后重试。'
   if (cause instanceof Error && cause.name === 'AbortError') return '页面已隐藏或会话已切换，请求已取消。'
   return cause instanceof Error ? cause.message : '实时片场请求暂时不可用。'
 }
@@ -277,7 +228,7 @@ async function openLiveStage() {
   if (busy.value) return
   disconnected.value = false
   if (!projectId.value || !revision.value) {
-    errorMessage.value = '进入 L1 5090 实时影棚需指定有效的项目上下文与固定场景资产版本。'
+    errorMessage.value = '缺少场景来源，请返回场景重新打开。'
     return
   }
   busy.value = true
@@ -293,7 +244,7 @@ async function openLiveStage() {
         const prior = await client.call<StageSessionView>('stage.status', { stage_session_id: stored.sessionId })
         if (!isTerminalState(prior.state)) {
           openKey = stored.openKey
-          statusNotice.value = '检测到本页面先前开启且仍在推流的 L1 会话，正在接管…'
+          statusNotice.value = '正在连接原片场…'
         }
       } catch {
         // stale record: open a new session
@@ -301,10 +252,10 @@ async function openLiveStage() {
     }
     let existing = typeof route.query.session === 'string' ? route.query.session : ''
     if (!existing) {
-      const slots = await client.call<{ occupied: number; capacity: number; hidden: number; items: Array<{ project_id: string; set_revision_id: string; session_id: string; state: string }> }>('stage.list', {})
+      const slots = await client.call<{ occupied: number; capacity: number; hidden: number; items: Array<{ name?: string; project_id: string; set_revision_id: string; session_id: string; state: string }> }>('stage.list', {})
       existing = slots.items.find(s => s.project_id === projectId.value && s.set_revision_id === revision.value && !['failed','sealing'].includes(s.state))?.session_id || ''
       if (!existing && slots.occupied >= slots.capacity) {
-        const names = slots.items.filter(s => s.state !== 'failed').map(s => '来源修订 ' + s.set_revision_id.slice(0, 8))
+        const names = slots.items.filter(s => s.state !== 'failed').map(s => s.name || '暂无')
         if (slots.hidden) names.push('其他项目的片场 × ' + slots.hidden)
         throw new Error('片场已开满。' + names.join('、') + '。请到 World MCP 实例页关闭一个片场后重试。')
       }
@@ -332,17 +283,19 @@ async function openLiveStage() {
     })
     applySessionSnapshot(opened)
     if (!existing) writeStoredSession(storage, { projectId: projectId.value, revisionId: revision.value, sessionId: opened.stage_session_id, openKey, savedAt: Date.now() }, projectId.value, revision.value)
-    tier.value = 'L1'
     // A cold start (image pull, cook) can outlast the open call: poll until the session streams.
     let current: StageSessionView = opened
     const startedAt = Date.now()
     while (current.state !== 'streaming' && !isTerminalState(current.state) && Date.now() - startedAt < COLD_START_WAIT_MS) {
-      statusNotice.value = `5090 L1 影棚冷启动中（${current.state}，已等待 ${Math.round((Date.now() - startedAt) / 1000)} 秒）…`
+      applySessionSnapshot(current)
+      statusNotice.value = current.progress || (current.state === 'cooking' ? '正在打包场景' : current.state === 'acquiring' ? '等待显卡' : '正在准备片场')
       await new Promise(resolve => setTimeout(resolve, 2000))
+      if (session.value?.stage_session_id !== opened.stage_session_id) return
       current = await client.call<StageSessionView>('stage.status', { stage_session_id: opened.stage_session_id })
     }
+    if (session.value?.stage_session_id !== opened.stage_session_id) return
     if (current.state !== 'streaming') {
-      throw new Error(isTerminalState(current.state) ? `L1 会话启动失败（${current.state}）。` : 'L1 影棚冷启动超时，请稍后重试。')
+      throw new Error(isTerminalState(current.state) ? '片场启动失败，请重试。' : '启动时间较长，请在实例页查看进度。')
     }
     // The open view may predate the rig being loaded; status carries the declared lights and cameras.
     applySessionSnapshot(current)
@@ -375,37 +328,20 @@ async function openLiveStage() {
     renegotiations.value = activePeer.renegotiationCount
     pcGeneration.value = activePeer.pcGeneration
     startStatusPoll()
-    statusNotice.value = '实时片场已连接。'
+    statusNotice.value = ''
   } catch (cause) {
     errorMessage.value = formatError(cause)
+    if (session.value?.state === 'streaming') disconnected.value = true
     statusNotice.value = ''
   } finally {
     busy.value = false
   }
 }
 
-async function switchTier(targetTier: StageTier) {
-  errorMessage.value = ''
-  if (targetTier === 'L0') {
-    disconnected.value = false
-    tier.value = 'L0'
-    return
-  }
-  if (targetTier === 'L1') {
-    if (!session.value || session.value.state === 'closed' || session.value.state === 'failed') {
-      await openLiveStage()
-    } else {
-      tier.value = 'L1'
-    }
-    return
-  }
-  tier.value = 'L2'
-}
-
 async function syncEnhancer(overrides: Partial<EnhancerSpec> = {}, historyReset = false) {
   if (!session.value || busy.value) return
   if (seatRole.value !== 'director') {
-    errorMessage.value = '只读观察席禁止修改实时 DLSS 5 增强器参数（DIRECTOR_SEAT_REQUIRED）。'
+    errorMessage.value = '只读时不能调整画面。'
     return
   }
   errorMessage.value = ''
@@ -447,7 +383,7 @@ async function syncEnhancer(overrides: Partial<EnhancerSpec> = {}, historyReset 
 function updateSplitXFromRatio(rawRatio: number, commit = false) {
   if (effectiveMode.value !== 'split') return
   if (seatRole.value !== 'director') {
-    errorMessage.value = '只读观察席禁止改写 split_x（403 DIRECTOR_SEAT_REQUIRED）。'
+    errorMessage.value = '只读时不能调整画面对比。'
     return
   }
   const clamped = Math.min(0.95, Math.max(0.05, rawRatio))
@@ -467,7 +403,7 @@ function updateSplitXFromRatio(rawRatio: number, commit = false) {
 
 function onDividerPointerDown(event: PointerEvent) {
   if (seatRole.value !== 'director' || effectiveMode.value !== 'split') {
-    errorMessage.value = '只读观察席禁止改写 split_x（403 DIRECTOR_SEAT_REQUIRED）。'
+    errorMessage.value = '只读时不能调整画面对比。'
     return
   }
   draggingSplit.value = true
@@ -521,71 +457,6 @@ async function selectCamera(cameraId: string) {
   }
 }
 
-async function applyMainLight() {
-  if (!session.value || !keyLightId.value) return
-  errorMessage.value = ''
-  try {
-    const client = ensureClient()
-    await client.call('stage.control_light', {
-      idempotency_key: makeIdempotencyKey('light'),
-      stage_session_id: session.value.stage_session_id,
-      command_seq: ++commandSeq,
-      light_id: keyLightId.value,
-      kelvin: kelvin.value,
-    })
-  } catch (cause) {
-    errorMessage.value = formatError(cause)
-  }
-}
-
-async function toggleAwningGlobe(index: number) {
-  const lightId = rigGlobeIds.value[index]
-  if (!lightId) return
-  const next = [...globes.value]
-  next[index] = !next[index]
-  globes.value = next
-  if (!session.value) return
-  try {
-    const client = ensureClient()
-    await client.call('stage.control_light', {
-      idempotency_key: makeIdempotencyKey(`globe${index + 1}`),
-      stage_session_id: session.value.stage_session_id,
-      command_seq: ++commandSeq,
-      light_id: lightId,
-      enabled: next[index],
-      intensity: next[index] ? GLOBE_ON_INTENSITY : 0,
-      kelvin: 2850,
-    })
-  } catch (cause) {
-    errorMessage.value = formatError(cause)
-  }
-}
-
-async function runSequentialGlobes() {
-  if (seqRunning.value || !rigGlobeIds.value.length) return
-  seqRunning.value = true
-  errorMessage.value = ''
-  try {
-    if (session.value) {
-      const client = ensureClient()
-      await client.call('stage.sequence_lights', {
-        idempotency_key: makeIdempotencyKey('seqlights'),
-        stage_session_id: session.value.stage_session_id,
-        command_seq: ++commandSeq,
-        lock_top_light: true,
-        fps: 60,
-        steps: globeSequenceSteps(rigGlobeIds.value, GLOBE_ON_INTENSITY),
-      })
-    }
-    globes.value = rigGlobeIds.value.map(() => true)
-    statusNotice.value = '遮阳棚 3 盏暖光球灯已按镜头推轨帧序逐盏点亮（顶灯旋转已锁死）。'
-  } catch (cause) {
-    errorMessage.value = formatError(cause)
-  } finally {
-    seqRunning.value = false
-  }
-}
-
 async function recordTake() {
   if (!session.value || busy.value) return
   busy.value = true
@@ -601,7 +472,7 @@ async function recordTake() {
     })
     recordedTakeId.value = res.take_id
     recordedTakeSha256.value = res.take_sha256 || ''
-    statusNotice.value = `引擎中立米制 Take Log (${res.take_id}) 已封存，坐标系 glTF 2.0 Y-up 米制 + 四元数 slerp。`
+    statusNotice.value = '已录制当前机位。'
   } catch (cause) {
     errorMessage.value = formatError(cause)
   } finally {
@@ -624,8 +495,8 @@ async function submitReplayL2() {
     replayJobId.value = res.replay_job_id
     replayStatus.value = res.status === 'completed' ? 'completed' : 'queued'
     writeStoredReplay(storage, assetVersionId.value, res.replay_job_id)
-    tier.value = 'L2'
-    statusNotice.value = `L2 离线无损母带回放任务 (${res.replay_job_id}) 已提交（${lookReproducibility.value}）。`
+
+    statusNotice.value = '离线回放已提交。'
     startReplayPoll()
   } catch (cause) {
     errorMessage.value = formatError(cause)
@@ -687,8 +558,7 @@ function stopReplayPoll() {
 }
 
 async function closeLiveStageManually() {
-  if (!session.value || busy.value || seatRole.value !== 'director') return
-  if (session.value.hold && !window.confirm('确定取消保持并关闭片场吗？')) return
+  if (!session.value || seatRole.value !== 'director') return
   busy.value = true
   errorMessage.value = ''
   const targetSessionId = session.value.stage_session_id
@@ -706,7 +576,6 @@ async function closeLiveStageManually() {
     session.value = null
     stopStatusPoll()
     writeStoredSession(storage, null, projectId.value, revision.value)
-    tier.value = 'L0'
     statusNotice.value = '正在关闭片场并释放显卡。'
   } catch (cause) {
     errorMessage.value = formatError(cause)
@@ -727,7 +596,7 @@ const stopContext = sdk.context.subscribe(() => {
   activePeer = null
   if (videoEl.value) videoEl.value.srcObject = null
   session.value = null
-  errorMessage.value = '会话组织或上下文已切换，旧 WebRTC 连接已安全销毁。'
+  errorMessage.value = '当前账号或项目已切换，请重新进入。'
 })
 
 {
@@ -745,7 +614,7 @@ const held = new Set<string>()
 let dx = 0, dy = 0, seq = Date.now() * 1000, lastTouch = 0
 function walk(stop = false) {
   if (stop) held.clear()
-  if (seatRole.value !== 'director' || tier.value !== 'L1' || !activePeer) { held.clear(); dx = dy = 0; return }
+  if (seatRole.value !== 'director' || !live.value || !activePeer) { held.clear(); dx = dy = 0; return }
   if (!activePeer.walk([...held], dx, dy, ++seq, seatGeneration.value)) {
     held.clear()
     statusNotice.value = '片场连接已断开，请重新进入'
@@ -756,7 +625,7 @@ function walk(stop = false) {
   dx = dy = 0
 }
 function key(event: KeyboardEvent) {
-  if (seatRole.value !== 'director' || tier.value !== 'L1' || event.ctrlKey || event.metaKey || event.altKey) return
+  if (!canDrive.value || event.ctrlKey || event.metaKey || event.altKey) return
   if (event.type === "keydown" && event.target instanceof HTMLElement && event.target.matches('input,textarea,select,[contenteditable]')) return
   const k = event.key.toLowerCase()
   if (['[',']'].includes(k) && event.type === 'keydown' && !event.repeat) {
@@ -777,6 +646,7 @@ onMounted(() => {
   window.addEventListener('keyup', key)
   window.addEventListener('blur', stopWalk)
   timer = window.setInterval(() => { if (held.size || dx || dy) walk() }, 33)
+  void resolveName()
   if (route.query.enter === '1' || route.query.session) void openLiveStage()
 })
 onBeforeUnmount(() => {
@@ -794,416 +664,170 @@ onBeforeUnmount(() => {
   stageClient?.dispose()
   stageClient = null
 })
+
+const sceneName = ref('')
+const telemetry = ref<StageTelemetry>()
+const confirmClose = ref(false)
+const live = computed(() => session.value?.state === 'streaming' && !disconnected.value)
+const canDrive = computed(() => live.value && seatRole.value === 'director')
+const stateText = computed(() => disconnected.value ? '已断线' : live.value ? '运行中' : session.value?.state === 'sealing' ? '正在关闭' : errorMessage.value ? '启动失败' : busy.value ? '准备中' : '未运行')
+const modes = [{ id: 'off', label: '关闭' }, { id: 'on', label: '开启' }, { id: 'split', label: '左右对比' }] as const
+const lightId = ref('')
+const baseIntensity: Record<string, number> = Object.create(null)
+const light = computed(() => rigLights.value[lightId.value])
+const brightness = computed(() => {
+  const v = light.value?.intensity, base = baseIntensity[lightId.value]
+  return v == null || !base ? null : Math.round(v / base * 100)
+})
+async function resolveName() {
+  if (!assetId.value || !assetVersionId.value) return
+  try {
+    const data = await callTool('world.get', { asset_id: assetId.value, asset_version_id: assetVersionId.value })
+    sceneName.value = readAsset(data, assetId.value, assetVersionId.value).manifest.name
+  } catch { sceneName.value = '' }
+}
+const cameraNames: Record<string,string> = { living:'客厅', kitchen:'厨房', bedA:'卧室 A', bedB:'卧室 B', bathA:'卫生间 A', bathB:'卫生间 B', balcony:'阳台' }
+function cameraName(id: string) { return cameraNames[id] || cameraLabel(id) }
+async function changeLight(field: 'enabled'|'intensity'|'kelvin', event: Event) {
+  if (!canDrive.value || !session.value || busy.value) return
+  const input = event.target as HTMLInputElement
+  const id = lightId.value
+  const value = field === 'enabled' ? input.checked : field === 'intensity' ? input.valueAsNumber * baseIntensity[id] / 100 : input.valueAsNumber
+  busy.value = true
+  try {
+    await ensureClient().call('stage.control_light', { idempotency_key: makeIdempotencyKey('light'), stage_session_id: session.value.stage_session_id, light_id: id, [field]: value })
+    await pollStatus()
+  } catch (cause) { errorMessage.value = formatError(cause) }
+  finally { busy.value = false }
+}
+async function viewInstances() {
+  try { await sdk.capabilities.call('navigation.openApp', { appId: 'world-mcp', path: '/reconstruct-jobs?tab=instances' }) }
+  catch { errorMessage.value = '暂时无法打开实例页。' }
+}
+async function fullscreen() {
+  try { await viewportEl.value?.requestFullscreen() }
+  catch { errorMessage.value = '当前窗口无法全屏。' }
+}
 </script>
-
 <template>
-  <main class="main live-stage-page">
-    <nav class="stage-crumb" aria-label="面包屑">
-      <RouterLink to="/">数字世界</RouterLink><span>/</span>
-      <RouterLink to="/scene">场景</RouterLink><span>/</span>
-      <RouterLink :to="backRoute">固定场景版本</RouterLink><span>/</span>
-      <span aria-current="page">云端实时活片场</span>
-    </nav>
-
-    <header class="heading">
-      <div class="heading-left">
-        <span class="eyebrow">WORLD · LIVE CLOUD STAGE (L0 / L1 / L2)</span>
-        <h1>云端实时活片场（world-stage-ue5 + DLSS 5）</h1>
-        <p>支持 L0 端侧零算力看景、L1 5090 1080p 实时影棚（单流 split_x 同轴对比卷轴与逐盏开灯）及 L2 外观一致母带回放。</p>
+  <main class="stage-page">
+    <nav class="trail"><button @click="router.push('/scene')">数字世界</button> / <button @click="router.push(backRoute)">场景</button> / 实时片场</nav>
+    <header>
+      <div class="summary">
+        <h1>{{ sceneName || '暂无' }}</h1>
+        <span class="flag" :class="{ live }">{{ stateText }}</span>
+        <span v-if="live">{{ telemetry?.fps ? telemetry.fps.toFixed(1) + ' 帧/秒' : '帧率 暂无' }}</span>
+        <span v-if="live">显存 暂无</span>
+        <span v-if="live">{{ seatRole === 'director' ? '你正在操作' : '只读观看' }}</span>
       </div>
-      <div class="heading-actions">
-        <span class="stage-seat-badge" :data-seat="seatRole">
-          {{ seatRole === 'director' ? '当前席位：导演主控席（可拖 split_x）' : '当前席位：只读观察席（禁写 split_x）' }}
-        </span>
-        <button
-          v-if="session && seatRole === 'director' && session.state !== 'closed'"
-          type="button"
-          class="btn"
-          :disabled="busy"
-          @click="closeLiveStageManually"
-        >
-          {{ session.hold ? '取消保持并关闭' : '关闭片场' }}
-        </button>
-        <button type="button" class="btn" @click="router.push(backRoute)">{{ assetId ? '返回资产详情' : '返回场景' }}</button>
+      <div class="actions">
+        <button @click="router.push(backRoute)">返回场景</button>
+        <button @click="viewInstances">查看实例</button>
+        <button v-if="live" @click="fullscreen">全屏</button>
+        <button v-if="live" :disabled="!canDrive || busy" @click="confirmClose = true">关闭片场</button>
       </div>
     </header>
-
-    <div v-if="errorMessage" class="state error-state" role="alert">
-      <strong>片场操作提示</strong>
-      <span>{{ errorMessage }}</span>
+    <p v-if="errorMessage && live" role="alert">{{ errorMessage }}</p>
+    <div class="layout">
+      <div class="screen" ref="viewportEl" tabindex="0" aria-label="片场画面" @pointermove="onDividerPointerMove" @pointerup="onDividerPointerUp" @pointercancel="onDividerPointerUp">
+        <video v-show="live" ref="videoEl" autoplay playsinline muted @pointermove="drag" />
+        <template v-if="live">
+          <div class="badge">{{ effectiveMode === 'off' ? 'UE5 原生' : effectiveMode === 'split' ? '左侧 UE5 原生' : 'UE5 + DLSS 5' }}</div>
+          <div v-if="effectiveMode === 'split'" class="badge right">右侧 UE5 + DLSS 5</div>
+          <div v-if="effectiveMode === 'split'" class="divider" role="slider" tabindex="0" aria-label="左右对比" :aria-valuenow="splitPercent" :style="{left: splitPercent + '%'}" @pointerdown="onDividerPointerDown" @keydown="onDividerKeyDown"><span>↔</span></div>
+          <div class="keys">
+            <template v-if="canDrive"><span><kbd>W A S D</kbd> 走动</span><span><kbd>Shift</kbd> 加速</span><span>拖动画面转头</span><span><kbd>[ ]</kbd> 切机位</span></template>
+            <span v-else>你可以观看，不能操作片场。</span>
+            <span v-if="collision === false" class="warn">此片场可穿墙</span>
+          </div>
+        </template>
+        <div v-else class="message" role="status">
+          <strong>{{ disconnected ? '画面连接已断开' : stateText }}</strong>
+          <p>{{ errorMessage || statusNotice }}</p>
+          <button v-if="!busy && session?.state !== 'sealing'" @click="openLiveStage">{{ disconnected ? '重新连接' : errorMessage ? '重试' : '用 UE5 打开' }}</button>
+          <button v-if="busy && session && seatRole === 'director' && session.state !== 'sealing'" @click="confirmClose = true">取消</button>
+        </div>
+      </div>
+      <aside>
+        <section>
+          <h2>DLSS 5</h2>
+          <div class="modes"><button v-for="mode in modes" :key="mode.id" :aria-pressed="effectiveMode === mode.id" :disabled="!canDrive || fallbackActive || busy" @click="syncEnhancer({ mode: mode.id }, true)">{{ mode.label }}</button></div>
+          <div v-if="fallbackActive" class="fault" role="alert">DLSS 5 出现故障，已自动改为 UE5 原生画面。<button :disabled="!canDrive || busy || cooldownRemainingSec > 0" @click="syncEnhancer({ mode: 'on' }, true)">恢复 DLSS 5</button></div>
+        </section>
+        <section>
+          <h2>机位</h2>
+          <div class="cams"><button v-for="cam in rigCameraIds" :key="cam" :aria-pressed="activeCamera === cam" :disabled="!canDrive" @click="selectCamera(cam)">{{ cameraName(cam) }}</button></div>
+          <small v-if="!rigCameraIds.length">暂无</small>
+        </section>
+        <section>
+          <h2>灯光</h2>
+          <template v-if="light">
+            <select v-model="lightId" aria-label="选择灯光" :disabled="!canDrive"><option v-for="(_, id) in rigLights" :key="id" :value="id">{{ id }}{{ rigLights[id].enabled === false ? '（已关）' : '' }}</option></select>
+            <label><input type="checkbox" :checked="light.enabled" :disabled="!canDrive || busy" @change="changeLight('enabled', $event)"> 开灯</label>
+            <label>亮度 <output>{{ brightness == null ? '暂无' : brightness + '%' }}</output><input type="range" min="0" max="150" :value="brightness" :disabled="!canDrive || busy || brightness == null" @change="changeLight('intensity', $event)"></label>
+            <label>色温 <output>{{ light.kelvin ? light.kelvin + ' K' : '暂无' }}</output><input type="range" min="2500" max="6500" step="100" :value="light.kelvin" :disabled="!canDrive || busy || !light.kelvin" @change="changeLight('kelvin', $event)"></label>
+          </template>
+          <small v-else>暂无</small><small>只影响本次运行，关闭后恢复。</small>
+        </section>
+        <section>
+          <h2>录制</h2>
+          <div class="actions"><button :disabled="!canDrive || busy" @click="recordTake">录制当前机位</button><button v-if="recordedTakeId" :disabled="busy || !canDrive" @click="submitReplayL2">离线回放</button></div>
+          <small v-if="recordedTakeId">{{ replayJobId ? '回放已提交' : '已录制当前机位' }}</small>
+          <video v-if="replayVideoUrl" :src="replayVideoUrl" controls playsinline />
+          <img v-for="frame in replayFrameUrls" :key="frame.index" :src="frame.url" alt="回放画面">
+        </section>
+      </aside>
     </div>
-    <div v-else-if="statusNotice" class="stage-notice" role="status">{{ statusNotice }}</div>
-
-    <section class="ls-shell" aria-label="三级算力弹性片场工作台">
-      <div class="ls-topbar">
-        <div class="ls-tiers" role="tablist" aria-label="三级算力弹性片场模式">
-          <button type="button" :class="{ active: tier === 'L0' }" @click="switchTier('L0')">
-            L0 端侧漫游（SparkJS · 0 GPU）
-          </button>
-          <button type="button" :class="{ active: tier === 'L1' }" :disabled="busy" @click="switchTier('L1')">
-            L1 5090 实时影棚（1080p WebRTC）
-          </button>
-          <button type="button" :class="{ active: tier === 'L2' }" @click="switchTier('L2')">
-            L2 离线母带回放（Cycles + DLSS 5）
-          </button>
-        </div>
-      </div>
-
-      <div v-if="disconnected && tier === 'L0'" class="ls-stage-wrap ls-disconnected">
-        <strong>画面连接已断开</strong>
-        <span>片场仍在运行时，可从原来的位置继续。</span>
-        <button class="btn primary" :disabled="busy" @click="openLiveStage">重新连接</button>
-      </div>
-      <div v-else-if="tier === 'L0'" class="ls-stage-wrap ls-l0">
-        <StageL0Viewer v-if="projectId && assetVersionId" :key="projectId + assetVersionId" :load="loadL0Backdrop" />
-        <span class="ls-corner-tag left">L0 WebGL2 / SparkJS 端侧漫游 · 服务端 GPU 0 MiB</span>
-        <div class="ls-l0-callout">
-          <span>固定片场包：{{ setId }} · 版本 {{ assetVersionId ? assetVersionId.slice(0, 8) + '…' : '待选定' }} · 拖动旋转 / 右键平移 / 滚轮缩放</span>
-          <button type="button" class="btn primary" :disabled="busy" @click="openLiveStage">
-            {{ busy ? '正在启动 5090 L1 影棚…' : '开启 L1 5090 实时影棚（1920x1080） →' }}
-          </button>
-        </div>
-      </div>
-
-      <template v-else-if="tier === 'L1'">
-        <div v-if="fallbackActive" class="ls-fallback-bar" role="status">
-          <span>
-            <strong>enhancer.fallback 已触发零断流降级（Auto-Bypass）</strong>：
-            检测到 <code>{{ fallbackReason || 'dlss5_timeout_or_sidecar_exit' }}</code>，
-            <code>vf-frame-bus</code> 已在当前帧自动切回 <code>E0 原生直通</code>（迟滞冷却
-            {{ cooldownRemainingSec || 10 }}s，WebRTC 重协商 <strong>{{ renegotiations }} 次</strong>）。
-          </span>
-          <button
-            type="button"
-            class="btn primary"
-            :disabled="busy || cooldownRemainingSec > 0 || seatRole !== 'director'"
-            @click="syncEnhancer({ mode: enhMode }, true)"
-          >
-            {{ cooldownRemainingSec > 0 ? `冷却中 (${cooldownRemainingSec}s)` : '恢复 DLSS 5 增强 (HistoryReset=1)' }}
-          </button>
-        </div>
-
-        <div
-          ref="viewportEl"
-          class="ls-stage-wrap"
-          @pointermove="onDividerPointerMove"
-          @pointerup="onDividerPointerUp"
-          @pointercancel="onDividerPointerUp"
-        >
-          <div style="position:absolute;z-index:3;bottom:12px;left:12px;padding:6px 10px;background:#101916db;color:white;border-radius:8px;pointer-events:none">
-            {{ effectiveMode === 'off' ? 'UE5 原生' : 'UE5 + DLSS 5' }} · {{ seatRole === 'director' ? 'WASD 行走 · Shift 加速 · 拖动转头 · [ ] 切机位' : '只读' }}{{ collision === false ? ' · 可穿墙' : '' }}
-          </div>
-          <video @pointermove="drag" ref="videoEl" class="ls-video" autoplay playsinline muted />
-          <span class="ls-corner-tag left">
-            {{ effectiveMode === 'on' ? '整幅增强' : effectiveMode === 'split' ? '左侧原生画面' : '原生画面' }}
-            <template v-if="historyResetPulse"> · HistoryReset=1 已下发</template>
-          </span>
-          <span class="ls-corner-tag right">
-            <template v-if="effectiveMode !== 'off'">
-              {{ effectiveMode === 'split' ? '右：' : '当前：' }}DLSS 5 honest_tench ({{ passes }}-Pass · Tone
-              {{ localTone.toFixed(2) }} · Struct {{ localStructure.toFixed(2) }})
-            </template>
-            <template v-else>E0 直通档（DLSS 5 旁路关闭）</template>
-          </span>
-
-          <div
-            v-if="effectiveMode === 'split'"
-            class="ls-divider"
-            role="slider"
-            tabindex="0"
-            aria-label="同轴对比卷轴 split_x"
-            :aria-valuemin="5"
-            :aria-valuemax="95"
-            :aria-valuenow="splitPercent"
-            :data-readonly="seatRole !== 'director'"
-            :style="{ left: splitPercent + '%' }"
-            @pointerdown="onDividerPointerDown"
-            @keydown="onDividerKeyDown"
-          >
-            <span class="ls-divider-knob">⇄ split_x {{ splitX.toFixed(2) }}</span>
-          </div>
-
-          <div class="ls-hud-bottom">
-            <span>
-              单流同帧 <code>frame_id #{{ telemetry.frame_id }}</code> ·
-              <code>pc_generation={{ pcGeneration }}</code>（重协商 {{ renegotiations }} 次） ·
-              <code>DepthInverted=1</code> · <code>1920x1080</code>
-            </span>
-            <span>
-              <strong>{{ telemetry.fps.toFixed(1) }} FPS</strong>（总 {{ totalFrameMs }} ms = UE
-              {{ telemetry.ue_render_ms.toFixed(2) }} ms + DLSS5
-              {{ (effectiveMode === 'off' ? 0 : telemetry.dlss5_ms).toFixed(2) }} ms + Bus[{{ transport.toUpperCase() }}]
-              {{ telemetry.bus_compose_ms.toFixed(2) }} ms + NVENC {{ telemetry.nvenc_ms.toFixed(2) }} ms）
-            </span>
-          </div>
-        </div>
-
-        <div class="ls-grid">
-          <section class="ls-card" aria-label="实时 DLSS 5 神经增强控制">
-            <div class="ls-card-head">
-              <h2>实时 DLSS 5 神经增强（world.stage.enhancer.set）</h2>
-              <span class="version-pill">传输：{{ transport.toUpperCase() }} /dev/shm DMA（E2 零拷贝预留）</span>
-            </div>
-            <div class="ls-row">
-              <div class="ls-seg" role="group" aria-label="增强模式">
-                <button
-                  type="button"
-                  :class="{ active: effectiveMode === 'off' }"
-                  :disabled="seatRole !== 'director'"
-                  @click="enhMode = 'off'; syncEnhancer({ mode: 'off' })"
-                >
-                  Off · E0 直通
-                </button>
-                <button
-                  type="button"
-                  :class="{ active: effectiveMode === 'on' }"
-                  :disabled="seatRole !== 'director'"
-                  @click="enhMode = 'on'; syncEnhancer({ mode: 'on' }, true)"
-                >
-                  On · 整帧增强
-                </button>
-                <button
-                  type="button"
-                  :class="{ active: effectiveMode === 'split' }"
-                  :disabled="seatRole !== 'director'"
-                  @click="enhMode = 'split'; syncEnhancer({ mode: 'split' }, true)"
-                >
-                  Split · 同轴对比卷轴
-                </button>
-              </div>
-              <div class="ls-seg" role="group" aria-label="推理遍数">
-                <button
-                  type="button"
-                  :class="{ active: passes === 1 }"
-                  :disabled="seatRole !== 'director'"
-                  @click="passes = 1; syncEnhancer({ passes: 1 }, true)"
-                >
-                  1-Pass
-                </button>
-                <button
-                  type="button"
-                  :class="{ active: passes === 2 }"
-                  :disabled="seatRole !== 'director'"
-                  @click="passes = 2; syncEnhancer({ passes: 2 }, true)"
-                >
-                  2-Pass (Pass2 Tone=0)
-                </button>
-              </div>
-            </div>
-
-            <label class="ls-slider-row">
-              <span>Intensity 强度</span>
-              <input
-                v-model.number="intensity"
-                type="range"
-                min="0"
-                max="1"
-                step="0.01"
-                :disabled="seatRole !== 'director'"
-                @change="syncEnhancer({ intensity })"
-              >
-              <output>{{ intensity.toFixed(2) }}</output>
-            </label>
-            <label class="ls-slider-row">
-              <span>LocalTone 局部影调</span>
-              <input
-                v-model.number="localTone"
-                type="range"
-                min="0"
-                max="1"
-                step="0.01"
-                :disabled="seatRole !== 'director'"
-                @change="syncEnhancer({ local_tone: localTone })"
-              >
-              <output>{{ localTone.toFixed(2) }}</output>
-            </label>
-            <label class="ls-slider-row">
-              <span>LocalStructure 微结构</span>
-              <input
-                v-model.number="localStructure"
-                type="range"
-                min="0"
-                max="1"
-                step="0.01"
-                :disabled="seatRole !== 'director'"
-                @change="syncEnhancer({ local_structure: localStructure })"
-              >
-              <output>{{ localStructure.toFixed(2) }}</output>
-            </label>
-            <label class="ls-slider-row">
-              <span>DataChannel split_x</span>
-              <input
-                type="range"
-                min="0.05"
-                max="0.95"
-                step="0.01"
-                :value="splitX"
-                :disabled="effectiveMode !== 'split' || seatRole !== 'director'"
-                @input="updateSplitXFromRatio(Number(($event.target as HTMLInputElement).value), false)"
-                @change="updateSplitXFromRatio(Number(($event.target as HTMLInputElement).value), true)"
-              >
-              <output>{{ splitX.toFixed(2) }}</output>
-            </label>
-          </section>
-
-          <section class="ls-card" aria-label="电影级灯光时序与 Take Log 录制">
-            <div class="ls-card-head">
-              <h2>灯光时序、机位切镜与米制 Take Log（world.stage.*）</h2>
-              <span class="version-pill">{{ topLightLocked ? '顶灯固定已锁死' : '顶灯自由旋转' }}</span>
-            </div>
-            <div class="ls-row">
-              <div class="ls-seg" role="group" aria-label="预设机位切换">
-                <button
-                  v-for="cam in rigCameraIds"
-                  :key="cam"
-                  type="button"
-                  :class="{ active: activeCamera === cam }"
-                  :disabled="seatRole !== 'director'"
-                  :title="cam"
-                  @click="selectCamera(cam)"
-                >
-                  机位 {{ cameraLabel(cam) }}
-                </button>
-                <span v-if="!rigCameraIds.length" class="version-pill">等待片场 rig 机位</span>
-              </div>
-              <button
-                type="button"
-                class="btn"
-                :disabled="seqRunning || seatRole !== 'director' || !rigGlobeIds.length"
-                @click="runSequentialGlobes"
-              >
-                {{ seqRunning ? '正在逐盏点亮…' : `▶ 预演遮阳棚 ${rigGlobeIds.length} 球灯逐盏点亮` }}
-              </button>
-            </div>
-
-            <div class="ls-globes">
-              <button
-                v-for="(gid, idx) in rigGlobeIds"
-                :key="gid"
-                type="button"
-                class="btn"
-                :class="{ primary: globes[idx] }"
-                :disabled="seatRole !== 'director'"
-                :title="gid"
-                @click="toggleAwningGlobe(idx)"
-              >
-                {{ globes[idx] ? '●' : '○' }} 球灯 {{ idx + 1 }}
-              </button>
-              <span v-if="!rigGlobeIds.length" class="version-pill">该片场 rig 未声明遮阳棚球灯</span>
-            </div>
-
-            <label class="ls-slider-row">
-              <span>主光色温 Kelvin<template v-if="keyLightId"> · {{ keyLightId }}</template></span>
-              <input
-                v-model.number="kelvin"
-                type="range"
-                min="2700"
-                max="8000"
-                step="100"
-                :disabled="seatRole !== 'director' || !keyLightId"
-                @change="applyMainLight"
-              >
-              <output>{{ kelvin }}K</output>
-            </label>
-            <div class="ls-slider-row">
-              <span>手动曝光 EV100</span>
-              <span class="version-pill">Stage Rig v1 固定锁死（防曝光呼吸）</span>
-              <output>{{ ev100 >= 0 ? '+' : '' }}{{ ev100.toFixed(2) }}</output>
-            </div>
-
-            <div class="ls-row">
-              <select v-model="lookReproducibility" aria-label="L2 母带外观复现策略">
-                <option value="l2_cycles_plus_dlss5">L2 外观：Cycles 4096spp + 同参 DLSS 5</option>
-                <option value="l2_raw_cycles">L2 外观：纯物理 Cycles 4096spp</option>
-              </select>
-              <div class="heading-actions">
-                <button type="button" class="btn" :disabled="busy || !session" @click="recordTake">
-                  {{ recordedTakeId ? '✓ 重录 Take Log' : '● 录制 Take Log' }}
-                </button>
-                <button
-                  type="button"
-                  class="btn primary"
-                  :disabled="busy || !recordedTakeId"
-                  @click="submitReplayL2"
-                >
-                  提交 L2 母带回放 →
-                </button>
-              </div>
-            </div>
-          </section>
-        </div>
-      </template>
-
-      <div v-else class="ls-l2-panel">
-        <div class="ls-card">
-          <div class="ls-card-head">
-            <h2>L2 离线无损母带回放（take_sequence 1920x1080）</h2>
-            <span class="version-pill">
-              {{ lookReproducibility === 'l2_cycles_plus_dlss5' ? 'Cycles 4096 spp + 同参 world-dlss5' : '纯物理 Cycles 4096 spp' }}
-            </span>
-          </div>
-          <p>
-            封存 Take Log：<code>{{ recordedTakeId || '尚未录制' }}</code>
-            <template v-if="recordedTakeSha256"> · SHA-256：<code>{{ recordedTakeSha256.slice(0, 16) }}…</code></template>
-          </p>
-          <p>
-            坐标系：<code>glTF 2.0 Y-up 右手系米制 + 四元数 slerp</code> · 外观复现轨：<code>{{ lookReproducibility }}</code>
-            <template v-if="replayJobId"> · 回放作业：<code>{{ replayJobId }}</code></template>
-          </p>
-          <p v-if="replayView" class="ls-replay-progress" :data-state="replayView.state">{{ replayProgressText(replayView) }}</p>
-          <video v-if="replayVideoUrl" class="ls-replay-video" :src="replayVideoUrl" controls playsinline aria-label="L2 母带成片"></video>
-          <div v-if="replayFrameUrls.length" class="ls-replay-frames" aria-label="首中末关键帧">
-            <figure v-for="f in replayFrameUrls" :key="f.index">
-              <img :src="f.url" :alt="`L2 关键帧 ${f.index}`" />
-              <figcaption>第 {{ f.index }} 帧 · 源帧 {{ f.frameId }}</figcaption>
-            </figure>
-          </div>
-          <div class="heading-actions">
-            <button type="button" class="btn primary" @click="switchTier('L1')">返回 L1 实时影棚继续排演</button>
-          </div>
-        </div>
-      </div>
-    </section>
+    <div v-if="confirmClose" class="veil" @click.self="confirmClose = false">
+      <section role="dialog" aria-modal="true" aria-label="关闭片场">
+        <h2>关闭{{ sceneName || '片场' }}？</h2>
+        <p>所有观看者都会断开连接。{{ session?.hold ? '保持时间也将取消。' : '' }}灯光和机位调整不会写回场景。</p>
+        <div class="actions"><button @click="confirmClose = false">继续使用</button><button @click="confirmClose = false; closeLiveStageManually()">关闭片场</button></div>
+      </section>
+    </div>
   </main>
 </template>
 
 <style scoped>
-.live-stage-page { display: flex; flex-direction: column; gap: 16px; }
-.stage-crumb { display: flex; gap: 8px; font-size: 13px; opacity: 0.8; flex-wrap: wrap; }
-.stage-seat-badge { font-size: 12px; padding: 6px 10px; border-radius: 999px; border: 1px solid currentColor; opacity: 0.85; }
-.stage-seat-badge[data-seat="observer"] { opacity: 0.65; }
-.stage-notice { padding: 10px 14px; border-radius: 8px; border: 1px solid rgba(120, 160, 140, 0.4); font-size: 13px; }
-.ls-shell { display: flex; flex-direction: column; gap: 14px; }
-.ls-replay-progress { font-size: 13px; }
-.ls-replay-progress[data-state="failed"] { color: #c0392b; }
-.ls-replay-video { width: 100%; max-height: 540px; background: #000; border-radius: 8px; }
-.ls-replay-frames { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-.ls-replay-frames img { width: 100%; border-radius: 6px; display: block; }
-.ls-replay-frames figcaption { font-size: 12px; opacity: 0.75; margin-top: 4px; }
-.ls-topbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
-.ls-tiers { display: flex; gap: 6px; flex-wrap: wrap; }
-.ls-tiers button, .ls-seg button { padding: 6px 12px; border-radius: 6px; border: 1px solid rgba(128, 128, 128, 0.35); background: transparent; color: inherit; cursor: pointer; font-size: 13px; }
-.ls-tiers button.active, .ls-seg button.active { background: rgba(42, 122, 92, 0.18); border-color: rgba(42, 122, 92, 0.75); font-weight: 600; }
-.ls-fallback-bar { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 14px; border-radius: 8px; background: rgba(217, 140, 20, 0.14); border: 1px solid rgba(217, 140, 20, 0.6); font-size: 13px; flex-wrap: wrap; }
-.ls-stage-wrap { position: relative; aspect-ratio: 16 / 9; background: #0d1210; color: #e7efe9; border-radius: 10px; overflow: hidden; display: flex; align-items: center; justify-content: center; user-select: none; }
-.ls-disconnected {display:flex;align-items:center;justify-content:center;flex-direction:column;gap:16px;color:#f2faf8}
-.ls-video { width: 100%; height: 100%; object-fit: contain; background: #090c0b; }
-.ls-l0-callout { position: absolute; left: 12px; bottom: 12px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 6px 10px; border-radius: 8px; background: rgba(8, 12, 10, 0.78); font-size: 12px; max-width: calc(100% - 160px); }
-.ls-center-callout { max-width: 540px; text-align: center; display: flex; flex-direction: column; gap: 10px; align-items: center; padding: 24px; }
-.ls-corner-tag { position: absolute; top: 12px; padding: 4px 10px; border-radius: 6px; background: rgba(10, 14, 12, 0.78); font-size: 12px; pointer-events: none; }
-.ls-corner-tag.left { left: 12px; }
-.ls-corner-tag.right { right: 12px; }
-.ls-divider { position: absolute; top: 0; bottom: 38px; width: 2px; background: #7de0b6; cursor: ew-resize; transform: translateX(-1px); }
-.ls-divider[data-readonly="true"] { cursor: not-allowed; opacity: 0.55; }
-.ls-divider-knob { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); white-space: nowrap; padding: 4px 10px; border-radius: 999px; background: rgba(12, 18, 15, 0.9); border: 1px solid #7de0b6; font-size: 12px; }
-.ls-hud-bottom { position: absolute; left: 0; right: 0; bottom: 0; padding: 8px 14px; background: rgba(8, 12, 10, 0.82); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; font-size: 12px; }
-.ls-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }
-.ls-card { padding: 14px; border-radius: 10px; border: 1px solid rgba(128, 128, 128, 0.25); display: flex; flex-direction: column; gap: 10px; }
-.ls-card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
-.ls-card-head h2 { font-size: 15px; margin: 0; }
-.ls-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
-.ls-seg { display: flex; gap: 4px; flex-wrap: wrap; }
-.ls-globes { display: flex; gap: 8px; flex-wrap: wrap; }
-.ls-slider-row { display: grid; grid-template-columns: 150px 1fr 56px; align-items: center; gap: 10px; font-size: 13px; }
-.ls-slider-row output { text-align: right; font-variant-numeric: tabular-nums; }
+.stage-page {padding:18px 24px; color:var(--ink); font-size:13px; --edge:var(--line,#d4dcd9); --teal:#006b63; --surface:var(--panel,#fff)}
+.trail,.summary,header,.actions,.keys {display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+.trail {font-size:12px;color:var(--muted);margin-bottom:22px}
+.trail button {border:0;padding:0;background:none}
+header {justify-content:space-between;margin:6px 0 12px}
+h1,h2,p {margin:0}
+h1 {font-size:22px;overflow-wrap:anywhere}
+h2 {font-size:14px;font-weight:600}
+.summary,small {color:var(--muted);font-size:12px}
+.summary h1 {color:var(--ink)}
+.flag {padding:4px 9px;border-radius:16px;background:var(--surface)}
+.flag.live,button[aria-pressed=true] {background:#def5ef;color:var(--teal);border-color:#67aba1}
+button,select {font:inherit;color:inherit;border:1px solid var(--edge);background:var(--surface);border-radius:8px;padding:8px 13px;cursor:pointer;overflow-wrap:anywhere}
+button:enabled:hover {border-color:var(--teal)}
+button:disabled {opacity:.53;cursor:default}
+.layout {display:grid;grid-template-columns:minmax(0,1fr) 272px;gap:16px;align-items:start}
+.screen {position:relative;aspect-ratio:16/9;border-radius:12px;background:#0e1714;color:white;overflow:hidden;user-select:none;touch-action:none}
+.screen video {display:block;width:100%;height:100%;object-fit:contain;cursor:grab}
+.badge,.keys {position:absolute;left:12px;background:#09110ed9;padding:7px 12px;border-radius:8px;font-size:12px;pointer-events:none}
+.badge {top:12px}
+.right {left:auto;right:12px}
+.keys {bottom:12px;right:auto;max-width:calc(100% - 24px)}
+kbd {border:1px solid #ffffff55;border-radius:4px;padding:1px 4px;font:inherit}
+.warn {color:#ffdf98}
+.divider {position:absolute;top:0;bottom:0;border-left:2px solid white;cursor:ew-resize;display:grid;align-content:center}
+.divider span {background:white;border-radius:50%;padding:7px;color:#111;transform:translateX(-50%)}
+.message {position:absolute;inset:0;display:grid;place-content:center;justify-items:center;gap:12px;text-align:center;padding:18px;overflow:auto}
+.message button {color:var(--ink,#16352f)}
+aside {padding:0 14px;border-radius:12px;background:var(--surface);border:1px solid var(--edge);min-width:0}
+section {display:grid;gap:9px;padding:13px 0}
+section+section {border-top:1px solid var(--edge)}
+.modes,.cams {display:grid;gap:6px;grid-template-columns:repeat(3,minmax(0,1fr))}
+.cams {grid-template-columns:repeat(2,minmax(0,1fr));max-height:200px;overflow:auto}
+aside button {padding:7px 3px}
+select,aside video,aside img,input[type=range] {width:100%;min-width:0}
+input {accent-color:var(--teal)}
+output {float:right}
+.fault,[role=alert] {padding:10px;color:#815108;background:#fff3d8;border-radius:8px;line-height:1.6}
+.veil {position:fixed;inset:0;background:#00171250;display:flex;justify-content:flex-end;z-index:10}
+.veil section {background:var(--surface);padding:24px;align-content:start;gap:18px;max-width:390px}
+@media(max-width:900px){.layout{grid-template-columns:minmax(0,1fr)}.stage-page{padding:12px}.actions{gap:6px}.actions button{padding:7px 9px}.keys{font-size:10px;gap:5px;left:6px;bottom:6px;padding:6px}.summary{gap:7px}.badge{font-size:11px}}
 </style>
