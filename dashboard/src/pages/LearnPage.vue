@@ -120,13 +120,20 @@ async function loadImported(){
  }catch(e){if(live()&&current===taskGeneration)taskError.value=draftError(e)}finally{reader.dispose();if(live()&&current===taskGeneration)loadingTask.value=false}
 }
 const budget=ref<InstanceType<typeof WorldBudget>>()
-watch([source,fileID,model,targets,()=>route.fullPath],()=>budget.value?.cancel(),{deep:true,flush:'sync'})
+let quoteRevision=0
+function invalidateQuote(){
+ quoteRevision++
+ budget.value?.cancel()
+}
+watch([source,fileID,model,targets,()=>route.fullPath],invalidateQuote,{deep:true,flush:'sync'})
 async function startAnalysis(){
  if(!canSubmit.value||!source.value)return
+ const revisionAtQuote=quoteRevision
  const input={source:{draft_id:source.value.draft_id,revision_id:source.value.revision_id,file_id:fileID.value},model_id:model.value,prompt_targets:promptTargets.filter(t=>targets.value.includes(t.key))}
  const file=mediaFiles.value.find(f=>f.file_id===fileID.value)
  const summary=[file?.path,input.model_id,input.prompt_targets.map(t=>t.requested_label).join('、')].join(' · ')
- if(!await budget.value?.ask('world.analyze',{mode:'submit',...input},summary)||!live()||!canSubmit.value)return
+ if(!await budget.value?.ask('world.analyze',{mode:'submit',...input},summary))return
+ if(revisionAtQuote!==quoteRevision||!live()||!canSubmit.value)return
  return submit(false,input)
 }
 async function submit(resume=true,input?:Parameters<typeof submission.start>[0]){
@@ -142,7 +149,7 @@ function choose(item:DraftItem){void router.push({path:'/learn',query:{draft:ite
 function textOf(raw:Record<string,unknown>){const c=raw.content;return c&&typeof c==='object'&&'text'in c&&typeof c.text==='string'?c.text:''}
 function boot(){if(!live())return;refreshPending();if(route.query.learning){void loadImported();return}void load();void capabilities();void listTasks();void listLearning();void select();if(route.query.task)void loadTask()}
 watch([()=>route.query.draft,()=>route.query.revision,()=>route.query.task,()=>route.query.learning],(_values,previous)=>{stopPolling();taskGeneration++;task.value=null;learning.value=null;learningRevision.value=null;taskError.value='';if(route.query.learning){void loadImported();return}if(!route.query.task&&(previous[2]||previous[3])){boot();return}void select();if(route.query.task)void loadTask()})
-const stop=appSDK.lifecycle.subscribe(event=>{if(event==='hidden'||event==='dispose'){hidden=true;generation++;selection++;taskGeneration++;learningListGeneration++;loadingLearning.value=false;stopPolling();loading.value=false;loadingSource.value=false;loadingTask.value=false}if(event==='active'){hidden=false;submitting.value=false;boot()}})
+const stop=appSDK.lifecycle.subscribe(event=>{if(event==='hidden'||event==='dispose'){invalidateQuote();hidden=true;generation++;selection++;taskGeneration++;learningListGeneration++;loadingLearning.value=false;stopPolling();loading.value=false;loadingSource.value=false;loadingTask.value=false}if(event==='active'){hidden=false;submitting.value=false;boot()}})
 const stopContext=appSDK.context.subscribe(()=>{if(publicationIdentity(appSDK.context.get())===identity)return;revoked=true;generation++;selection++;taskGeneration++;learningListGeneration++;learningItems.value=[];learningCursor.value=null;loadingLearning.value=false;stopPolling();items.value=[];tasks.value=[];task.value=null;source.value=null;document.value=null;learning.value=null;learningRevision.value=null;error.value='会话已变化，请重新打开数字世界。'})
 onBeforeUnmount(()=>{alive=false;generation++;selection++;taskGeneration++;learningListGeneration++;stopPolling();api.dispose();submission.dispose();stop();stopContext()})
 boot()

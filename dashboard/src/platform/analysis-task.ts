@@ -64,11 +64,11 @@ export function shouldPoll(t:AnalysisTask):boolean{return !['failed','prompt_fai
 
 export function createAnalysisSubmission(sdk:AppSDK,storage:PublicationStorage){
  const api=createDraftAPI(sdk),key='world.analysis-submit.v1:'+JSON.stringify(publicationPrincipal(sdk.context.get()));let working=false
- function stored():{request:AnalysisSubmit,legacy:boolean}|null{api.live();let raw:string|null;try{raw=storage.getItem(key)}catch{throw new DraftError('STORAGE_UNAVAILABLE')}if(!raw)return null
+ function stored():{request:AnalysisSubmit,raw:string}|null{api.live();let raw:string|null;try{raw=storage.getItem(key)}catch{throw new DraftError('STORAGE_UNAVAILABLE')}if(!raw)return null
  const {budget_limit,budget_per_call,...request}=object(JSON.parse(raw))
  const legacy=budget_limit!==undefined||budget_per_call!==undefined
  if(legacy&&(units(budget_per_call)<=0n||units(budget_limit)<units(budget_per_call)))fail()
- return {request:readSubmit(request),legacy}
+ return {request:readSubmit(request),raw}
  }
  function pending():AnalysisSubmit|null{return stored()?.request??null}
  async function send(first?:AnalysisSubmit):Promise<AnalysisTask>{
@@ -77,7 +77,12 @@ export function createAnalysisSubmission(sdk:AppSDK,storage:PublicationStorage){
   const r=old.request
   if(first&&canonical(first)!==canonical(r))fail()
   const t=readTask(await api.analyzeRequest(first??{mode:'get',task_id:r.task_id}),r.task_id,r)
-  try{storage.removeItem(key)}catch{throw new DraftError('STORAGE_UNAVAILABLE')}return t}finally{working=false}
+  // Another page may already have recovered this task and saved its next intent.
+  try{
+   if(storage.getItem(key)===old.raw)storage.removeItem(key)
+  }catch{throw Error('已收到拆解任务回执，但无法更新本地恢复记录。请找回原提交，勿重复拆解。')}
+  return t
+  }finally{working=false}
  }
  function start(input:Omit<AnalysisSubmit,'mode'|'task_id'>):Promise<AnalysisTask>{
   if(working||pending())return Promise.reject(Error('请先恢复上次提交，避免重复拆解。'))

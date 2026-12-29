@@ -91,3 +91,49 @@ test('a receipt from the previous version is recovered by lookup only',async()=>
  assert.equal(f.records.size,1)
  submission.dispose()
 })
+
+test('late recovery in one page preserves the next pending analysis in another page',async()=>{
+ const f=fixture(),first=createAnalysisSubmission(f.sdk,f.storage),second=createAnalysisSubmission(f.sdk,f.storage)
+ f.lose()
+ await assert.rejects(first.start(input),/response lost/)
+ const original=first.pending()!
+ const request=f.sdk.app.request
+ let release!:()=>void
+ const gate=new Promise<void>(resolve=>{release=resolve})
+ f.sdk.app.request=async (...args)=>{
+  const reply=await request(...args)
+  await gate
+  return reply
+ }
+ const late=first.resume()
+ f.sdk.app.request=request
+ assert.equal((await second.resume()).task_id,original.task_id)
+ f.lose()
+ const next=second.start({...input,source:{...input.source,file_id:id(7)}})
+ const nextID=second.pending()!.task_id
+ assert.notEqual(nextID,original.task_id)
+ await assert.rejects(next,/response lost/)
+ release()
+ assert.equal((await late).task_id,original.task_id)
+ assert.equal(second.pending()?.task_id,nextID)
+ assert.equal((await second.resume()).task_id,nextID)
+ assert.equal(second.pending(),null)
+ assert.deepEqual(f.requests.map(r=>[r.mode,r.task_id]),[
+  ['submit',original.task_id],['get',original.task_id],['get',original.task_id],['submit',nextID],['get',nextID]
+ ])
+ first.dispose();second.dispose()
+})
+
+test('failure to clear an acknowledged analysis is distinct from failure to submit',async()=>{
+ const f=fixture()
+ const page=createAnalysisSubmission(f.sdk,{...f.storage,removeItem:()=>{throw Error('denied')}})
+ await assert.rejects(page.start(input),/已收到拆解任务回执/)
+ const original=page.pending()!
+ assert.equal(original.task_id,f.requests[0].task_id)
+ await assert.rejects(page.start(input),/恢复/)
+ page.dispose()
+ const next=createAnalysisSubmission(f.sdk,f.storage)
+ assert.equal((await next.resume()).task_id,original.task_id)
+ assert.deepEqual(f.requests.slice(1),[{mode:'get',task_id:original.task_id}])
+ next.dispose()
+})
