@@ -3,6 +3,7 @@ import { computed, onMounted, onBeforeUnmount, ref, shallowRef, watch } from 'vu
 import { useRoute, useRouter } from 'vue-router'
 import { readAsset } from '../platform/world-model'
 import { callTool } from '../platform/mcp'
+import WorldBudget from '../components/WorldBudget.vue'
 import { useHost } from '../platform/host'
 import {
   createStageClient,
@@ -21,6 +22,7 @@ import {
   isTerminalState,
 
   readStoredSession,
+  verifySession,
   writeStoredSession,
   type RigCamera,
   type RigLight,
@@ -56,6 +58,7 @@ const projectId = computed(() => {
 })
 const setId = computed(() => (typeof route.query.set === 'string' && route.query.set ? route.query.set : 'default'))
 
+const budget = ref<InstanceType<typeof WorldBudget>>()
 const busy = ref(false)
 const statusNotice = ref('')
 const errorMessage = ref('')
@@ -152,8 +155,8 @@ function leaveLiveStage(notice: string) {
   activePeer?.closeLocalPeer()
   activePeer = null
   if (videoEl.value) videoEl.value.srcObject = null
+  if (session.value) forgetSession(session.value.stage_session_id)
   session.value = null
-  writeStoredSession(storage, null, projectId.value, revision.value)
   statusNotice.value = notice
 }
 
@@ -163,6 +166,8 @@ async function pollStatus() {
   try {
     const view = await ensureClient().call<StageSessionView>('stage.status', { stage_session_id: current.stage_session_id })
     if (session.value?.stage_session_id !== current.stage_session_id) return
+    verifySession(view, projectId.value, revision.value, current.stage_session_id)
+    if (view.state === 'sealing') { budget.value?.cancel(); applySessionSnapshot(view); return }
     if (isTerminalState(view.state)) {
       leaveLiveStage('片场已关闭。')
       return
@@ -170,9 +175,8 @@ async function pollStatus() {
     applySessionSnapshot(view)
   } catch (cause) {
     if (relaunchIfExpired(cause)) return
-    if (cause instanceof StageRequestError && ['STAGE_SESSION_CLOSED', 'STAGE_SESSION_NOT_FOUND', 'STAGE_SESSION_CLOSING'].includes(cause.code)) {
-      leaveLiveStage('片场已关闭。')
-    }
+    budget.value?.cancel()
+    errorMessage.value = '暂时无法确认原片场，请重查。'
   }
 }
 
@@ -224,6 +228,14 @@ function formatError(cause: unknown): string {
   return cause instanceof Error ? cause.message : '实时片场请求暂时不可用。'
 }
 
+watch([() => route.fullPath, () => session.value?.stage_session_id, seatRole, enhancerRevision, recordedTakeId, lookReproducibility],
+  () => budget.value?.cancel(), { flush: 'sync' })
+
+function forgetSession(id: string) {
+  if (readStoredSession(storage, projectId.value, revision.value)?.sessionId === id)
+    writeStoredSession(storage, null, projectId.value, revision.value)
+}
+
 async function openLiveStage() {
   if (busy.value) return
   disconnected.value = false
@@ -236,53 +248,62 @@ async function openLiveStage() {
   statusNotice.value = '正在检查片场包并连接画面…'
   try {
     const client = ensureClient()
-    // After a page refresh the previous session may still be streaming: replay its open key to take it over.
-    let openKey = makeIdempotencyKey('open')
-    const stored = readStoredSession(storage, projectId.value, revision.value)
-    if (stored && !route.query.session) {
-      try {
-        const prior = await client.call<StageSessionView>('stage.status', { stage_session_id: stored.sessionId })
-        if (!isTerminalState(prior.state)) {
-          openKey = stored.openKey
-          statusNotice.value = '正在连接原片场…'
-        }
-      } catch {
-        // stale record: open a new session
-      }
-    }
-    let existing = typeof route.query.session === 'string' ? route.query.session : ''
+    const project = projectId.value, rev = revision.value, path = route.fullPath
+    const stored = readStoredSession(storage, project, rev)
+    const requested = route.query.session
+    if (requested !== undefined && (typeof requested !== 'string' || !requested.trim()))
+      throw Error('原会话编号无效。')
+    let existing = requested || stored?.sessionId || ''
     if (!existing) {
       const slots = await client.call<{ occupied: number; capacity: number; hidden: number; items: Array<{ name?: string; project_id: string; set_revision_id: string; session_id: string; state: string }> }>('stage.list', {})
-      existing = slots.items.find(s => s.project_id === projectId.value && s.set_revision_id === revision.value && !['failed','sealing'].includes(s.state))?.session_id || ''
+      if (path !== route.fullPath) return
+      const matches = slots.items.filter(s => s.project_id === project && s.set_revision_id === rev)
+      if (matches.some(s => s.state === 'sealing')) throw Error('这个片场正在关闭，请稍后重查。')
+      const active = matches.filter(s => !['closed','failed'].includes(s.state))
+      if (active.length > 1 || active.some(s => !s.session_id?.trim()) ||
+          !Number.isSafeInteger(slots.capacity) || !Number.isSafeInteger(slots.occupied) || slots.occupied < 0)
+        throw Error('片场列表不完整，请重查。')
+      existing = active[0]?.session_id || ''
+      if (!existing && stored) throw Error('原开场结果尚未确认，请稍后重查。不会重复申请。')
       if (!existing && slots.occupied >= slots.capacity) {
         const names = slots.items.filter(s => s.state !== 'failed').map(s => s.name || '暂无')
         if (slots.hidden) names.push('其他项目的片场 × ' + slots.hidden)
         throw new Error('片场已开满。' + names.join('、') + '。请到 World MCP 实例页关闭一个片场后重试。')
       }
-      if (!existing && slots.items.some(s => s.project_id === projectId.value && s.set_revision_id === revision.value && s.state === 'sealing'))
-        throw new Error('这个片场正在关闭，请稍后重试。')
     }
-    const opened = existing
-      ? await client.call<StageSessionView>('stage.status', { stage_session_id: existing })
-      : await client.call<StageSessionView>('stage.open', {
-      idempotency_key: openKey,
-      project_id: projectId.value,
-      asset_id: assetId.value || undefined,
-      set_revision_id: revision.value,
-      set_id: setId.value,
-      initial_enhancer: {
-        mode: enhMode.value,
-        preset: 'honest_tench',
-        passes: passes.value,
-        intensity: intensity.value,
-        local_tone: localTone.value,
-        local_structure: localStructure.value,
-        split_x: splitX.value,
-        transport: 'e1',
-      },
-    })
+    let opened: StageSessionView
+    if (existing) {
+      opened = await client.call<StageSessionView>('stage.status', { stage_session_id: existing })
+    } else {
+      const args = {
+        project_id: project, set_revision_id: rev,
+        initial_enhancer: {
+          mode: enhMode.value, preset: 'honest_tench', passes: passes.value, intensity: intensity.value,
+          local_tone: localTone.value, local_structure: localStructure.value, split_x: splitX.value, transport: 'e1',
+        },
+      }
+      statusNotice.value = ''
+      if (!await budget.value?.ask('world.stage.open', args, [sceneName.value || rev, '增强模式 ' + enhMode.value].join(' · '))) return
+      if (path !== route.fullPath || readStoredSession(storage, project, rev)) throw Error('片场记录已变化，请重查。')
+      const openKey = makeIdempotencyKey('open')
+      const intent = { ...args, asset_id: assetId.value || undefined, set_id: setId.value, idempotency_key: openKey }
+      writeStoredSession(storage, { projectId: project, revisionId: rev, sessionId: '', openKey, intent, savedAt: Date.now() }, project, rev)
+      if (readStoredSession(storage, project, rev)?.openKey !== openKey) throw Error('片场恢复记录写入失败。')
+      opened = await client.call<StageSessionView>('stage.open', intent)
+      verifySession(opened, project, rev)
+      if (readStoredSession(storage, project, rev)?.openKey !== openKey) throw Error('片场记录已变化，请重查。')
+      writeStoredSession(storage, { projectId: project, revisionId: rev, sessionId: opened.stage_session_id, openKey, savedAt: Date.now() }, project, rev)
+    }
+    if (path !== route.fullPath) return
+    verifySession(opened, project, rev, existing)
+    if (!requested && stored && !stored.sessionId && readStoredSession(storage, project, rev)?.openKey === stored.openKey)
+      writeStoredSession(storage, { ...stored, sessionId: opened.stage_session_id }, project, rev)
+    if (opened.state === 'sealing') throw Error('原片场正在关闭，请稍后重查。')
+    if (isTerminalState(opened.state)) {
+      forgetSession(opened.stage_session_id)
+      throw Error('原片场已结束。若需新开，请从场景重新进入。')
+    }
     applySessionSnapshot(opened)
-    if (!existing) writeStoredSession(storage, { projectId: projectId.value, revisionId: revision.value, sessionId: opened.stage_session_id, openKey, savedAt: Date.now() }, projectId.value, revision.value)
     // A cold start (image pull, cook) can outlast the open call: poll until the session streams.
     let current: StageSessionView = opened
     const startedAt = Date.now()
@@ -292,6 +313,8 @@ async function openLiveStage() {
       await new Promise(resolve => setTimeout(resolve, 2000))
       if (session.value?.stage_session_id !== opened.stage_session_id) return
       current = await client.call<StageSessionView>('stage.status', { stage_session_id: opened.stage_session_id })
+      if (path !== route.fullPath) return
+      verifySession(current, project, rev, opened.stage_session_id)
     }
     if (session.value?.stage_session_id !== opened.stage_session_id) return
     if (current.state !== 'streaming') {
@@ -354,9 +377,8 @@ async function syncEnhancer(overrides: Partial<EnhancerSpec> = {}, historyReset 
   const nextSplit = overrides.split_x ?? splitX.value
   try {
     const client = ensureClient()
-    const res = await client.call<{ enhancer?: EnhancerSpec; telemetry?: StageTelemetry; history_reset?: boolean }>('stage.enhancer.set', {
-      idempotency_key: makeIdempotencyKey('enh'),
-      stage_session_id: session.value.stage_session_id,
+    const args = {
+      session_id: session.value.stage_session_id,
       expected_revision: enhancerRevision.value,
       spec: {
         mode: nextMode,
@@ -368,6 +390,11 @@ async function syncEnhancer(overrides: Partial<EnhancerSpec> = {}, historyReset 
         split_x: Number(nextSplit),
         transport: transport.value,
       },
+    }
+    if (!await budget.value?.ask('world.stage.enhancer.set', args, '增强模式 ' + nextMode + ' · 强度 ' + nextIntensity)) return
+    if (!canDrive.value || args.session_id !== session.value?.stage_session_id || args.expected_revision !== enhancerRevision.value) return
+    const res = await client.call<{ enhancer?: EnhancerSpec; telemetry?: StageTelemetry; history_reset?: boolean }>('stage.enhancer.set', {
+      ...args, idempotency_key: makeIdempotencyKey('enh'),
     })
     if (res.enhancer) applyEnhancerSnapshot(res.enhancer)
     if (res.telemetry) telemetry.value = res.telemetry
@@ -464,12 +491,15 @@ async function recordTake() {
   errorMessage.value = ''
   try {
     const client = ensureClient()
-    const res = await client.call<{ take_id: string; take_sha256?: string }>('stage.record_take', {
-      idempotency_key: makeIdempotencyKey('take'),
-      stage_session_id: session.value.stage_session_id,
-      fps: 24,
+    const args = {
+      session_id: session.value.stage_session_id,
       frame_count: 48,
       look_reproducibility: lookReproducibility.value,
+    }
+    if (!await budget.value?.ask('world.stage.record_take', args, '24 帧/秒 · 最近 48 帧 · ' + lookReproducibility.value)) return
+    if (!canDrive.value || args.session_id !== session.value?.stage_session_id) return
+    const res = await client.call<{ take_id: string; take_sha256?: string }>('stage.record_take', {
+      ...args, idempotency_key: makeIdempotencyKey('take'),
     })
     recordedTakeId.value = res.take_id
     recordedTakeSha256.value = res.take_sha256 || ''
@@ -487,11 +517,15 @@ async function submitReplayL2() {
   errorMessage.value = ''
   try {
     const client = ensureClient()
-    const res = await client.call<{ replay_job_id: string; status?: string }>('stage.replay_render', {
-      idempotency_key: makeIdempotencyKey('replay'),
+    const args = {
       project_id: projectId.value,
       take_id: recordedTakeId.value,
       look_reproducibility: lookReproducibility.value,
+    }
+    if (!await budget.value?.ask('world.stage.replay_render', args, recordedTakeId.value + ' · ' + lookReproducibility.value)) return
+    if (!canDrive.value || args.take_id !== recordedTakeId.value) return
+    const res = await client.call<{ replay_job_id: string; status?: string }>('stage.replay_render', {
+      ...args, idempotency_key: makeIdempotencyKey('replay'),
     })
     replayJobId.value = res.replay_job_id
     replayStatus.value = res.status === 'completed' ? 'completed' : 'queued'
@@ -576,7 +610,7 @@ async function closeLiveStageManually() {
     })
     session.value = null
     stopStatusPoll()
-    writeStoredSession(storage, null, projectId.value, revision.value)
+    forgetSession(targetSessionId)
     statusNotice.value = '正在关闭片场并释放显卡。'
   } catch (cause) {
     errorMessage.value = formatError(cause)
@@ -711,6 +745,7 @@ async function fullscreen() {
 }
 </script>
 <template>
+  <WorldBudget ref="budget" />
   <main class="stage-page">
     <nav class="trail"><button @click="router.push('/scene')">数字世界</button> / <button @click="router.push(backRoute)">场景</button> / 实时片场</nav>
     <div class="stage-head">

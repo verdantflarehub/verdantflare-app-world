@@ -25,7 +25,7 @@ test('lost admission response resumes exact World intent after page restart with
  const f=fixture(),first=createAnalysisSubmission(f.sdk,f.storage);f.lose();await assert.rejects(first.start(input),/response lost/)
  assert.equal(f.records.size,1);const old=first.pending();assert.ok(old);assert.equal(old.source.file_id,input.source.file_id)
  await assert.rejects(first.start(input),/恢复/);assert.equal(f.requests.length,1);first.dispose()
- const second=createAnalysisSubmission(f.sdk,f.storage);const t=await second.resume();assert.equal(t.task_id,old.task_id);assert.deepEqual(f.requests[0],f.requests[1]);assert.equal(f.records.size,1);assert.equal(second.pending(),null);second.dispose()
+ const second=createAnalysisSubmission(f.sdk,f.storage);const t=await second.resume();assert.equal(t.task_id,old.task_id);assert.deepEqual(f.requests[1],{mode:'get',task_id:old.task_id});assert.equal(f.records.size,1);assert.equal(second.pending(),null);second.dispose()
 })
 test('cannot submit if recovery storage fails, or erase intent on mismatched response',async()=>{
  const f=fixture(),s=createAnalysisSubmission(f.sdk,{...f.storage,setItem:()=>{throw Error('denied')}})

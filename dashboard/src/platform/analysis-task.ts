@@ -71,21 +71,21 @@ export function createAnalysisSubmission(sdk:AppSDK,storage:PublicationStorage){
  return {request:readSubmit(request),legacy}
  }
  function pending():AnalysisSubmit|null{return stored()?.request??null}
- async function resume():Promise<AnalysisTask>{
+ async function send(first?:AnalysisSubmit):Promise<AnalysisTask>{
   if(working)throw Error('正在确认原拆解任务。');working=true
   try{const old=stored();if(!old)throw Error('没有待恢复的提交。')
   const r=old.request
-  // A legacy receipt may represent a lost response. Only inspect the original task.
-  const t=readTask(await api.analyzeRequest(old.legacy?{mode:'get',task_id:r.task_id}:r),r.task_id,r)
+  if(first&&canonical(first)!==canonical(r))fail()
+  const t=readTask(await api.analyzeRequest(first??{mode:'get',task_id:r.task_id}),r.task_id,r)
   try{storage.removeItem(key)}catch{throw new DraftError('STORAGE_UNAVAILABLE')}return t}finally{working=false}
  }
  function start(input:Omit<AnalysisSubmit,'mode'|'task_id'>):Promise<AnalysisTask>{
   if(working||pending())return Promise.reject(Error('请先恢复上次提交，避免重复拆解。'))
   const r=readSubmit({...input,mode:'submit',task_id:operationID()})
   try{storage.setItem(key,JSON.stringify(r))}catch{return Promise.reject(new DraftError('STORAGE_UNAVAILABLE'))}
-  return resume()
+  return send(r)
  }
- return {pending,start,resume,dispose:api.dispose}
+ return {pending,start,resume:()=>send(),dispose:api.dispose}
 }
 
 // Filename filtering is only a picker hint; the service verifies immutable MIME

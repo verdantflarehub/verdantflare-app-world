@@ -155,7 +155,12 @@ func estimateWorld(r budgetRequest) (worldQuote, error) {
 			if json.Unmarshal(data, &frames) != nil {
 				return q, invalidQuote("arguments")
 			}
-			if frames.Start != nil && frames.End != nil {
+			if count, ok := a["frame_count"]; ok {
+				if frames.Start != nil || frames.End != nil {
+					return q, invalidQuote("arguments.frame_count")
+				}
+				b["frame_count"] = count
+			} else if frames.Start != nil && frames.End != nil {
 				if *frames.End < *frames.Start {
 					return q, invalidQuote("arguments.end_frame")
 				}

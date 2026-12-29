@@ -36,10 +36,10 @@ test('stored session survives a refresh and is scoped to project and revision', 
   assert.equal(readStoredSession(storage, 'p', 'r')?.sessionId, 'stg_1')
   assert.equal(readStoredSession(storage, 'p', 'other'), null)
   m.set(stageStorageKey('p', 'x'), '{bad json')
-  assert.equal(readStoredSession(storage, 'p', 'x'), null)
+  assert.throws(() => readStoredSession(storage, 'p', 'x'))
   writeStoredSession(storage, null, 'p', 'r')
   assert.equal(readStoredSession(storage, 'p', 'r'), null)
-  assert.equal(readStoredSession(undefined, 'p', 'r'), null)
+  assert.throws(() => readStoredSession(undefined, 'p', 'r'))
 })
 
 test('terminal states leave L1', () => {

@@ -95,3 +95,16 @@ func TestBudgetMCPReadOnly(t *testing.T) {
 	call(`{"tool":"world.job_status","arguments":{}}`, token, 400, "arguments.job_id")
 	call(`{"tool":"world.analyze","arguments":{"mode":"capabilities"}}`, token, 200, "free")
 }
+
+func TestDashboardTakeQuote(t *testing.T) {
+	args := map[string]any{"session_id": "stage-1", "frame_count": 48}
+	req := budgetRequest{"world.stage.record_take", args}
+	q, err := estimateWorld(req)
+	if err != nil || q.Basis["frame_count"] != 48 {
+		t.Fatal(q, err)
+	}
+	args["start_frame"] = 0
+	if _, err := estimateWorld(req); err == nil {
+		t.Fatal("mixed frame windows")
+	}
+}

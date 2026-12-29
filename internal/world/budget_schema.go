@@ -9,7 +9,7 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
-// Compile independent copies. Only execution keys become optional. Status
+// Compile independent copies so dashboard quote fields never alter execution schemas. Status
 // lookups still require their original task, operation or commit identifier.
 var budgetSchemas = sync.OnceValues(func() (map[string]*jsonschema.Schema, error) {
 	out := map[string]*jsonschema.Schema{}
@@ -25,6 +25,11 @@ var budgetSchemas = sync.OnceValues(func() (map[string]*jsonschema.Schema, error
 			return schemaRegexp{re}, nil
 		})
 		optionalQuoteKeys(tool.Name, tool.InputSchema)
+		if tool.Name == "world.stage.record_take" {
+			// The dashboard records the latest N frames without fixing an absolute start.
+			props := tool.InputSchema["properties"].(map[string]any)
+			props["frame_count"] = map[string]any{"type": "integer", "minimum": 1, "maximum": 24 * 60 * 10}
+		}
 		id := "urn:world:budget:" + tool.Name
 		if err := c.AddResource(id, tool.InputSchema); err != nil {
 			return nil, err

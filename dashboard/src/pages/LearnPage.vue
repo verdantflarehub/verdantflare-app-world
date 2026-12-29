@@ -9,6 +9,7 @@ import { isID } from '../platform/world-model'
 import { createAnalysisSubmission, analysisSourceAvailable, analysisFormatLabel, readAvailability, readTask, promptTargets, taskLabel, shouldPoll, type AnalysisTask, type AnalysisAvailability } from '../platform/analysis-task'
 import { readLearningResults, type LearningDocument } from '../platform/learning-results'
 import { sampleContentPath, readSampleBytes } from '../platform/prompt-samples'
+import WorldBudget from '../components/WorldBudget.vue'
 import WorldTrail from '../components/WorldTrail.vue'
 import AnalysisResults from '../components/AnalysisResults.vue'
 import LearningPackageDrawer from '../components/LearningPackageDrawer.vue'
@@ -118,11 +119,21 @@ async function loadImported(){
  learning.value=parsed;learningRevision.value=opened
  }catch(e){if(live()&&current===taskGeneration)taskError.value=draftError(e)}finally{reader.dispose();if(live()&&current===taskGeneration)loadingTask.value=false}
 }
-async function submit(resume=false){
- if(submitting.value)return
+const budget=ref<InstanceType<typeof WorldBudget>>()
+watch([source,fileID,model,targets,()=>route.fullPath],()=>budget.value?.cancel(),{deep:true,flush:'sync'})
+async function startAnalysis(){
+ if(!canSubmit.value||!source.value)return
+ const input={source:{draft_id:source.value.draft_id,revision_id:source.value.revision_id,file_id:fileID.value},model_id:model.value,prompt_targets:promptTargets.filter(t=>targets.value.includes(t.key))}
+ const file=mediaFiles.value.find(f=>f.file_id===fileID.value)
+ const summary=[file?.path,input.model_id,input.prompt_targets.map(t=>t.requested_label).join('、')].join(' · ')
+ if(!await budget.value?.ask('world.analyze',{mode:'submit',...input},summary)||!live()||!canSubmit.value)return
+ return submit(false,input)
+}
+async function submit(resume=true,input?:Parameters<typeof submission.start>[0]){
+ if(submitting.value||!live()||(!resume&&!input))return
  submitting.value=true;error.value=''
  try{
- const t=resume?await submission.resume():await submission.start({source:{draft_id:source.value!.draft_id,revision_id:source.value!.revision_id,file_id:fileID.value},model_id:model.value,prompt_targets:promptTargets.filter(t=>targets.value.includes(t.key))})
+ const t=resume?await submission.resume():await submission.start(input!)
  if(!live())return
  refreshPending();await router.push({path:'/learn',query:{task:t.task_id}});void listTasks()
  }catch(e){if(live()){error.value=draftError(e);refreshPending()}}finally{if(live())submitting.value=false}
@@ -136,7 +147,8 @@ const stopContext=appSDK.context.subscribe(()=>{if(publicationIdentity(appSDK.co
 onBeforeUnmount(()=>{alive=false;generation++;selection++;taskGeneration++;learningListGeneration++;stopPolling();api.dispose();submission.dispose();stop();stopContext()})
 boot()
 </script>
-<template><main class="main"><WorldTrail v-if="!learning" :items="route.query.task ? [{label:'数字世界',to:'/'},{label:'拆解作品',to:'/learn'},{label:task?.name||'拆解记录'}] : [{label:'数字世界',to:'/'},{label:'拆解作品'}]"/><header v-if="!learning" class="heading"><div class="heading-left"><div class="eyebrow">WORLD · LEARN</div><h1>拆解作品</h1><p>完整分析一次，留下可以参考、复制和复用的创作成果。</p></div><div class="actions"><button class="btn" @click="importPanel?.showImport()">导入成果包</button><RouterLink class="btn" to="/collections">收录内容</RouterLink></div></header>
+<template>
+<WorldBudget ref="budget" /><main class="main"><WorldTrail v-if="!learning" :items="route.query.task ? [{label:'数字世界',to:'/'},{label:'拆解作品',to:'/learn'},{label:task?.name||'拆解记录'}] : [{label:'数字世界',to:'/'},{label:'拆解作品'}]"/><header v-if="!learning" class="heading"><div class="heading-left"><div class="eyebrow">WORLD · LEARN</div><h1>拆解作品</h1><p>完整分析一次，留下可以参考、复制和复用的创作成果。</p></div><div class="actions"><button class="btn" @click="importPanel?.showImport()">导入成果包</button><RouterLink class="btn" to="/collections">收录内容</RouterLink></div></header>
 <p v-if="error" class="error" role="alert">{{error}}</p>
 <section v-if="pending" class="panel"><h2>上次提交尚未确认</h2><p>恢复原任务，不会另建一次拆解。</p><button class="btn primary" :disabled="submitting" @click="submit(true)">找回原提交</button></section>
 <template v-if="route.query.learning"><section v-if="!learning" class="panel"><h2>学习工作稿</h2><p v-if="loadingTask" role="status">正在读取固定工作修订…</p><p v-if="taskError" class="error" role="alert">{{taskError}}</p><button v-if="taskError" class="btn" @click="loadImported">重新读取</button></section><AnalysisResults v-if="learning&&learningRevision" :document="learning" :revision="learningRevision" :source-name="learningRevision.manifest.name"/></template>
@@ -148,7 +160,7 @@ boot()
 <div v-if="loadingSource" class="preview" role="status">正在读取所选版本…</div><section v-else-if="source" class="preview"><div class="section-head"><h3>{{source.manifest.name}}</h3><button class="btn" @click="router.push('/learn')">更换来源</button></div><template v-for="item in document?.sources||[]" :key="String(item.key)"><pre v-if="textOf(item)">{{textOf(item)}}</pre><p v-else class="muted">{{item.acquisition_state==='declared'?'此项仅收录链接，原件尚未读取。':'原作品已收录。'}}</p></template><label v-if="mediaFiles.length>1">选择原片<select v-model="fileID"><option v-for="f in mediaFiles" :key="f.file_id" :value="f.file_id">{{f.path}}</option></select></label><p v-else-if="!mediaFiles.length" class="muted">这份收录中没有当前服务可分析的 MP4、WAV 或 MP3 原件。请核对服务状态或补齐原文件；链接或文字不代表已读取媒体。</p><RouterLink class="btn" :to="{path:'/collections/'+source.draft_id,query:{revision:source.revision_id}}">查看来源内容</RouterLink></section></section>
 <section class="panel"><h2>一次拆解，自动整理所有适用成果</h2><div class="dimensions"><span v-for="name in ['人物与关系','场景与道具','镜头与运镜','音乐与声音','剧作与节奏','提示词与方法']" :key="name">{{name}}</span></div><p class="muted">结果包含来源证据、可复制的提示词与分类内容。缺少证据的部分会标明；工程文件与生成效果只展示实际产出。</p>
 <p v-if="serviceError" class="error" role="alert">{{serviceError}} <button class="btn" @click="capabilities">重新检查可用模型</button></p><p v-else-if="!availability" class="muted">正在检查分析服务…</p><p v-else-if="!availability.enabled" class="muted">当前分析服务未开放新任务，已有任务仍可找回。</p>
-<form v-if="availability?.enabled" @submit.prevent="submit()"><div class="settings"><label>分析模型<select v-model="model" required><option v-for="m in availability.models" :key="m" :value="m">{{m}}</option></select></label></div><p class="muted">分析按渠道实际用量计费。估价未知时，请确认后再提交。</p><fieldset><legend>整理哪些模型的提示词</legend><label v-for="target in promptTargets" :key="target.key" class="check"><input v-model="targets" type="checkbox" :value="target.key">{{target.requested_label}}</label></fieldset><p class="muted">提示词目标与分析模型分开；实际目标模型版本与生成效果在成果中单独标注。</p><button class="btn primary" :disabled="!canSubmit" type="submit">{{submitting?'正在提交…':'开始完整拆解'}}</button><p class="muted">当前支持 {{analysisFormatLabel(availability)}}，原件最多 {{Math.floor(availability.max_media_bytes/1024/1024)}} MiB。提交后自动处理并保存到数字世界。</p></form></section></div>
+<form v-if="availability?.enabled" @submit.prevent="startAnalysis()"><div class="settings"><label>分析模型<select v-model="model" required><option v-for="m in availability.models" :key="m" :value="m">{{m}}</option></select></label></div><p class="muted">分析按渠道实际用量计费。估价未知时，请确认后再提交。</p><fieldset><legend>整理哪些模型的提示词</legend><label v-for="target in promptTargets" :key="target.key" class="check"><input v-model="targets" type="checkbox" :value="target.key">{{target.requested_label}}</label></fieldset><p class="muted">提示词目标与分析模型分开；实际目标模型版本与生成效果在成果中单独标注。</p><button class="btn primary" :disabled="!canSubmit" type="submit">{{submitting?'正在提交…':'查看消耗'}}</button><p class="muted">当前支持 {{analysisFormatLabel(availability)}}，原件最多 {{Math.floor(availability.max_media_bytes/1024/1024)}} MiB。提交后自动处理并保存到数字世界。</p></form></section></div>
 <section v-if="!route.query.task&&!route.query.learning" class="panel"><div class="section-head"><h2>我的拆解记录</h2><button class="btn" @click="refreshRecords">刷新记录</button></div><p v-if="taskError&&!route.query.task" class="error" role="alert">{{taskError}}</p><p v-if="!tasks.length" class="muted">提交后的任务会留在这里，随时回来查看。</p><div class="task-list"><RouterLink v-for="t in tasks" :key="t.task_id" :to="{path:'/learn',query:{task:t.task_id}}"><strong>{{t.name}}</strong><span>{{taskLabel(t)}}</span></RouterLink></div><button v-if="nextTask" class="btn" @click="listTasks(true)">更多记录</button>
 <h3>学习工作稿</h3><p class="muted">导入保存的成果也留在这里。打开时固定当前列出的修订，不会重新拆解或自动入库。</p><p v-if="loadingLearning" class="muted" role="status">正在读取学习工作稿…</p><p v-if="learningListError" class="error" role="alert">{{learningListError}} <button class="btn" :disabled="loadingLearning" @click="listLearning()">重试读取工作稿</button></p><p v-else-if="!loadingLearning&&!savedLearningItems.length" class="muted">暂无其他学习工作稿；拆解任务的成果可从上方记录打开。</p>
 <div class="task-list" aria-label="学习工作稿列表"><template v-for="item in savedLearningItems" :key="item.draft_id"><RouterLink v-if="item.has_content" :to="{path:'/learn',query:{learning:item.draft_id,revision:item.head_revision_id}}"><strong>{{item.name}}</strong><span>查看保存的工作稿 →</span></RouterLink><div v-else class="unfinished-draft"><strong>{{item.name}}</strong><span>尚未保存学习正文；未确认的导入请从“导入成果包”恢复。</span></div></template></div><button v-if="learningCursor" class="btn" :disabled="loadingLearning" @click="listLearning(true)">更多学习工作稿</button></section>
