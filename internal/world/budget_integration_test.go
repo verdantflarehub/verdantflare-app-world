@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/verdantflarehub/verdantflare-app-world/internal/analysis"
@@ -88,7 +89,8 @@ func TestBudgetExistingSourceSubtotal(t *testing.T) {
 	delete(args, "task_id")
 	req := budgetRequest{"world.analyze", args}
 	q, err := svc.worldBudget(ctx, p, req)
-	if err != nil || q.Status != "partial" || q.Items[0].Amount != nil || q.Basis["observation_subtotal"] == nil || q.Basis["duration_ms"] != int64(45000) {
+	if err != nil || q.Status != "partial" || len(q.Items) != 2 || q.Items[0].Amount == nil ||
+		*q.Items[0].Amount != "0.12" || q.Items[1].Amount != nil || !reflect.DeepEqual(q.Basis["observation_subtotal"], q.Items[0]) || q.Basis["duration_ms"] != int64(45000) {
 		t.Fatal(q, err)
 	}
 	p.SubjectID = newID()

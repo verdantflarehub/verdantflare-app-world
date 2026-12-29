@@ -2,6 +2,7 @@ package world
 
 import (
 	"github.com/verdantflarehub/verdantflare-app-world/internal/analysis"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -22,11 +23,14 @@ func TestObservationQuoteReason(t *testing.T) {
 			t.Fatal(*q.Reason)
 		}
 	}
-	q := worldQuote{Basis: map[string]any{}}
-	q.unknown("google", "USD", "fallback")
-	amount := "0.12"
-	q.applyObservationQuote(analysis.ObservationQuote{AmountUSD: &amount})
-	if q.Status != "partial" || q.Items[0].Amount != nil || q.Basis["observation_subtotal"].(quoteItem).Amount != &amount {
-		t.Fatal(q)
+	for _, amount := range []string{"0", "0.000050", "0.12"} {
+		q := worldQuote{Basis: map[string]any{}}
+		q.unknown("google", "USD", "fallback")
+		q.applyObservationQuote(analysis.ObservationQuote{AmountUSD: &amount})
+		if q.Status != "partial" || q.Reason == nil || *q.Reason == "" || q.Points != nil || len(q.Items) != 2 ||
+			!reflect.DeepEqual(q.Items[0], quoteItem{"google", "USD", &amount}) || q.Items[1] != (quoteItem{"google", "USD", nil}) ||
+			!reflect.DeepEqual(q.Basis["observation_subtotal"], q.Items[0]) {
+			t.Fatal(q)
+		}
 	}
 }

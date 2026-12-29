@@ -270,9 +270,10 @@ func (q *worldQuote) applyObservationQuote(cost analysis.ObservationQuote) {
 		}
 		return
 	}
-	// The item is the total in this unit. Keep it null even when the
-	// observation subtotal is known, rather than summing unknown batches.
-	q.Basis["observation_subtotal"] = quoteItem{"google", "USD", cost.AmountUSD}
+	// Basis labels the observation subtotal. Count it only once, in items.
+	subtotal := quoteItem{"google", "USD", cost.AmountUSD}
+	q.Basis["observation_subtotal"] = subtotal
+	q.Items = []quoteItem{subtotal, {"google", "USD", nil}}
 	q.Status = "partial"
 	reason := "Only observations are priced. Association, prompt and result batches remain unknown."
 	q.Reason = &reason
