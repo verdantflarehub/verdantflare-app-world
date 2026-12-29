@@ -167,7 +167,7 @@ async function pollStatus() {
     const view = await ensureClient().call<StageSessionView>('stage.status', { stage_session_id: current.stage_session_id })
     if (session.value?.stage_session_id !== current.stage_session_id) return
     verifySession(view, projectId.value, revision.value, current.stage_session_id)
-    if (view.state === 'sealing') { budget.value?.cancel(); applySessionSnapshot(view); return }
+    if (view.state === 'sealing') { invalidateQuote(); applySessionSnapshot(view); return }
     if (isTerminalState(view.state)) {
       leaveLiveStage('片场已关闭。')
       return
@@ -175,7 +175,7 @@ async function pollStatus() {
     applySessionSnapshot(view)
   } catch (cause) {
     if (relaunchIfExpired(cause)) return
-    budget.value?.cancel()
+    invalidateQuote()
     errorMessage.value = '暂时无法确认原片场，请重查。'
   }
 }
@@ -204,6 +204,13 @@ function applyEnhancerSnapshot(enh: EnhancerSpec) {
   cooldownRemainingSec.value = enh.cooldown_remaining_sec ?? 0
 }
 
+// Cancellation alone cannot recall a confirmation whose promise already resolved.
+let quoteRevision = 0
+function invalidateQuote() {
+  quoteRevision++
+  budget.value?.cancel()
+}
+
 let relaunching = false
 /** Studio retires a dashboard session (410) on any binding change or lookup failure; a fresh page
  * load opens a new one and the stored-session rejoin reattaches to a live L1 session. */
@@ -211,6 +218,7 @@ function relaunchIfExpired(cause: unknown): boolean {
   if (!(cause instanceof StageRequestError) || (cause.code !== 'DASHBOARD_SESSION_EXPIRED' && cause.status !== 410)) return false
   if (!relaunching) {
     relaunching = true
+    invalidateQuote()
     stopStatusPoll()
     statusNotice.value = '正在重新打开工作台…'
     setTimeout(() => {
@@ -228,8 +236,9 @@ function formatError(cause: unknown): string {
   return cause instanceof Error ? cause.message : '实时片场请求暂时不可用。'
 }
 
-watch([() => route.fullPath, () => session.value?.stage_session_id, seatRole, enhancerRevision, recordedTakeId, lookReproducibility],
-  () => budget.value?.cancel(), { flush: 'sync' })
+watch([() => route.fullPath, () => session.value?.stage_session_id, () => session.value?.state,
+  seatRole, seatGeneration, enhancerRevision, recordedTakeId, lookReproducibility],
+  invalidateQuote, { flush: 'sync' })
 
 function forgetSession(id: string) {
   if (readStoredSession(storage, projectId.value, revision.value)?.sessionId === id)
@@ -283,7 +292,10 @@ async function openLiveStage() {
         },
       }
       statusNotice.value = ''
+      if (relaunching) return
+      const revisionAtQuote = quoteRevision
       if (!await budget.value?.ask('world.stage.open', args, [sceneName.value || rev, '增强模式 ' + enhMode.value].join(' · '))) return
+      if (revisionAtQuote !== quoteRevision) return
       if (path !== route.fullPath || readStoredSession(storage, project, rev)) throw Error('片场记录已变化，请重查。')
       const openKey = makeIdempotencyKey('open')
       const intent = { ...args, asset_id: assetId.value || undefined, set_id: setId.value, idempotency_key: openKey }
@@ -391,7 +403,10 @@ async function syncEnhancer(overrides: Partial<EnhancerSpec> = {}, historyReset 
         transport: transport.value,
       },
     }
+    if (relaunching) return
+    const revisionAtQuote = quoteRevision
     if (!await budget.value?.ask('world.stage.enhancer.set', args, '增强模式 ' + nextMode + ' · 强度 ' + nextIntensity)) return
+    if (revisionAtQuote !== quoteRevision) return
     if (!canDrive.value || args.session_id !== session.value?.stage_session_id || args.expected_revision !== enhancerRevision.value) return
     const res = await client.call<{ enhancer?: EnhancerSpec; telemetry?: StageTelemetry; history_reset?: boolean }>('stage.enhancer.set', {
       ...args, idempotency_key: makeIdempotencyKey('enh'),
@@ -496,7 +511,10 @@ async function recordTake() {
       frame_count: 48,
       look_reproducibility: lookReproducibility.value,
     }
+    if (relaunching) return
+    const revisionAtQuote = quoteRevision
     if (!await budget.value?.ask('world.stage.record_take', args, '24 帧/秒 · 最近 48 帧 · ' + lookReproducibility.value)) return
+    if (revisionAtQuote !== quoteRevision) return
     if (!canDrive.value || args.session_id !== session.value?.stage_session_id) return
     const res = await client.call<{ take_id: string; take_sha256?: string }>('stage.record_take', {
       ...args, idempotency_key: makeIdempotencyKey('take'),
@@ -522,7 +540,10 @@ async function submitReplayL2() {
       take_id: recordedTakeId.value,
       look_reproducibility: lookReproducibility.value,
     }
+    if (relaunching) return
+    const revisionAtQuote = quoteRevision
     if (!await budget.value?.ask('world.stage.replay_render', args, recordedTakeId.value + ' · ' + lookReproducibility.value)) return
+    if (revisionAtQuote !== quoteRevision) return
     if (!canDrive.value || args.take_id !== recordedTakeId.value) return
     const res = await client.call<{ replay_job_id: string; status?: string }>('stage.replay_render', {
       ...args, idempotency_key: makeIdempotencyKey('replay'),
@@ -685,6 +706,7 @@ onMounted(() => {
   if (route.query.enter === '1' || route.query.session) void openLiveStage()
 })
 onBeforeUnmount(() => {
+  invalidateQuote()
   stopWalk()
   window.clearInterval(timer)
   window.removeEventListener('keydown', key)
